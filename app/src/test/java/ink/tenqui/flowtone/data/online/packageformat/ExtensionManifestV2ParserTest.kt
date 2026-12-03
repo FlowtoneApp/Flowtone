@@ -341,6 +341,20 @@ class ExtensionManifestV2ParserTest {
         assertEquals(1, summary.omittedFieldCount)
     }
 
+    @Test
+    fun legacyCredentialAcquisitionDeclarationIsRejectedInsteadOfSilentlyAccepted() {
+        val populated = """[{"methodId":"login","type":"authorization_code_pkce","realm":"example.com","label":"Login","description":"Access account","providerProfile":"example","outputs":[{"fieldId":"oauth.access_token","type":"token","required":true}],"scopes":["read"]}]"""
+        for (valueJson in listOf("[]", populated, "null")) {
+            val manifest = v2Manifest().replace(
+                "\"iconColor\": \"#445566\"",
+                "\"credentialAcquisition\": $valueJson,\n              \"iconColor\": \"#445566\""
+            )
+            assertThrows(IllegalArgumentException::class.java) {
+                ExtensionManifestParser.parseNormalized(manifest)
+            }
+        }
+    }
+
     private fun withSourceTypeLabel(manifest: String, valueJson: String): String =
         manifest.replace(
             "\"iconColor\": \"#445566\"",

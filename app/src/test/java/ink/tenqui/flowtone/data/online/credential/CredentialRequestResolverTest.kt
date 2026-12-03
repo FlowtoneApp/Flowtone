@@ -154,6 +154,31 @@ class CredentialRequestResolverTest {
         assertTrue(runCatching { Fixture(fields) }.isFailure)
     }
 
+    @Test fun legacyOAuthRestrictedFieldIsNeverInjectedIntoRequests() {
+        val f = Fixture()
+        f.save("cookie.a", NamedSecretType.Cookie, "first")
+        f.save("cookie.b", NamedSecretType.Cookie, "second")
+        f.save("oauth.token", NamedSecretType.Token, "temporary")
+        f.grant()
+        f.root.resolve("secrets/${f.account.id}/named-v1/oauth.token~Token.oauth")
+            .writeText("""{"version":1,"profile":"legacy","client":"legacy","realm":"example.com","scopes":[]}""")
+        f.admission().use { a ->
+            f.commit(a).use { committed ->
+                assertEquals("a=first; b=second", committed.forTransport()["Cookie"])
+                assertFalse(committed.forTransport().containsKey("Authorization"))
+            }
+        }
+
+        val requiredBearer = Fixture("""[{"id":"oauth.token","type":"token","required":true,"injection":"bearer"}]""")
+        requiredBearer.save("oauth.token", NamedSecretType.Token, "temporary")
+        requiredBearer.grant()
+        requiredBearer.root.resolve("secrets/${requiredBearer.account.id}/named-v1/oauth.token~Token.oauth")
+            .writeText("""{"version":1,"profile":"legacy","client":"legacy","realm":"example.com","scopes":[]}""")
+        requiredBearer.admission().use { a ->
+            assertError(CredentialResolutionError.CREDENTIAL_SCHEME_UNSUPPORTED) { requiredBearer.commit(a) }
+        }
+    }
+
     private fun assertError(expected: CredentialResolutionError, action: () -> Any): CredentialResolutionException {
         val error = runCatching(action).exceptionOrNull() as CredentialResolutionException
         assertEquals(expected, error.code)

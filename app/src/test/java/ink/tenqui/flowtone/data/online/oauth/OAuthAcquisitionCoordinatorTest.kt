@@ -1,81 +1,79 @@
 package ink.tenqui.flowtone.data.online.oauth
 
-import com.sun.net.httpserver.HttpServer
-import java.net.InetSocketAddress
-import java.net.URI
-import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Base64
-import org.junit.Assert.*
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OAuthAcquisitionCoordinatorTest {
-    private fun profile(token: String = "https://example.com/token") = OAuthProviderProfile("test", "example.com",
-        "https://example.com/authorize", token, "public-client", "ink.example:/oauth/callback", false)
-    private fun params(url: String): Map<String, String> = URI(url).rawQuery.split('&').associate {
-        val parts = it.split('=', limit = 2); URLDecoder.decode(parts[0], "UTF-8") to URLDecoder.decode(parts[1], "UTF-8")
-    }
-    private fun begin(c: OAuthAcquisitionCoordinator, p: OAuthProviderProfile = profile()) = c.begin(p, "extension", "instance", "account", "login", listOf("read"))
+    private val redirectUri = "ink.example:/oauth/callback"
 
-    @Test fun pkceExchangeWithLocalServerAndReplayRejection() {
-        var challenge = ""
-        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.createContext("/token") { request ->
-            val body = request.requestBody.readBytes().toString(Charsets.UTF_8)
-            val form = URI("https://example.test/?$body").rawQuery.split('&').associate {
-                val parts = it.split('=', limit = 2); URLDecoder.decode(parts[0], "UTF-8") to URLDecoder.decode(parts[1], "UTF-8")
-            }
-            val digest = MessageDigest.getInstance("SHA-256").digest(form.getValue("code_verifier").toByteArray(Charsets.US_ASCII))
-            val valid = Base64.getUrlEncoder().withoutPadding().encodeToString(digest) == challenge && form["code"] == "test-code"
-            val response = if (valid) """{"access_token":"private-token","token_type":"Bearer","expires_in":3600}""" else "{}"
-            val bytes = response.toByteArray()
-            request.sendResponseHeaders(if (valid) 200 else 400, bytes.size.toLong())
-            request.responseBody.use { it.write(bytes) }
-        }
-        server.start()
-        try {
-            val coordinator = OAuthAcquisitionCoordinator()
-            val auth = begin(coordinator, profile("http://127.0.0.1:${server.address.port}/token"))
-            val parameters = params(auth.authorizationUrl)
-            challenge = parameters.getValue("code_challenge")
-            val callback = "ink.example:/oauth/callback?state=${parameters.getValue("state")}&code=test-code"
-            val exchange = coordinator.accept(auth.sessionId, callback)
-            val result = OAuthTokenExchange(allowInsecureTestEndpoint = true).exchange(exchange)
-            assertEquals("private-token", result.accessToken)
-            assertFalse(result.toString().contains("private-token"))
-            assertEquals(OAuthFailure.SESSION_INVALID, (runCatching { OAuthTokenExchange(true).exchange(exchange) }.exceptionOrNull() as OAuthException).code)
-            assertEquals(OAuthFailure.SESSION_INVALID, (runCatching { coordinator.accept(auth.sessionId, callback) }.exceptionOrNull() as OAuthException).code)
-            val bad = OAuthCodeExchange(exchange.profile, exchange.code, "incorrect", "extension", "instance", "account", "login")
-            assertEquals(OAuthFailure.TOKEN_EXCHANGE_FAILED, (runCatching { OAuthTokenExchange(true).exchange(bad) }.exceptionOrNull() as OAuthException).code)
-        } finally { server.stop(0) }
+    private fun failure(block: () -> Any): OAuthFailure =
+        (runCatching(block).exceptionOrNull() as OAuthException).code
+
+    @Test fun pkceChallengeStateVerificationAndReplayRejection() {
+        val coordinator = OAuthAcquisitionCoordinator()
+        val first = coordinator.begin(redirectUri)
+        val second = coordinator.begin(redirectUri)
+        assertNotEquals(first.state, second.state)
+        assertNotEquals(first.sessionId, second.sessionId)
+        assertEquals("S256", first.codeChallengeMethod)
+        assertFalse(first.toString().contains(first.state))
+
+        val callback = "$redirectUri?state=${first.state}&code=test-code&extra=ok"
+        val exchange = coordinator.accept(first.sessionId, callback)
+        val expectedChallenge = Base64.getUrlEncoder().withoutPadding().encodeToString(
+            MessageDigest.getInstance("SHA-256").digest(exchange.verifier.toByteArray(StandardCharsets.US_ASCII))
+        )
+        assertEquals(first.codeChallenge, expectedChallenge)
+        assertEquals("test-code", exchange.code)
+        assertEquals("ok", exchange.parameters["extra"])
+        assertFalse(exchange.toString().contains("test-code"))
+        assertFalse(exchange.toString().contains(exchange.verifier))
+
+        exchange.consume()
+        assertEquals(OAuthFailure.SESSION_INVALID, failure { exchange.consume() })
+        assertEquals(OAuthFailure.SESSION_INVALID, failure { coordinator.accept(first.sessionId, callback) })
     }
 
     @Test fun oauthErrorsAndProcessSessionLossFailClosed() {
         val first = OAuthAcquisitionCoordinator()
-        val request = begin(first)
-        val state = params(request.authorizationUrl).getValue("state")
-        fun failure(block: () -> Any) = (runCatching(block).exceptionOrNull() as OAuthException).code
-        val callback = "ink.example:/oauth/callback?state=$state&error=access_denied"
-        assertEquals(OAuthFailure.SESSION_INVALID, failure { OAuthAcquisitionCoordinator().accept(request.sessionId, callback) })
-        assertEquals(OAuthFailure.CANCELLED, failure { first.accept(request.sessionId, callback) })
-        assertEquals(OAuthFailure.SESSION_INVALID, failure { first.accept(request.sessionId, callback) })
-        val second = begin(first)
-        val secondState = params(second.authorizationUrl).getValue("state")
-        assertEquals(OAuthFailure.AUTHORIZATION_FAILED, failure { first.accept(second.sessionId, "ink.example:/oauth/callback?state=$secondState&error=server_error") })
+        val session = first.begin(redirectUri)
+        val callback = "$redirectUri?state=${session.state}&error=access_denied"
+        assertEquals(OAuthFailure.SESSION_INVALID, failure { OAuthAcquisitionCoordinator().accept(session.sessionId, callback) })
+        assertEquals(OAuthFailure.CANCELLED, failure { first.accept(session.sessionId, callback) })
+        assertEquals(OAuthFailure.SESSION_INVALID, failure { first.accept(session.sessionId, callback) })
+
+        val second = first.begin(redirectUri)
+        assertEquals(
+            OAuthFailure.AUTHORIZATION_FAILED,
+            failure { first.accept(second.sessionId, "$redirectUri?state=${second.state}&error=server_error") }
+        )
     }
 
-    @Test fun rejectsInvalidCallbackCancellationExpiryAndUnconfiguredProvider() {
+    @Test fun rejectsInvalidRedirectCallbackDuplicateParamsCancellationAndExpiry() {
         var now = 100L
         val coordinator = OAuthAcquisitionCoordinator(now = { now }, lifetimeMs = 10)
-        val auth = begin(coordinator)
-        val state = params(auth.authorizationUrl).getValue("state")
-        fun failure(block: () -> Any) = (runCatching(block).exceptionOrNull() as OAuthException).code
-        assertEquals(OAuthFailure.CALLBACK_INVALID, failure { coordinator.accept(auth.sessionId, "ink.example:/oauth/callback?state=wrong&code=x") })
-        assertEquals(OAuthFailure.CALLBACK_INVALID, failure { coordinator.accept(auth.sessionId, "ink.example:/other?state=$state&code=x") })
+        for (badRedirect in listOf("", "not a uri", "/relative/path", "ink.example:/cb?x=1", "ink.example:/cb#frag")) {
+            assertEquals(OAuthFailure.CALLBACK_INVALID, failure { coordinator.begin(badRedirect) })
+        }
+
+        val auth = coordinator.begin(redirectUri)
+        assertEquals(OAuthFailure.CALLBACK_INVALID, failure { coordinator.accept(auth.sessionId, "$redirectUri?state=wrong&code=x") })
+        assertEquals(OAuthFailure.CALLBACK_INVALID, failure { coordinator.accept(auth.sessionId, "ink.example:/other?state=${auth.state}&code=x") })
+        assertEquals(OAuthFailure.CALLBACK_INVALID, failure { coordinator.accept(auth.sessionId, "$redirectUri?state=${auth.state}&code=x#frag") })
+        assertEquals(OAuthFailure.CALLBACK_INVALID, failure { coordinator.accept(auth.sessionId, "$redirectUri?state=${auth.state}&code=a&code=b") })
+        assertTrue(coordinator.randomUrlSafeToken().length >= 43)
+
         coordinator.cancel(auth.sessionId)
-        assertEquals(OAuthFailure.SESSION_INVALID, failure { coordinator.accept(auth.sessionId, "ink.example:/oauth/callback?state=$state&code=x") })
-        val expired = begin(coordinator); now += 10
-        assertEquals(OAuthFailure.EXPIRED, failure { coordinator.accept(expired.sessionId, "ink.example:/oauth/callback?state=x&code=x") })
-        assertEquals(OAuthFailure.PROVIDER_CONFIGURATION_REQUIRED, failure { begin(coordinator, OAuthProviderProfiles.soundCloud) })
+        assertEquals(OAuthFailure.SESSION_INVALID, failure { coordinator.accept(auth.sessionId, "$redirectUri?state=${auth.state}&code=x") })
+
+        val expired = coordinator.begin(redirectUri)
+        now += 10
+        assertEquals(OAuthFailure.EXPIRED, failure { coordinator.accept(expired.sessionId, "$redirectUri?state=${expired.state}&code=x") })
     }
 }

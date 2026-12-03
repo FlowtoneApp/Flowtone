@@ -158,32 +158,7 @@ class CredentialSecretStore internal constructor(
         putFile(namedFile(sourceId, field), sourceId, namedAad(field), plaintext)
     }
 
-    internal fun oauthBinding(sourceId: String, field: NamedSecretField): OAuthCredentialBinding? {
-        val guard = oauthGuard(sourceId, field)
-        if (!guard.exists()) return null
-        val json = org.json.JSONObject(guard.readText(StandardCharsets.UTF_8))
-        require(json.keys().asSequence().toSet() == setOf("version", "profile", "client", "realm", "scopes"))
-        require(json.getInt("version") == 1 && listOf("profile", "client", "realm").all { json.opt(it) is String })
-        val array = json.getJSONArray("scopes")
-        val scopes = List(array.length()) { array.get(it) as? String ?: error("scope") }
-        return OAuthCredentialBinding(json.getString("profile"), json.getString("client"), json.getString("realm"), scopes)
-    }
-
-    internal fun putOAuthNamed(sourceId: String, field: NamedSecretField, plaintext: String, binding: OAuthCredentialBinding, replaceConfirmed: Boolean) {
-        val all = namedFields(sourceId)
-        val existing = all.firstOrNull { it.field.id == field.id }
-        require(existing == null || existing.field == field)
-        require(existing == null || replaceConfirmed)
-        require(existing != null || all.size < 64)
-        val guard = oauthGuard(sourceId, field)
-        if (guard.exists()) require(oauthBinding(sourceId, field) == binding) { "OAuth client 不兼容" }
-        val json = org.json.JSONObject().put("version", 1).put("profile", binding.profileId).put("client", binding.clientId)
-            .put("realm", binding.realm).put("scopes", org.json.JSONArray(binding.scopes))
-        guard.parentFile?.let(::ensureDirectory)
-        atomicWrite(guard, json.toString().toByteArray(StandardCharsets.UTF_8))
-        putFile(namedFile(sourceId, field), sourceId, namedAad(field) + ":oauth", plaintext)
-    }
-
+    /** 仅用于识别旧 Host OAuth 遗留的 .oauth 伴生标记，保持旧受限凭据默认拒绝使用并可由用户显式删除。 */
     internal fun isOAuthRestricted(sourceId: String, field: NamedSecretField): Boolean = oauthGuard(sourceId, field).exists()
 
     internal fun namedState(sourceId: String, field: NamedSecretField): CredentialSecretState {

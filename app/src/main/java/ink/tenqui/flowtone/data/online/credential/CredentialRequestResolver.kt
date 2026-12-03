@@ -66,7 +66,7 @@ internal class CredentialRequestResolver(
                 var bearer: String? = null
                 for (field in snapshot.named.fields.sortedBy { it.id }) {
                     val stored = available[field.id]
-                    if (stored?.oauthRestricted == true && !sources.isOAuthCompatible(source.id, stored.field, installed)) {
+                    if (stored?.oauthRestricted == true) {
                         if (field.required) fail(CredentialResolutionError.CREDENTIAL_SCHEME_UNSUPPORTED)
                         continue
                     }

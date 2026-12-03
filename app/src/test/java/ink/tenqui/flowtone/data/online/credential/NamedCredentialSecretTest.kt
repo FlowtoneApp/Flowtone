@@ -124,4 +124,96 @@ class NamedCredentialSecretTest {
         assertEquals(CredentialSecretState.Unavailable, store.namedState(b, first))
         assertEquals(CredentialSecretState.Unavailable, store.namedState(a, second))
     }
+
+    @Test fun legacyOAuthRestrictedSecretRemainsRejectedUntilExplicitlyDeleted() {
+        val root = Files.createTempDirectory("legacy-oauth-guard").toFile()
+        val keys = Keys()
+        val grants = CredentialGrantStore(root.resolve("grants"))
+        val secrets = CredentialSecretStore(root.resolve("secrets"), keys)
+        val sources = CredentialSourceStore(root.resolve("sources")) { "cs_legacy-oauth" }
+        val repo = CredentialSourceRepository(sources, secrets, grants)
+        val account = repo.save(null, CredentialSourceInput(CredentialType.GenericAccount, "Account", "example.test"), emptyMap())
+        repo.putNamedSecret(account.id, first, "normal-cookie-secret")
+
+        val oauthField = NamedSecretField("oauth.access_token", NamedSecretType.Token)
+        writeLegacyOAuthSecretFixture(root.resolve("secrets"), keys.getOrCreateKey(), account.id, oauthField, "legacy-oauth-token")
+
+        assertEquals("normal-cookie-secret", (secrets.readNamed(account.id, first) as CredentialSecretReadResult.Available).plaintext)
+        val oauthStatus = repo.namedSecretFields(account.id).single { it.field == oauthField }
+        assertEquals(CredentialSecretState.Configured, oauthStatus.state)
+        assertTrue(oauthStatus.oauthRestricted)
+
+        val descriptor = ExtensionManifestParser.parseNormalized(
+            """{"formatVersion":2,"id":"flowtone.oauth.test","name":"Legacy","version":"1","author":"Test","entry":"main.js","capabilities":["artist.avatar.lookup"],"credentialRequests":[{"id":"session","type":"generic_account","label":"Session","realm":"example.test","description":"Test","origin":"https://example.test","namedFields":[{"id":"cookie.session_key","type":"cookie","required":true,"injection":"cookie","cookieName":"sid"},{"id":"oauth.access_token","type":"token","required":true,"injection":"bearer"}]}],"permissions":{"network":{"origins":["https://example.test"]}}}"""
+        )
+        val installed = InstalledExtension(descriptor, root, true, UUID.randomUUID().toString())
+        val request = descriptor.credentialRequests.single()
+        val match = repo.match(account, request)
+        assertFalse(match.fullyReady)
+        assertEquals(listOf("oauth.access_token"), match.restrictedFields)
+
+        val snapshot = CredentialRequestContractSnapshot.from(request)!!
+        val grantRepo = CredentialGrantRepository(grants, repo)
+        assertTrue(runCatching {
+            grantRepo.createOrReplace(installed, request.id, account.id, snapshot, installed.installationInstanceId!!) { installed }
+        }.isFailure)
+        grants.putOrReplace(CredentialGrant(installed.manifest.id, installed.installationInstanceId!!, request.id, account.id, snapshot, 1000L))
+        assertFalse(grantRepo.evaluate(installed, request.id).usable)
+
+        assertTrue(runCatching { repo.putNamedSecret(account.id, oauthField, "override") }.isFailure)
+        assertTrue(runCatching { repo.importNamedSecret(account.id, oauthField, "override", replaceConfirmed = true) }.isFailure)
+
+        val guardFile = root.resolve("secrets/${account.id}/named-v1/oauth.access_token~Token.oauth")
+        val guardBytes = guardFile.readBytes()
+        assertTrue(guardFile.delete())
+        assertEquals(CredentialSecretState.Unavailable, secrets.namedState(account.id, oauthField))
+        assertTrue(secrets.readNamed(account.id, oauthField) is CredentialSecretReadResult.Unavailable)
+
+        guardFile.writeBytes(guardBytes)
+        repo.deleteNamedSecret(account.id, oauthField)
+        assertFalse(guardFile.exists())
+        assertEquals(CredentialSecretState.NotConfigured, repo.namedSecretState(account.id, oauthField))
+        repo.importNamedSecret(account.id, oauthField, "manual-token", replaceConfirmed = false)
+        assertTrue(repo.match(account, request).fullyReady)
+        assertTrue(grantRepo.evaluate(installed, request.id).usable)
+    }
+
+    private fun writeLegacyOAuthSecretFixture(
+        secretRoot: java.io.File,
+        key: SecretKey,
+        sourceId: String,
+        field: NamedSecretField,
+        plaintext: String
+    ) {
+        val dir = secretRoot.resolve("$sourceId/named-v1").also { it.mkdirs() }
+        dir.resolve("${field.id}~${field.type.name}.oauth")
+            .writeText("""{"version":1,"profile":"flowtone-debug-test","client":"flowtone-debug-public","realm":"example.test","scopes":[]}""")
+        val aad = run {
+            val prefix = "flowtone.credential.secret.v1".toByteArray(Charsets.UTF_8)
+            val src = sourceId.toByteArray(Charsets.UTF_8)
+            val fld = "named-v1:${field.id}:${field.type.name}:oauth".toByteArray(Charsets.UTF_8)
+            java.nio.ByteBuffer.allocate(12 + prefix.size + src.size + fld.size)
+                .putInt(prefix.size).put(prefix)
+                .putInt(src.size).put(src)
+                .putInt(fld.size).put(fld)
+                .array()
+        }
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(javax.crypto.Cipher.ENCRYPT_MODE, key)
+            updateAAD(aad)
+        }
+        val iv = cipher.iv
+        val ciphertext = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+        val envelope = java.io.ByteArrayOutputStream().apply {
+            java.io.DataOutputStream(this).use { out ->
+                out.writeInt(0x46544353)
+                out.writeInt(1)
+                out.writeInt(iv.size)
+                out.writeInt(ciphertext.size)
+                out.write(iv)
+                out.write(ciphertext)
+            }
+        }.toByteArray()
+        dir.resolve("${field.id}~${field.type.name}.secret").writeBytes(envelope)
+    }
 }

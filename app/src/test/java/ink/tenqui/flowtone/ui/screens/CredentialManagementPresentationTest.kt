@@ -71,6 +71,16 @@ class CredentialManagementPresentationTest {
         val ready = account(states = mapOf(CredentialFieldId.Cookie to CredentialSecretState.Configured))
         assertTrue(CredentialSourceMatcher.match(ready, cookieRequest).fullyReady)
         assertTrue(candidateReason(ready, cookieRequest, CredentialSourceMatcher.match(ready, cookieRequest)).contains("可选择"))
+
+        val restricted = CredentialSourceMatch(
+            contractCompatible = true,
+            metadataCompatible = true,
+            secretReady = false,
+            restrictedFields = listOf("oauth.access_token")
+        )
+        val restrictedReason = candidateReason(ready, cookieRequest, restricted)
+        assertTrue(restrictedReason.contains("oauth.access_token"))
+        assertTrue(restrictedReason.contains("删除"))
     }
 
     @Test
