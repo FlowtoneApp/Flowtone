@@ -346,6 +346,38 @@ class ProviderEntityTest {
         assertEquals(emptyList<ProviderSong>(), cache.getOrLoad(userAKey) { calls++; emptyList() })
         assertEquals(listOf(foreignSong), cache.getOrLoad(otherProviderKey) { calls++; emptyList() })
         assertEquals(3, calls)
+
+        // Album song scoping preserves exact order, guest artists, and repeated tracks while filtering foreign providers
+        val intro = song("a", "intro", artist = "Host Artist")
+        val guest = song("a", "guest", artist = "Featured Artist")
+        val reprise = song("a", "intro", artist = "Host Artist")
+        assertEquals(
+            listOf(intro, guest, reprise),
+            providerScopedAlbumSongs(listOf(intro, foreignSong, guest, reprise), "a")
+        )
+
+        // Playlist summary conversion preserves creator and explicit songCount
+        val summary = ProviderPlaylist(
+            identity = ProviderEntityIdentity("a", "pl-42"),
+            title = "Public Picks",
+            creator = "Curator",
+            songCount = 9
+        )
+        val searchItem = summary.toSearchItem()
+        assertEquals(summary.identity, searchItem.identity)
+        assertEquals("Curator", searchItem.artist)
+        assertEquals(9, searchItem.songCount)
+        assertEquals(
+            listOf(summary),
+            providerScopedArtistPlaylists(
+                listOf(
+                    summary,
+                    summary.copy(title = "Duplicate"),
+                    summary.copy(identity = ProviderEntityIdentity("b", "pl-42"))
+                ),
+                "a"
+            )
+        )
     }
 
     private fun song(

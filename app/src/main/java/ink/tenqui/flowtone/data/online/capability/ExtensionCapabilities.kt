@@ -8,8 +8,10 @@ enum class AtomicCapabilityId(val value: String) {
     SearchLandingGet("search.landing.get"),
     CatalogSongsList("catalog.songs.list"),
     CatalogAlbumsList("catalog.albums.list"),
+    AlbumSongsRead("album.songs.read"),
     ArtistSongsList("artist.songs.list"),
     ArtistAlbumsList("artist.albums.list"),
+    ArtistPlaylistsList("artist.playlists.list"),
     PlaylistSongsRead("playlist.songs.read"),
     UserPlaylistsList("user.playlists.list"),
     UserLikedSongsList("user.liked.songs.list"),
@@ -93,6 +95,12 @@ object AtomicCapabilityDefinitions {
             order = 70
         ),
         AtomicCapabilityDefinition(
+            AtomicCapabilityId.AlbumSongsRead,
+            AtomicCapabilityGroup.Catalog,
+            "读取专辑歌曲",
+            order = 72
+        ),
+        AtomicCapabilityDefinition(
             AtomicCapabilityId.PlaylistSongsRead,
             AtomicCapabilityGroup.Playlist,
             "读取歌单歌曲",
@@ -151,6 +159,12 @@ object AtomicCapabilityDefinitions {
             AtomicCapabilityGroup.Artist,
             "读取歌手专辑",
             order = 114
+        ),
+        AtomicCapabilityDefinition(
+            AtomicCapabilityId.ArtistPlaylistsList,
+            AtomicCapabilityGroup.Artist,
+            "读取歌手歌单",
+            order = 116
         ),
         AtomicCapabilityDefinition(
             AtomicCapabilityId.ArtistMetadataLookup,
@@ -238,7 +252,8 @@ object SummaryCapabilityDefinitions {
                     AtomicCapabilityId.ArtistAvatarLookup,
                     AtomicCapabilityId.ArtistMetadataLookup,
                     AtomicCapabilityId.ArtistSongsList,
-                    AtomicCapabilityId.ArtistAlbumsList
+                    AtomicCapabilityId.ArtistAlbumsList,
+                    AtomicCapabilityId.ArtistPlaylistsList
                 )
             ),
             optionalCapabilities = setOf(AtomicCapabilityId.SearchArtistPage)
@@ -253,6 +268,7 @@ object SummaryCapabilityDefinitions {
                 )
             ),
             optionalCapabilities = setOf(
+                AtomicCapabilityId.AlbumSongsRead,
                 AtomicCapabilityId.CatalogSongsList,
                 AtomicCapabilityId.ArtistAlbumsList
             )
@@ -267,7 +283,8 @@ object SummaryCapabilityDefinitions {
             optionalCapabilities = setOf(
                 AtomicCapabilityId.UserPlaylistsList,
                 AtomicCapabilityId.UserLikedSongsList,
-                AtomicCapabilityId.HomePlaylistRecommendationsGet
+                AtomicCapabilityId.HomePlaylistRecommendationsGet,
+                AtomicCapabilityId.ArtistPlaylistsList
             )
         )
     )

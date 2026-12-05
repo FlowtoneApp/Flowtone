@@ -121,11 +121,109 @@ class JavaScriptMusicProviderContractTest {
         )
         val artist = searchPage.results.single() as ProviderArtist
         assertEquals("remote-artist-uuid", artist.id)
+        assertNull(provider.getAlbumSongs("remote-album-uuid"))
         assertNull(provider.getArtistSongs(artist.id))
         assertNull(provider.getArtistAlbums(artist.id))
+        assertNull(provider.getArtistPlaylists(artist.id))
         assertNull(provider.getSongs())
         assertNull(provider.getAlbums())
         assertEquals(listOf("searchPage"), invoker.calls.map { it.first })
+    }
+
+    @Test
+    fun albumSongsAndArtistPlaylistsPassOpaqueIdsPreserveAlbumOrderAndStayIsolatedFromUserPlaylists() = runBlocking {
+        val invoker = RecordingJsonInvoker("mock.provider") { method, request ->
+            when (method) {
+                "getAlbumSongs" -> {
+                    val albumId = requireNotNull(request).getString("id")
+                    JSONArray()
+                        .put(
+                            JSONObject()
+                                .put("id", "track-intro")
+                                .put("title", "Intro")
+                                .put("artist", "Album Owner")
+                                .put("album", JSONObject().put("id", albumId).put("title", "Comp Vol. 1"))
+                        )
+                        .put(
+                            JSONObject()
+                                .put("id", "track-guest")
+                                .put("title", "Guest Feature")
+                                .put("artist", "Guest Artist")
+                        )
+                        .put(
+                            JSONObject()
+                                .put("id", "track-intro")
+                                .put("title", "Intro")
+                                .put("artist", "Album Owner")
+                        )
+                        .toString()
+                }
+
+                "getArtistPlaylists" -> {
+                    val artistId = requireNotNull(request).getString("id")
+                    JSONArray()
+                        .put(
+                            JSONObject()
+                                .put("id", "pl-for-$artistId")
+                                .put("title", "Public Set")
+                                .put("creator", "Target User")
+                                .put("songCount", 12)
+                        )
+                        .put(
+                            JSONObject()
+                                .put("id", "pl-for-$artistId")
+                                .put("title", "Duplicate Set")
+                                .put("creator", "Ignored")
+                        )
+                        .toString()
+                }
+
+                else -> throw AssertionError("Unexpected method: $method")
+            }
+        }
+        val provider = JavaScriptMusicProvider(
+            runtime = invoker,
+            musicSources = setOf("example.com"),
+            capabilities = CanonicalAtomicCapabilitySet.of(
+                AtomicCapabilityId.AlbumSongsRead,
+                AtomicCapabilityId.ArtistPlaylistsList
+            )
+        )
+
+        val opaqueAlbumId = "ext:album/vol-1?edition=deluxe"
+        val opaqueArtistId = "ext:user/public-curator#77"
+        val albumSongs = requireNotNull(provider.getAlbumSongs("  $opaqueAlbumId  "))
+        val artistPlaylists = requireNotNull(provider.getArtistPlaylists("  $opaqueArtistId  "))
+
+        assertEquals(
+            listOf(
+                "getAlbumSongs" to opaqueAlbumId,
+                "getArtistPlaylists" to opaqueArtistId
+            ),
+            invoker.calls.map { (method, payload) -> method to payload?.getString("id") }
+        )
+        // Exact order, multi-artist track, and reprise duplicate are preserved
+        assertEquals(
+            listOf("track-intro", "track-guest", "track-intro"),
+            albumSongs.map { it.id }
+        )
+        assertEquals(
+            listOf("Album Owner", "Guest Artist", "Album Owner"),
+            albumSongs.map { it.artist }
+        )
+        assertEquals(1, artistPlaylists.size)
+        assertEquals(
+            ProviderEntityIdentity("mock.provider", "pl-for-$opaqueArtistId"),
+            artistPlaylists.single().identity
+        )
+        assertEquals("Target User", artistPlaylists.single().creator)
+        assertEquals(12, artistPlaylists.single().songCount)
+
+        // UserPlaylistsList was not declared -> must return null without calling getUserPlaylists
+        assertNull(provider.getUserPlaylists())
+        assertNull(provider.getAlbumSongs("   "))
+        assertNull(provider.getArtistPlaylists(""))
+        assertEquals(2, invoker.calls.size)
     }
 
     @Test

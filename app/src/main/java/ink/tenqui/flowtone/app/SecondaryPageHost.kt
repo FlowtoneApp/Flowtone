@@ -27,17 +27,20 @@ import ink.tenqui.flowtone.core.model.Song
 import ink.tenqui.flowtone.data.online.ProviderAlbum
 import ink.tenqui.flowtone.data.online.ProviderEntityIdentity
 import ink.tenqui.flowtone.data.online.ProviderLikedSongs
+import ink.tenqui.flowtone.data.online.ProviderPlaylistSearchItem
 import ink.tenqui.flowtone.data.online.ProviderSong
 import ink.tenqui.flowtone.data.online.displayTitleOrNull
+import ink.tenqui.flowtone.data.online.providerScopedAlbumSongs
 import ink.tenqui.flowtone.data.online.providerScopedArtistAlbums
+import ink.tenqui.flowtone.data.online.providerScopedArtistPlaylists
 import ink.tenqui.flowtone.data.online.providerScopedArtistSongs
-import ink.tenqui.flowtone.data.online.providerSongsForAlbum
 import ink.tenqui.flowtone.playback.PlaybackSource
 import ink.tenqui.flowtone.ui.components.PageTransitionScope
 import ink.tenqui.flowtone.ui.components.rightSwipeBackGesture
 import ink.tenqui.flowtone.ui.library.ArtistPage
 import ink.tenqui.flowtone.ui.library.ArtistAlbumsPage
 import ink.tenqui.flowtone.ui.library.ArtistHeroStateOwner
+import ink.tenqui.flowtone.ui.library.ArtistPlaylistsPage
 import ink.tenqui.flowtone.ui.library.ArtistSongsPage
 import ink.tenqui.flowtone.ui.library.ArtistTopBarStateOwner
 import ink.tenqui.flowtone.ui.library.artistTopBarContentOcclusion
@@ -192,11 +195,15 @@ internal fun SecondaryPageHost(
     onProviderSongQueueClick: (List<ProviderSong>, Int, PlaybackSource) -> Unit,
     onOpenAlbum: (Long) -> Unit,
     onOpenProviderAlbum: (ProviderAlbum) -> Unit,
+    onOpenProviderPlaylist: (ProviderPlaylistSearchItem) -> Unit = {},
     onRefreshProviderLikedSongs: (ProviderLikedSongs) -> Unit,
     onOpenArtistSongs: (ArtistDestinationIdentity) -> Unit,
     onOpenArtistAlbums: (ArtistDestinationIdentity) -> Unit,
+    onOpenArtistPlaylists: (ArtistDestinationIdentity) -> Unit = {},
+    onRetryProviderAlbumSongs: (String, String) -> Unit = { _, _ -> },
     onRetryProviderArtistSongs: (String, String) -> Unit = { _, _ -> },
     onRetryProviderArtistAlbums: (String, String) -> Unit = { _, _ -> },
+    onRetryProviderArtistPlaylists: (String, String) -> Unit = { _, _ -> },
     onFullTitleRequest: (String) -> Unit = {},
     onCloseSecondaryPage: () -> Unit,
     onOpenCredentialSources: () -> Unit,
@@ -661,40 +668,43 @@ internal fun SecondaryPageHost(
                     }
 
                     is AlbumDestinationIdentity.Provider -> {
-                        val album = navigationDestination.providerAlbum ?: return@Box
-                        val catalog = uiState.providerSongs[identity.providerId].orEmpty()
-                        val parentProviderArtist = (parentArtist as? ArtistDestinationIdentity.Provider)
-                            ?.takeIf { it.providerId == identity.providerId }
-                        val parentArtistKey = parentProviderArtist?.let {
-                            ProviderEntityIdentity(it.providerId, it.artistId)
+                        val albumEntityKey = ProviderEntityIdentity(identity.providerId, identity.albumId)
+                        val album = navigationDestination.providerAlbum
+                        val header = album?.collectionHeader() ?: ProviderSongCollectionHeader(
+                            key = albumEntityKey.stableKey,
+                            title = navigationDestination.title,
+                            subtitle = "在线专辑"
+                        )
+                        val rawAlbumSongs = uiState.providerAlbumSongs[albumEntityKey].orEmpty()
+                        val songs = remember(identity.providerId, rawAlbumSongs) {
+                            providerScopedAlbumSongs(rawAlbumSongs, identity.providerId)
                         }
-                        val artistSongs = parentArtistKey?.let { uiState.providerArtistSongs[it] }.orEmpty()
-                        val songs = remember(catalog, artistSongs, album) {
-                            providerSongsForAlbum(
-                                (catalog + artistSongs).distinctBy(ProviderSong::identity),
-                                album
-                            )
-                        }
-                        val catalogLoadState = uiState.providerSongCatalogLoadStates[identity.providerId]
-                        val effectiveLoadState = if (
-                            catalogLoadState == ProviderCatalogLoadState.Unavailable &&
-                            parentArtistKey != null
-                        ) {
-                            uiState.providerArtistSongLoadStates[parentArtistKey]
-                        } else {
-                            catalogLoadState
-                        }
+                        val albumLoadState = uiState.providerAlbumSongLoadStates[albumEntityKey]
+                        val albumTitle = album?.title ?: navigationDestination.title
                         ProviderSongCollectionDetailScreen(
-                            header = album.collectionHeader(),
+                            header = header,
                             songs = songs,
                             presentation = providerCatalogPresentation(
                                 hasContent = songs.isNotEmpty(),
-                                loadState = effectiveLoadState,
-                                isRefreshing = "extension:${identity.providerId}" in uiState.libraryRefreshingSources
+                                loadState = albumLoadState,
+                                isRefreshing = false
                             ),
                             presentationSessionKey = navigationEntryKey,
                             currentSong = currentSong,
                             isPlaying = isPlaying,
+                            playlistBatchActions = activeBatchActions,
+                            useVinylArtwork = true,
+                            emptyMessage = "该专辑暂无歌曲",
+                            errorMessage = if (albumLoadState == ProviderCatalogLoadState.Unavailable) {
+                                "当前在线来源不支持读取专辑曲目"
+                            } else {
+                                "专辑曲目加载失败"
+                            },
+                            onRetry = if (albumLoadState == ProviderCatalogLoadState.Failed) {
+                                { onRetryProviderAlbumSongs(identity.providerId, identity.albumId) }
+                            } else {
+                                null
+                            },
                             onSongClick = { queue, index ->
                                 onProviderSongQueueClick(
                                     queue,
@@ -702,7 +712,7 @@ internal fun SecondaryPageHost(
                                     PlaybackSource.providerAlbum(
                                         identity.providerId,
                                         identity.albumId,
-                                        album.title
+                                        albumTitle
                                     )
                                 )
                             },
@@ -743,6 +753,8 @@ internal fun SecondaryPageHost(
                                 ?.let { uiState.providerArtistSongs[it] }.orEmpty(),
                             providerAlbums = artistEntityKey
                                 ?.let { uiState.providerArtistAlbums[it] }.orEmpty(),
+                            providerPlaylists = artistEntityKey
+                                ?.let { uiState.providerArtistPlaylists[it] }.orEmpty(),
                             providerSongsLoadState = if (providerIdentity != null) {
                                 artistEntityKey?.let { uiState.providerArtistSongLoadStates[it] }
                             } else {
@@ -750,6 +762,11 @@ internal fun SecondaryPageHost(
                             },
                             providerAlbumsLoadState = if (providerIdentity != null) {
                                 artistEntityKey?.let { uiState.providerArtistAlbumLoadStates[it] }
+                            } else {
+                                ProviderCatalogLoadState.Loaded
+                            },
+                            providerPlaylistsLoadState = if (providerIdentity != null) {
+                                artistEntityKey?.let { uiState.providerArtistPlaylistLoadStates[it] }
                             } else {
                                 ProviderCatalogLoadState.Loaded
                             },
@@ -778,11 +795,15 @@ internal fun SecondaryPageHost(
                             },
                             onOpenAlbum = onOpenAlbum,
                             onOpenProviderAlbum = onOpenProviderAlbum,
+                            onOpenProviderPlaylist = onOpenProviderPlaylist,
                             onOpenAllSongs = {
                                 onOpenArtistSongs(artistDestination.identity)
                             },
                             onOpenAllAlbums = {
                                 onOpenArtistAlbums(artistDestination.identity)
+                            },
+                            onOpenAllPlaylists = {
+                                onOpenArtistPlaylists(artistDestination.identity)
                             },
                             onRetrySongs = {
                                 providerIdentity?.let { identity ->
@@ -792,6 +813,11 @@ internal fun SecondaryPageHost(
                             onRetryAlbums = {
                                 providerIdentity?.let { identity ->
                                     onRetryProviderArtistAlbums(identity.providerId, identity.artistId)
+                                }
+                            },
+                            onRetryPlaylists = {
+                                providerIdentity?.let { identity ->
+                                    onRetryProviderArtistPlaylists(identity.providerId, identity.artistId)
                                 }
                             },
                             pageTransition = pageScope,
@@ -910,6 +936,49 @@ internal fun SecondaryPageHost(
                             onRetryAlbums = {
                                 providerIdentity?.let { provider ->
                                     onRetryProviderArtistAlbums(provider.providerId, provider.artistId)
+                                }
+                            },
+                            onBack = onCloseSecondaryPage,
+                            pageTransition = pageScope,
+                            artistTopBarOcclusionProgress = artistTopBarOcclusionProgress,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+
+                    is SecondaryDestination.ArtistPlaylists -> {
+                        val identity = artistDestination.parentArtist
+                        val providerIdentity = identity as? ArtistDestinationIdentity.Provider
+                        val artistEntityKey = providerIdentity?.let {
+                            ProviderEntityIdentity(it.providerId, it.artistId)
+                        }
+                        val providerCollection = artistEntityKey
+                            ?.let { uiState.providerArtistPlaylists[it] }.orEmpty()
+                        val providerPlaylists = remember(providerIdentity, providerCollection) {
+                            if (providerIdentity != null) {
+                                providerScopedArtistPlaylists(
+                                    providerCollection,
+                                    providerIdentity.providerId
+                                )
+                            } else {
+                                emptyList()
+                            }
+                        }
+                        ArtistPlaylistsPage(
+                            entryKey = navigationEntryKey,
+                            artistCloudColor = checkNotNull(artistHeroStateOwner)
+                                .resolvedCloudColor
+                                ?: MaterialTheme.colorScheme.primaryContainer,
+                            hasLocalContent = identity.hasLocalContent,
+                            providerPlaylists = providerPlaylists,
+                            providerPlaylistsLoadState = if (providerIdentity != null) {
+                                artistEntityKey?.let { uiState.providerArtistPlaylistLoadStates[it] }
+                            } else {
+                                ProviderCatalogLoadState.Loaded
+                            },
+                            onOpenProviderPlaylist = onOpenProviderPlaylist,
+                            onRetryPlaylists = {
+                                providerIdentity?.let { provider ->
+                                    onRetryProviderArtistPlaylists(provider.providerId, provider.artistId)
                                 }
                             },
                             onBack = onCloseSecondaryPage,

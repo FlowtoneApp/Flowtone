@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListState
@@ -68,6 +69,7 @@ private fun LazyListScope.providerDetailStatusRows(
     pageTransition: PageTransitionScope,
     skeletonPageMotion: SongListViewportMotion?,
     skeletonEnterScope: PageElementEnterScope?,
+    onRetry: (() -> Unit)? = null,
     selectionSlotPadding: Dp = 0.dp
 ) {
     when (presentation) {
@@ -100,12 +102,22 @@ private fun LazyListScope.providerDetailStatusRows(
         }
         ProviderLibraryPresentation.Empty, ProviderLibraryPresentation.Error -> {
             item(key = "provider-detail-status") {
-                Text(
-                    text = if (presentation == ProviderLibraryPresentation.Error) errorMessage else emptyMessage,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 28.dp, vertical = 24.dp)
-                )
+                if (presentation == ProviderLibraryPresentation.Error && onRetry != null) {
+                    ArtistInlineRetryMessage(
+                        message = errorMessage,
+                        onRetry = onRetry,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 28.dp, vertical = 16.dp)
+                    )
+                } else {
+                    Text(
+                        text = if (presentation == ProviderLibraryPresentation.Error) errorMessage else emptyMessage,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 28.dp, vertical = 24.dp)
+                    )
+                }
             }
         }
         ProviderLibraryPresentation.Ready, ProviderLibraryPresentation.Refreshing -> Unit
@@ -353,8 +365,9 @@ internal fun ProviderPlaylistSearchItem.collectionHeader() = ProviderSongCollect
     title = title,
     subtitle = artist.ifBlank { "在线歌单" },
     artwork = artwork,
-    songCount = metadata?.firstOrNull { it.type == "track_count" }?.value
-        ?.takeIf { it in 0..Int.MAX_VALUE.toLong() }?.toInt()
+    songCount = songCount
+        ?: metadata?.firstOrNull { it.type == "track_count" }?.value
+            ?.takeIf { it in 0..Int.MAX_VALUE.toLong() }?.toInt()
 )
 
 @SuppressLint("ModifierParameter")
@@ -372,15 +385,17 @@ internal fun ProviderSongCollectionDetailScreen(
         { _, _, _ -> Modifier },
     onCollapseProgressStateChange: (State<Float>?) -> Unit = {},
     headerModifier: Modifier = Modifier,
-    emptyMessage: String = "未找到该专辑的在线歌曲",
+    emptyMessage: String = "该专辑暂无歌曲",
     errorMessage: String = "当前在线来源无法读取该专辑的歌曲",
+    onRetry: (() -> Unit)? = null,
     playlistBatchActions: PlaylistBatchActions? = null,
+    useVinylArtwork: Boolean = playlistBatchActions == null,
     headerAction: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val listState = remember(header.key) { LazyListState() }
     val presentedSongs = remember(songs) { songs.map(ProviderSong::toPresentationSong) }
-    val songKeys = remember(songs) { songs.map { it.identity.stableKey } }
+    val songKeys = remember(songs) { providerPlaylistSelectionKeys(songs.map { it.identity }) }
     val currentUri = currentSong?.uri
     val vinylMotionActive = isPlaying && presentedSongs.any { it.uri == currentUri }
     val headerContent: @Composable () -> Unit = {
@@ -392,7 +407,7 @@ internal fun ProviderSongCollectionDetailScreen(
             releaseMetadata = header.releaseMetadata,
             artworkUri = null,
             extensionArtwork = header.artwork,
-            useVinylArtwork = playlistBatchActions == null,
+            useVinylArtwork = useVinylArtwork,
             useLikedArtwork = header.likedArtwork,
             vinylMotionActive = vinylMotionActive,
             modifier = pageTransition.elementModifier(0),
@@ -453,8 +468,14 @@ internal fun ProviderSongCollectionDetailScreen(
                 headerContent = headerContent,
                 emptyRows = {
                     providerDetailStatusRows(
-                        presentation, emptyMessage, errorMessage, pageTransition,
-                        skeletonPageMotion, skeletonEnterScope, SelectionSlotPadding
+                        presentation = presentation,
+                        emptyMessage = emptyMessage,
+                        errorMessage = errorMessage,
+                        pageTransition = pageTransition,
+                        skeletonPageMotion = skeletonPageMotion,
+                        skeletonEnterScope = skeletonEnterScope,
+                        onRetry = onRetry,
+                        selectionSlotPadding = SelectionSlotPadding
                     )
                 }
             )
@@ -496,13 +517,18 @@ internal fun ProviderSongCollectionDetailScreen(
             }
             if (presentedSongs.isEmpty()) {
                 providerDetailStatusRows(
-                    presentation, emptyMessage, errorMessage, pageTransition,
-                    skeletonPageMotion, skeletonEnterScope
+                    presentation = presentation,
+                    emptyMessage = emptyMessage,
+                    errorMessage = errorMessage,
+                    pageTransition = pageTransition,
+                    skeletonPageMotion = skeletonPageMotion,
+                    skeletonEnterScope = skeletonEnterScope,
+                    onRetry = onRetry
                 )
             } else {
                 itemsIndexed(
                     items = presentedSongs,
-                    key = { index, _ -> songs[index].identity.stableKey }
+                    key = { index, _ -> songKeys[index] }
                 ) { index, song ->
                     val songKey = songKeys[index]
                     val animationOrder = songListAnimationOrder(songKey, songPageMotion.keys)

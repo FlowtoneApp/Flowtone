@@ -118,6 +118,14 @@ class JavaScriptMusicProvider internal constructor(
         return parseAlbumList(runtime.invokeJson("getAlbums"))
     }
 
+    override suspend fun getAlbumSongs(albumId: String): List<ProviderSong>? {
+        if (AtomicCapabilityId.AlbumSongsRead !in capabilities) return null
+        val normalizedId = albumId.trim().takeIf(String::isNotEmpty) ?: return null
+        return parseOrderedSongList(
+            runtime.invokeJson("getAlbumSongs", JSONObject().put("id", normalizedId))
+        )
+    }
+
     override suspend fun getArtistSongs(artistId: String): List<ProviderSong>? {
         if (AtomicCapabilityId.ArtistSongsList !in capabilities) return null
         val normalizedId = artistId.trim().takeIf(String::isNotEmpty) ?: return null
@@ -131,6 +139,14 @@ class JavaScriptMusicProvider internal constructor(
         val normalizedId = artistId.trim().takeIf(String::isNotEmpty) ?: return null
         return parseAlbumList(
             runtime.invokeJson("getArtistAlbums", JSONObject().put("id", normalizedId))
+        )
+    }
+
+    override suspend fun getArtistPlaylists(artistId: String): List<ProviderPlaylist>? {
+        if (AtomicCapabilityId.ArtistPlaylistsList !in capabilities) return null
+        val normalizedId = artistId.trim().takeIf(String::isNotEmpty) ?: return null
+        return parsePlaylists(
+            runtime.invokeJson("getArtistPlaylists", JSONObject().put("id", normalizedId))
         )
     }
 
@@ -203,14 +219,17 @@ class JavaScriptMusicProvider internal constructor(
         return JSONObject(runtime.invokeJson("setLikedSongState", request)).opt("success") == true
     }
 
-    private fun parseSongList(raw: String): List<ProviderSong> {
+    private fun parseOrderedSongList(raw: String): List<ProviderSong> {
         val values = JSONArray(raw)
         return buildList {
             repeat(values.length()) { index ->
                 parseSong(values.optJSONObject(index), ProviderSearchCategory.Single)?.let(::add)
             }
-        }.distinctBy(ProviderSong::identity)
+        }
     }
+
+    private fun parseSongList(raw: String): List<ProviderSong> =
+        parseOrderedSongList(raw).distinctBy(ProviderSong::identity)
 
     override suspend fun getPlaybackResource(song: ProviderSong): ExtensionPlaybackResource? {
         if (AtomicCapabilityId.PlaybackResourceResolve !in capabilities) return null
@@ -322,12 +341,17 @@ class JavaScriptMusicProvider internal constructor(
     private fun parsePlaylist(item: JSONObject): ProviderPlaylistSearchItem? {
         val remoteId = item.optString("id").trim().takeIf(String::isNotEmpty) ?: return null
         val title = item.optString("title").trim().takeIf(String::isNotEmpty) ?: return null
+        val metadata = parseMetadata(item)
+        val songCount = item.optNonNegativeInt("songCount")
+            ?: metadata?.firstOrNull { it.type == "track_count" }?.value
+                ?.takeIf { it <= Int.MAX_VALUE.toLong() }?.toInt()
         return ProviderPlaylistSearchItem(
             identity = ProviderEntityIdentity(runtime.extensionId, remoteId),
             title = title,
             artist = item.optString("artist").trim(),
             artwork = parseArtwork(item, "artworkUrl"),
-            metadata = parseMetadata(item),
+            songCount = songCount,
+            metadata = metadata,
             songs = parsePlaylistSongs(item)
         )
     }

@@ -49,8 +49,10 @@ class ExtensionManifestV2ParserTest {
             v2Manifest(
                 capabilities = listOf(
                     "search.artist.page",
+                    "album.songs.read",
                     "artist.songs.list",
-                    "artist.albums.list"
+                    "artist.albums.list",
+                    "artist.playlists.list"
                 )
             )
         )
@@ -58,14 +60,16 @@ class ExtensionManifestV2ParserTest {
             v2Manifest(capabilities = listOf("search.artist.page"))
         )
         val unimplementedProfile = ExtensionManifestParser.parseNormalized(
-            v2Manifest(capabilities = listOf("artist.profile.get", "artist.playlists.list"))
+            v2Manifest(capabilities = listOf("artist.profile.get"))
         )
 
         assertEquals(
             setOf(
                 AtomicCapabilityId.SearchArtistPage,
+                AtomicCapabilityId.AlbumSongsRead,
                 AtomicCapabilityId.ArtistSongsList,
-                AtomicCapabilityId.ArtistAlbumsList
+                AtomicCapabilityId.ArtistAlbumsList,
+                AtomicCapabilityId.ArtistPlaylistsList
             ),
             artistWorks.canonicalCapabilities.values
         )
@@ -86,7 +90,7 @@ class ExtensionManifestV2ParserTest {
 
         assertTrue(unimplementedProfile.canonicalCapabilities.values.isEmpty())
         assertEquals(
-            listOf("artist.profile.get", "artist.playlists.list"),
+            listOf("artist.profile.get"),
             unimplementedProfile.unknownAtomicCapabilityIds
         )
 

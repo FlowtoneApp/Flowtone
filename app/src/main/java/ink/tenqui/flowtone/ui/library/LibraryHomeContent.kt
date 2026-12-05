@@ -34,6 +34,7 @@ import ink.tenqui.flowtone.data.online.ProviderLikedSongs
 import ink.tenqui.flowtone.data.online.ProviderPlaylistSearchItem
 import ink.tenqui.flowtone.data.online.ProviderSong
 import ink.tenqui.flowtone.data.online.toPresentationSong
+import ink.tenqui.flowtone.data.online.toSearchItem
 import ink.tenqui.flowtone.playback.PlaybackSource
 import ink.tenqui.flowtone.ui.components.*
 import ink.tenqui.flowtone.viewmodel.MusicUiState
@@ -316,9 +317,7 @@ internal fun LibraryHomeContent(
                         key = { index, _ -> playlistRowKeys[index] }
                     ) { index, playlist ->
                         val openPlaylist = {
-                            onOpenProviderPlaylist(
-                                ProviderPlaylistSearchItem(playlist.identity, playlist.title, playlist.creator, playlist.artwork, playlist.metadata)
-                            )
+                            onOpenProviderPlaylist(playlist.toSearchItem())
                         }
                         val rowKey = playlistRowKeys[index]
                         val asyncEnterScope = playlistEnterScope?.takeIf { rowKey !in initialPlaylistRowKeys }

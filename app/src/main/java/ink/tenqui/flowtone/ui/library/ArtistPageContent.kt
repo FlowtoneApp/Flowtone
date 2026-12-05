@@ -49,7 +49,8 @@ internal fun artistMetadataStatisticsText(songCount: Int?, albumCount: Int?): St
 internal data class ArtistPageContentVisibility(
     val showStatistics: Boolean,
     val showSongs: Boolean,
-    val showAlbums: Boolean
+    val showAlbums: Boolean,
+    val showPlaylists: Boolean = false
 )
 
 internal enum class ArtistPrimaryContentPresentation {
@@ -68,8 +69,10 @@ internal enum class ArtistSectionPresentation {
 
 internal const val ArtistLoadingSkeletonCount = 7
 internal const val ArtistAlbumLoadingSkeletonCount = 4
+internal const val ArtistPlaylistLoadingSkeletonCount = 4
 internal const val ArtistSongPreviewLimit = 10
 internal const val ArtistAlbumPreviewLimit = 6
+internal const val ArtistPlaylistPreviewLimit = 6
 
 internal fun <T> artistSongPreview(items: List<T>): List<T> =
     items.take(ArtistSongPreviewLimit)
@@ -77,8 +80,14 @@ internal fun <T> artistSongPreview(items: List<T>): List<T> =
 internal fun <T> artistAlbumPreview(items: List<T>): List<T> =
     items.take(ArtistAlbumPreviewLimit)
 
+internal fun <T> artistPlaylistPreview(items: List<T>): List<T> =
+    items.take(ArtistPlaylistPreviewLimit)
+
 internal fun artistAlbumPreviewHasTrailingAction(albumCount: Int): Boolean =
     albumCount > ArtistAlbumPreviewLimit
+
+internal fun artistPlaylistPreviewHasTrailingAction(playlistCount: Int): Boolean =
+    playlistCount > ArtistPlaylistPreviewLimit
 
 internal fun artistSongsSectionTitle(providerOrderTitle: String?): String =
     providerOrderTitle?.trim()?.takeIf(String::isNotEmpty) ?: "歌曲"
@@ -103,6 +112,9 @@ internal class ArtistScrollStateOwner internal constructor(
     var albumsPreviewPosition: ArtistScrollPosition = ArtistScrollPosition()
         private set
 
+    var playlistsPreviewPosition: ArtistScrollPosition = ArtistScrollPosition()
+        private set
+
     fun update(firstVisibleItemIndex: Int, firstVisibleItemScrollOffset: Int) {
         position = ArtistScrollPosition(
             firstVisibleItemIndex = firstVisibleItemIndex.coerceAtLeast(0),
@@ -115,6 +127,16 @@ internal class ArtistScrollStateOwner internal constructor(
         firstVisibleItemScrollOffset: Int
     ) {
         albumsPreviewPosition = ArtistScrollPosition(
+            firstVisibleItemIndex = firstVisibleItemIndex.coerceAtLeast(0),
+            firstVisibleItemScrollOffset = firstVisibleItemScrollOffset.coerceAtLeast(0)
+        )
+    }
+
+    fun updatePlaylistsPreview(
+        firstVisibleItemIndex: Int,
+        firstVisibleItemScrollOffset: Int
+    ) {
+        playlistsPreviewPosition = ArtistScrollPosition(
             firstVisibleItemIndex = firstVisibleItemIndex.coerceAtLeast(0),
             firstVisibleItemScrollOffset = firstVisibleItemScrollOffset.coerceAtLeast(0)
         )
@@ -175,6 +197,19 @@ internal fun artistAlbumsSectionPresentation(
     else -> ArtistSectionPresentation.Empty
 }
 
+internal fun artistPlaylistsSectionPresentation(
+    hasLocalContent: Boolean,
+    hasPlaylists: Boolean,
+    loadState: ProviderCatalogLoadState?
+): ArtistSectionPresentation = when {
+    hasLocalContent -> ArtistSectionPresentation.Hidden
+    hasPlaylists -> ArtistSectionPresentation.Ready
+    loadState == ProviderCatalogLoadState.Unavailable -> ArtistSectionPresentation.Hidden
+    loadState == null || loadState == ProviderCatalogLoadState.Loading -> ArtistSectionPresentation.Loading
+    loadState == ProviderCatalogLoadState.Failed -> ArtistSectionPresentation.Error
+    else -> ArtistSectionPresentation.Empty
+}
+
 internal fun artistLoadingSkeletonKeys(
     skeletonCount: Int = ArtistLoadingSkeletonCount
 ): List<String> = List(skeletonCount.coerceAtLeast(0)) { index ->
@@ -187,24 +222,57 @@ internal fun artistAlbumLoadingSkeletonKeys(
     "artist-album-loading-skeleton-$index"
 }
 
+internal fun artistPlaylistLoadingSkeletonKeys(
+    skeletonCount: Int = ArtistPlaylistLoadingSkeletonCount
+): List<String> = List(skeletonCount.coerceAtLeast(0)) { index ->
+    "artist-playlist-loading-skeleton-$index"
+}
+
+internal fun artistOverviewSectionVisible(
+    presentation: ArtistSectionPresentation,
+    hasLocalContent: Boolean,
+    showEmptyWhenLocal: Boolean = false
+): Boolean = when (presentation) {
+    ArtistSectionPresentation.Loading,
+    ArtistSectionPresentation.Ready,
+    ArtistSectionPresentation.Error -> true
+    ArtistSectionPresentation.Empty -> hasLocalContent && showEmptyWhenLocal
+    ArtistSectionPresentation.Hidden -> false
+}
+
 internal fun artistPageContentVisibility(
     hasLocalContent: Boolean,
     hasSongs: Boolean = false,
     songsLoading: Boolean = false,
     hasAlbums: Boolean,
+    hasPlaylists: Boolean = false,
     hasStatistics: Boolean = hasLocalContent
 ): ArtistPageContentVisibility = ArtistPageContentVisibility(
     showStatistics = hasStatistics,
     showSongs = hasLocalContent || hasSongs || songsLoading,
-    showAlbums = hasAlbums
+    showAlbums = hasAlbums,
+    showPlaylists = !hasLocalContent && hasPlaylists
 )
 
 internal fun artistPageContentVisibility(
     songsPresentation: ArtistSectionPresentation,
     albumsPresentation: ArtistSectionPresentation,
-    hasStatistics: Boolean
+    playlistsPresentation: ArtistSectionPresentation = ArtistSectionPresentation.Hidden,
+    hasStatistics: Boolean,
+    hasLocalContent: Boolean = false
 ): ArtistPageContentVisibility = ArtistPageContentVisibility(
     showStatistics = hasStatistics,
-    showSongs = songsPresentation != ArtistSectionPresentation.Hidden,
-    showAlbums = albumsPresentation != ArtistSectionPresentation.Hidden
+    showSongs = artistOverviewSectionVisible(
+        presentation = songsPresentation,
+        hasLocalContent = hasLocalContent,
+        showEmptyWhenLocal = true
+    ),
+    showAlbums = artistOverviewSectionVisible(
+        presentation = albumsPresentation,
+        hasLocalContent = hasLocalContent
+    ),
+    showPlaylists = artistOverviewSectionVisible(
+        presentation = playlistsPresentation,
+        hasLocalContent = hasLocalContent
+    )
 )

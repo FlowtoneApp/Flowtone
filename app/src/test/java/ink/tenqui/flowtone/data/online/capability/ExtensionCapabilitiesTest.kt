@@ -94,16 +94,39 @@ class ExtensionCapabilitiesTest {
             AtomicCapabilityId.ArtistAlbumsList
         )
         assertSummary(
+            SummaryCapabilityId.Artist,
+            SummaryCapabilityStatus.Supported,
+            AtomicCapabilityId.ArtistPlaylistsList
+        )
+        assertSummary(
             SummaryCapabilityId.Album,
             SummaryCapabilityStatus.Partial,
             AtomicCapabilityId.ArtistAlbumsList
+        )
+        assertSummary(
+            SummaryCapabilityId.Album,
+            SummaryCapabilityStatus.Partial,
+            AtomicCapabilityId.AlbumSongsRead
+        )
+        assertSummary(
+            SummaryCapabilityId.Album,
+            SummaryCapabilityStatus.Supported,
+            AtomicCapabilityId.SearchAlbumPage,
+            AtomicCapabilityId.AlbumSongsRead
+        )
+        assertSummary(
+            SummaryCapabilityId.Playlist,
+            SummaryCapabilityStatus.Partial,
+            AtomicCapabilityId.ArtistPlaylistsList
         )
         assertEquals(
             ExtensionRuntimeRequirements(artistAvatar = false, artistMetadata = false, musicProvider = true),
             ExtensionRuntimeCapabilityPolicy.registrationRequirements(
                 CanonicalAtomicCapabilitySet.of(
+                    AtomicCapabilityId.AlbumSongsRead,
                     AtomicCapabilityId.ArtistSongsList,
-                    AtomicCapabilityId.ArtistAlbumsList
+                    AtomicCapabilityId.ArtistAlbumsList,
+                    AtomicCapabilityId.ArtistPlaylistsList
                 )
             )
         )

@@ -4,6 +4,7 @@ import ink.tenqui.flowtone.app.ArtistDestinationIdentity
 import ink.tenqui.flowtone.app.SecondaryDestination
 import ink.tenqui.flowtone.app.SecondaryNavigationState
 import ink.tenqui.flowtone.app.SecondaryPage
+import ink.tenqui.flowtone.app.activeProviderAlbumDemand
 import ink.tenqui.flowtone.app.activeProviderArtistDemand
 import ink.tenqui.flowtone.core.online.ExtensionTrackRef
 import ink.tenqui.flowtone.data.online.ExtensionRuntimeState
@@ -657,14 +658,14 @@ class ProviderLibraryCatalogCoordinatorTest {
             coordinator.setActiveProviderArtistDemand(
                 ActiveProviderArtistDemand(
                     ProviderEntityIdentity("a", "ext:user/alpha-1"),
-                    ProviderArtistWorkRequirement.SongsAndAlbums,
+                    ProviderArtistWorkRequirement.All,
                     sessionKey = 1L
                 )
             )
             coordinator.setActiveProviderArtistDemand(
                 ActiveProviderArtistDemand(
                     ProviderEntityIdentity("a", "ext:user/beta-2"),
-                    ProviderArtistWorkRequirement.SongsAndAlbums,
+                    ProviderArtistWorkRequirement.All,
                     sessionKey = 2L
                 )
             )
@@ -699,7 +700,7 @@ class ProviderLibraryCatalogCoordinatorTest {
             coordinator.setActiveProviderArtistDemand(
                 ActiveProviderArtistDemand(
                     userA,
-                    ProviderArtistWorkRequirement.SongsAndAlbums,
+                    ProviderArtistWorkRequirement.All,
                     sessionKey = 3L
                 )
             )
@@ -728,7 +729,7 @@ class ProviderLibraryCatalogCoordinatorTest {
             val album = ProviderAlbum(ProviderEntityIdentity("a", "album-1"), "Album 1", "Artist")
 
             coordinator.setActiveProviderArtistDemand(
-                ActiveProviderArtistDemand(artist, ProviderArtistWorkRequirement.SongsAndAlbums, sessionKey = 1L)
+                ActiveProviderArtistDemand(artist, ProviderArtistWorkRequirement.All, sessionKey = 1L)
             )
             yield()
 
@@ -771,7 +772,7 @@ class ProviderLibraryCatalogCoordinatorTest {
             )
             val artist = ProviderEntityIdentity("a", "artist-1")
             unsupportedCoordinator.setActiveProviderArtistDemand(
-                ActiveProviderArtistDemand(artist, ProviderArtistWorkRequirement.SongsAndAlbums, sessionKey = 1L)
+                ActiveProviderArtistDemand(artist, ProviderArtistWorkRequirement.All, sessionKey = 1L)
             )
             yield()
             assertEquals(
@@ -782,8 +783,13 @@ class ProviderLibraryCatalogCoordinatorTest {
                 ProviderCatalogLoadState.Unavailable,
                 unsupportedCoordinator.state.value.providerArtistAlbumLoadStates[artist]
             )
+            assertEquals(
+                ProviderCatalogLoadState.Unavailable,
+                unsupportedCoordinator.state.value.providerArtistPlaylistLoadStates[artist]
+            )
             assertTrue(unsupportedGateway.artistSongCalls.isEmpty())
             assertTrue(unsupportedGateway.artistAlbumCalls.isEmpty())
+            assertTrue(unsupportedGateway.artistPlaylistCalls.isEmpty())
 
             // Runtime reload invalidates old in-flight artist request and reloads active artist under new generation
             val gateway = FakeGateway(AtomicCapabilityId.ArtistSongsList)
@@ -793,7 +799,7 @@ class ProviderLibraryCatalogCoordinatorTest {
                 onFailure = { _, _, _ -> }
             )
             coordinator.setActiveProviderArtistDemand(
-                ActiveProviderArtistDemand(artist, ProviderArtistWorkRequirement.SongsAndAlbums, sessionKey = 1L)
+                ActiveProviderArtistDemand(artist, ProviderArtistWorkRequirement.All, sessionKey = 1L)
             )
             yield()
             assertEquals(1, gateway.artistSongCalls.size)
@@ -1160,14 +1166,209 @@ class ProviderLibraryCatalogCoordinatorTest {
         }
     }
 
+    @Test
+    fun albumSongsLoadIndependentlyFromCatalogAndArtistPreserveOrderAndRecoverOnlyWhenVisible() = runBlocking {
+        withTimeout(5_000) {
+            val gateway = FakeGateway(
+                AtomicCapabilityId.AlbumSongsRead,
+                AtomicCapabilityId.ArtistSongsList,
+                AtomicCapabilityId.ArtistAlbumsList,
+                AtomicCapabilityId.CatalogSongsList
+            )
+            val coordinator = ProviderLibraryCatalogCoordinator(this, gateway, { _, _, _ -> })
+            val album1 = ProviderAlbum(ProviderEntityIdentity("a", "ext:album/101"), "Comp One", "Various")
+            val album2 = ProviderAlbum(ProviderEntityIdentity("a", "ext:album/202"), "Album Two", "Artist Two")
+            val artistA = ArtistDestinationIdentity.Provider("a", "user-a", "User A", null)
+
+            // 1. Open Album 1 directly from Search -> does NOT load catalog songs or artist songs
+            var nav = SecondaryNavigationState().push(SecondaryDestination.Album(album1))
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            coordinator.setActiveProviderAlbumDemand(activeProviderAlbumDemand(nav.currentEntry))
+            yield()
+
+            assertEquals(listOf("ext:album/101"), gateway.albumSongCalls.map { it.albumId })
+            assertTrue(gateway.songCalls.isEmpty())
+            assertTrue(gateway.artistSongCalls.isEmpty())
+
+            val intro = ProviderSong(ExtensionTrackRef("a", "t-1"), "Intro", "Host Artist")
+            val guest = ProviderSong(ExtensionTrackRef("a", "t-2"), "Guest Cut", "Featured Guest")
+            val reprise = ProviderSong(ExtensionTrackRef("a", "t-1"), "Intro Reprise", "Host Artist")
+            gateway.albumSongCalls.single().result.complete(listOf(intro, guest, reprise))
+            yield()
+
+            // Preserves order, multi-artist track, and reprise duplicate; isolated from album 2
+            assertEquals(
+                listOf(intro, guest, reprise),
+                coordinator.state.value.providerAlbumSongs[album1.identity]
+            )
+            assertFalse(album2.identity in coordinator.state.value.providerAlbumSongs)
+
+            // 2. Opening the same Album 1 from Artist page reuses cache without issuing new album request
+            nav = SecondaryNavigationState()
+                .push(SecondaryDestination.Artist(artistA))
+                .push(SecondaryDestination.Album(album1, parentArtist = artistA))
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            coordinator.setActiveProviderAlbumDemand(activeProviderAlbumDemand(nav.currentEntry))
+            yield()
+            assertEquals(1, gateway.albumSongCalls.size)
+            assertTrue(gateway.artistSongCalls.isEmpty())
+
+            // 3. Open Album 2 -> fails -> retry succeeds
+            nav = nav.pop().push(SecondaryDestination.Album(album2, parentArtist = artistA))
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            coordinator.setActiveProviderAlbumDemand(activeProviderAlbumDemand(nav.currentEntry))
+            yield()
+            assertEquals(listOf("ext:album/101", "ext:album/202"), gateway.albumSongCalls.map { it.albumId })
+            gateway.albumSongCalls[1].result.completeExceptionally(IllegalStateException("album 500"))
+            yield()
+            assertEquals(
+                ProviderCatalogLoadState.Failed,
+                coordinator.state.value.providerAlbumSongLoadStates[album2.identity]
+            )
+            // Album 1 cache remains untouched
+            assertEquals(
+                listOf(intro, guest, reprise),
+                coordinator.state.value.providerAlbumSongs[album1.identity]
+            )
+
+            coordinator.retryProviderAlbumSongs("a", "ext:album/202")
+            yield()
+            assertEquals(3, gateway.albumSongCalls.size)
+            assertTrue(gateway.albumSongCalls[2].refresh)
+            gateway.albumSongCalls[2].result.complete(listOf(song("al2-song")))
+            yield()
+            assertEquals(
+                listOf(song("al2-song")),
+                coordinator.state.value.providerAlbumSongs[album2.identity]
+            )
+
+            // 4. Runtime reload while staying on Album 2 reloads ONLY Album 2 (invisible Artist A & Album 1 = 0 calls)
+            gateway.albumSongCalls.clear()
+            gateway.runtimeState.value = ExtensionRuntimeState(generation = 2, isReloading = true)
+            coordinator.invalidateRuntime()
+            gateway.runtimeState.value = ExtensionRuntimeState(generation = 2, isReloading = false)
+            coordinator.reloadRequestedProviderData()
+            yield()
+
+            assertEquals(listOf("ext:album/202"), gateway.albumSongCalls.map { it.albumId })
+            assertTrue(gateway.artistSongCalls.isEmpty())
+            assertTrue(gateway.artistAlbumCalls.isEmpty())
+            gateway.albumSongCalls.single().result.complete(listOf(song("al2-gen2")))
+            yield()
+            assertEquals(
+                listOf(song("al2-gen2")),
+                coordinator.state.value.providerAlbumSongs[album2.identity]
+            )
+
+            // 5. Extension without album.songs.read marks Unavailable immediately with 0 calls
+            val legacyGateway = FakeGateway(AtomicCapabilityId.SearchAlbumPage)
+            val legacyCoordinator = ProviderLibraryCatalogCoordinator(this, legacyGateway, { _, _, _ -> })
+            legacyCoordinator.setActiveProviderAlbumDemand(
+                ActiveProviderAlbumDemand(album1.identity, sessionKey = 1L)
+            )
+            yield()
+            assertEquals(
+                ProviderCatalogLoadState.Unavailable,
+                legacyCoordinator.state.value.providerAlbumSongLoadStates[album1.identity]
+            )
+            assertTrue(legacyGateway.albumSongCalls.isEmpty())
+        }
+    }
+
+    @Test
+    fun artistPublicPlaylistsIsolateUsersStaySeparateFromAccountUserPlaylistsAndRecoverByPageType() = runBlocking {
+        withTimeout(5_000) {
+            val gateway = FakeGateway(
+                AtomicCapabilityId.UserPlaylistsList,
+                AtomicCapabilityId.ArtistSongsList,
+                AtomicCapabilityId.ArtistAlbumsList,
+                AtomicCapabilityId.ArtistPlaylistsList
+            )
+            val coordinator = ProviderLibraryCatalogCoordinator(this, gateway, { _, _, _ -> })
+            val userA = ArtistDestinationIdentity.Provider("a", "user-a", "User A", null)
+            val userB = ArtistDestinationIdentity.Provider("a", "user-b", "User B", null)
+            val userAKey = ProviderEntityIdentity("a", "user-a")
+            val userBKey = ProviderEntityIdentity("a", "user-b")
+
+            // Load current account user playlists (Library)
+            coordinator.loadProviderUserPlaylists("a")
+            yield()
+            val accountPlaylist = ProviderPlaylist(ProviderEntityIdentity("a", "pl-account"), "My Account Playlist", "Me")
+            gateway.userPlaylistCalls.single().complete(listOf(accountPlaylist))
+            yield()
+
+            // Visit User A detail -> loads songs, albums, and User A public playlists
+            var nav = SecondaryNavigationState().push(SecondaryDestination.Artist(userA))
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            yield()
+            val plA = ProviderPlaylist(ProviderEntityIdentity("a", "pl-a"), "User A Public", "User A", songCount = 5)
+            gateway.artistSongCalls.single().result.complete(emptyList())
+            gateway.artistAlbumCalls.single().result.complete(emptyList())
+            gateway.artistPlaylistCalls.single().result.complete(listOf(plA))
+            yield()
+
+            // Visit User B detail -> isolated from User A and from account playlists
+            nav = nav.push(SecondaryDestination.Artist(userB))
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            yield()
+            val plB = ProviderPlaylist(ProviderEntityIdentity("a", "pl-b"), "User B Public", "User B", songCount = 3)
+            gateway.artistSongCalls.last().result.complete(listOf(song("b-song")))
+            gateway.artistAlbumCalls.last().result.complete(emptyList())
+            gateway.artistPlaylistCalls.last().result.complete(listOf(plB))
+            yield()
+
+            assertEquals(listOf(accountPlaylist), coordinator.state.value.providerUserPlaylists["a"])
+            assertEquals(listOf(plA), coordinator.state.value.providerArtistPlaylists[userAKey])
+            assertEquals(listOf(plB), coordinator.state.value.providerArtistPlaylists[userBKey])
+
+            // Push ArtistPlaylists for User B -> credential invalidation reloads ONLY User B playlists (0 song/album calls, 0 User A calls)
+            nav = nav.push(SecondaryDestination.ArtistPlaylists(userB))
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            gateway.artistSongCalls.clear()
+            gateway.artistAlbumCalls.clear()
+            gateway.artistPlaylistCalls.clear()
+
+            gateway.runtimeState.value = ExtensionRuntimeState(generation = 1, accountContextGeneration = 1)
+            coordinator.invalidateProviderLikedSongStates()
+            yield()
+
+            assertTrue(gateway.artistSongCalls.isEmpty())
+            assertTrue(gateway.artistAlbumCalls.isEmpty())
+            assertEquals(listOf("user-b"), gateway.artistPlaylistCalls.map { it.artistId })
+
+            // Fail User B playlists then retry via retryProviderArtistPlaylists
+            gateway.artistPlaylistCalls.single().result.complete(null)
+            yield()
+            assertEquals(
+                ProviderCatalogLoadState.Failed,
+                coordinator.state.value.providerArtistPlaylistLoadStates[userBKey]
+            )
+            coordinator.retryProviderArtistPlaylists("a", "user-b")
+            yield()
+            assertEquals(2, gateway.artistPlaylistCalls.size)
+            assertTrue(gateway.artistPlaylistCalls[1].refresh)
+            gateway.artistPlaylistCalls[1].result.complete(listOf(plB))
+            yield()
+            assertEquals(listOf(plB), coordinator.state.value.providerArtistPlaylists[userBKey])
+            assertEquals(
+                ProviderCatalogLoadState.Loaded,
+                coordinator.state.value.providerArtistPlaylistLoadStates[userBKey]
+            )
+            // Account user playlists were not mutated by ArtistPlaylists
+            assertEquals(listOf(accountPlaylist), coordinator.state.value.providerUserPlaylists["a"])
+        }
+    }
+
     private fun song(id: String) = ProviderSong(ExtensionTrackRef("a", id), id, "artist")
 
     private class FakeGateway(vararg capabilities: AtomicCapabilityId) : ProviderLibraryCatalogGateway {
         override val runtimeState = MutableStateFlow(ExtensionRuntimeState(generation = 1))
         private val capabilities = CanonicalAtomicCapabilitySet.of(*capabilities)
         val songCalls = mutableListOf<SongCall>()
+        val albumSongCalls = mutableListOf<AlbumSongCall>()
         val artistSongCalls = mutableListOf<ArtistSongCall>()
         val artistAlbumCalls = mutableListOf<ArtistAlbumCall>()
+        val artistPlaylistCalls = mutableListOf<ArtistPlaylistCall>()
         val userPlaylistCalls = mutableListOf<CompletableDeferred<List<ProviderPlaylist>?>>()
         val detailCalls = mutableListOf<DetailCall>()
         val likedCalls = mutableListOf<Pair<ProviderLikedSongs, CompletableDeferred<List<ProviderSong>?>>>()
@@ -1190,6 +1391,16 @@ class ProviderLibraryCatalogCoordinatorTest {
             return emptyList()
         }
 
+        override suspend fun getProviderAlbumSongs(
+            extensionId: String,
+            albumId: String,
+            refresh: Boolean
+        ): List<ProviderSong>? {
+            val call = AlbumSongCall(extensionId, albumId, refresh)
+            albumSongCalls += call
+            return call.result.await()
+        }
+
         override suspend fun getProviderArtistSongs(
             extensionId: String,
             artistId: String,
@@ -1207,6 +1418,16 @@ class ProviderLibraryCatalogCoordinatorTest {
         ): List<ProviderAlbum>? {
             val call = ArtistAlbumCall(extensionId, artistId, refresh)
             artistAlbumCalls += call
+            return call.result.await()
+        }
+
+        override suspend fun getProviderArtistPlaylists(
+            extensionId: String,
+            artistId: String,
+            refresh: Boolean
+        ): List<ProviderPlaylist>? {
+            val call = ArtistPlaylistCall(extensionId, artistId, refresh)
+            artistPlaylistCalls += call
             return call.result.await()
         }
 
@@ -1248,6 +1469,13 @@ class ProviderLibraryCatalogCoordinatorTest {
             val result: CompletableDeferred<List<ProviderSong>?> = CompletableDeferred()
         )
 
+        class AlbumSongCall(
+            val extensionId: String,
+            val albumId: String,
+            val refresh: Boolean,
+            val result: CompletableDeferred<List<ProviderSong>?> = CompletableDeferred()
+        )
+
         class ArtistSongCall(
             val extensionId: String,
             val artistId: String,
@@ -1260,6 +1488,13 @@ class ProviderLibraryCatalogCoordinatorTest {
             val artistId: String,
             val refresh: Boolean,
             val result: CompletableDeferred<List<ProviderAlbum>?> = CompletableDeferred()
+        )
+
+        class ArtistPlaylistCall(
+            val extensionId: String,
+            val artistId: String,
+            val refresh: Boolean,
+            val result: CompletableDeferred<List<ProviderPlaylist>?> = CompletableDeferred()
         )
 
         class DetailCall(val result: CompletableDeferred<List<ProviderSong>?> = CompletableDeferred())

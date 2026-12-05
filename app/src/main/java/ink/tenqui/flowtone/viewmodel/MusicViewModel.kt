@@ -403,12 +403,24 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         providerLibraryCatalogCoordinator.setActiveProviderArtistDemand(demand)
     }
 
+    internal fun setActiveProviderAlbumDemand(demand: ActiveProviderAlbumDemand?) {
+        providerLibraryCatalogCoordinator.setActiveProviderAlbumDemand(demand)
+    }
+
+    fun retryProviderAlbumSongs(providerId: String, albumId: String) {
+        providerLibraryCatalogCoordinator.retryProviderAlbumSongs(providerId, albumId)
+    }
+
     fun retryProviderArtistSongs(providerId: String, artistId: String) {
         providerLibraryCatalogCoordinator.retryProviderArtistSongs(providerId, artistId)
     }
 
     fun retryProviderArtistAlbums(providerId: String, artistId: String) {
         providerLibraryCatalogCoordinator.retryProviderArtistAlbums(providerId, artistId)
+    }
+
+    fun retryProviderArtistPlaylists(providerId: String, artistId: String) {
+        providerLibraryCatalogCoordinator.retryProviderArtistPlaylists(providerId, artistId)
     }
 
     fun loadProviderUserPlaylists(providerId: String) {

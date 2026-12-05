@@ -307,9 +307,12 @@ class ArtistPageContentTest {
     }
 
     @Test
-    fun albumPreviewAddsTrailingActionOnlyWhenMoreThanSixAlbumsExist() {
+    fun albumAndPlaylistPreviewsAddTrailingActionOnlyWhenMoreThanSixExist() {
         assertFalse(artistAlbumPreviewHasTrailingAction(6))
         assertTrue(artistAlbumPreviewHasTrailingAction(7))
+        assertFalse(artistPlaylistPreviewHasTrailingAction(6))
+        assertTrue(artistPlaylistPreviewHasTrailingAction(7))
+        assertEquals((0 until 6).toList(), artistPlaylistPreview((0 until 9).toList()))
     }
 
     @Test
@@ -569,10 +572,14 @@ class ArtistPageContentTest {
         val repeatedArtistA = store.ownerFor("artist-a-second-entry")
 
         artistA.updateAlbumsPreview(4, 19)
+        artistA.updatePlaylistsPreview(2, 31)
 
         assertEquals(ArtistScrollPosition(4, 19), artistA.albumsPreviewPosition)
+        assertEquals(ArtistScrollPosition(2, 31), artistA.playlistsPreviewPosition)
         assertEquals(ArtistScrollPosition(), artistB.albumsPreviewPosition)
+        assertEquals(ArtistScrollPosition(), artistB.playlistsPreviewPosition)
         assertEquals(ArtistScrollPosition(), repeatedArtistA.albumsPreviewPosition)
+        assertEquals(ArtistScrollPosition(), repeatedArtistA.playlistsPreviewPosition)
         assertEquals(artistA, store.ownerFor("artist-a"))
     }
 
@@ -603,7 +610,7 @@ class ArtistPageContentTest {
     }
 
     @Test
-    fun onlineArtistSectionPresentationsCoverAllSixStatesAndAvoidInfiniteSkeletonWhenUnavailable() {
+    fun onlineArtistSectionPresentationsDistinguishAllStatesAndHideEmptyOverviewSectionsOnly() {
         // 1. Not loaded -> Loading
         assertEquals(
             ArtistSectionPresentation.Loading,
@@ -613,7 +620,11 @@ class ArtistPageContentTest {
             ArtistSectionPresentation.Loading,
             artistAlbumsSectionPresentation(hasLocalContent = false, hasAlbums = false, loadState = null)
         )
-        // 2. Loading -> Loading
+        assertEquals(
+            ArtistSectionPresentation.Loading,
+            artistPlaylistsSectionPresentation(hasLocalContent = false, hasPlaylists = false, loadState = null)
+        )
+        // 2. Loading -> Loading (overview visible)
         assertEquals(
             ArtistSectionPresentation.Loading,
             artistSongsSectionPresentation(
@@ -630,7 +641,15 @@ class ArtistPageContentTest {
                 loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loading
             )
         )
-        // 3. Loaded with items -> Ready
+        assertEquals(
+            ArtistSectionPresentation.Loading,
+            artistPlaylistsSectionPresentation(
+                hasLocalContent = false,
+                hasPlaylists = false,
+                loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loading
+            )
+        )
+        // 3. Loaded with items -> Ready (overview visible)
         assertEquals(
             ArtistSectionPresentation.Ready,
             artistSongsSectionPresentation(
@@ -647,24 +666,59 @@ class ArtistPageContentTest {
                 loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loaded
             )
         )
-        // 4. Loaded empty -> Empty
         assertEquals(
-            ArtistSectionPresentation.Empty,
-            artistSongsSectionPresentation(
+            ArtistSectionPresentation.Ready,
+            artistPlaylistsSectionPresentation(
                 hasLocalContent = false,
-                hasSongs = false,
+                hasPlaylists = true,
                 loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loaded
             )
         )
-        assertEquals(
-            ArtistSectionPresentation.Empty,
-            artistAlbumsSectionPresentation(
-                hasLocalContent = false,
-                hasAlbums = false,
-                loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loaded
-            )
+        // 4. Loaded empty -> internal presentation stays Empty (for standalone full-list pages),
+        //    while online Artist overview hides Empty sections completely!
+        val emptySongs = artistSongsSectionPresentation(
+            hasLocalContent = false,
+            hasSongs = false,
+            loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loaded
         )
-        // 5. Load failed -> Error
+        val emptyAlbums = artistAlbumsSectionPresentation(
+            hasLocalContent = false,
+            hasAlbums = false,
+            loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loaded
+        )
+        val emptyPlaylists = artistPlaylistsSectionPresentation(
+            hasLocalContent = false,
+            hasPlaylists = false,
+            loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loaded
+        )
+        assertEquals(ArtistSectionPresentation.Empty, emptySongs)
+        assertEquals(ArtistSectionPresentation.Empty, emptyAlbums)
+        assertEquals(ArtistSectionPresentation.Empty, emptyPlaylists)
+
+        val allEmptyOnlineVisibility = artistPageContentVisibility(
+            songsPresentation = emptySongs,
+            albumsPresentation = emptyAlbums,
+            playlistsPresentation = emptyPlaylists,
+            hasStatistics = false,
+            hasLocalContent = false
+        )
+        assertFalse(allEmptyOnlineVisibility.showSongs)
+        assertFalse(allEmptyOnlineVisibility.showAlbums)
+        assertFalse(allEmptyOnlineVisibility.showPlaylists)
+
+        // User with ONLY public playlists (no songs, no albums) shows only profile + playlists section
+        val onlyPlaylistsVisibility = artistPageContentVisibility(
+            songsPresentation = emptySongs,
+            albumsPresentation = emptyAlbums,
+            playlistsPresentation = ArtistSectionPresentation.Ready,
+            hasStatistics = false,
+            hasLocalContent = false
+        )
+        assertFalse(onlyPlaylistsVisibility.showSongs)
+        assertFalse(onlyPlaylistsVisibility.showAlbums)
+        assertTrue(onlyPlaylistsVisibility.showPlaylists)
+
+        // 5. Load failed -> Error (overview keeps section visible to display retry!)
         assertEquals(
             ArtistSectionPresentation.Error,
             artistSongsSectionPresentation(
@@ -678,6 +732,14 @@ class ArtistPageContentTest {
             artistAlbumsSectionPresentation(
                 hasLocalContent = false,
                 hasAlbums = false,
+                loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Failed
+            )
+        )
+        assertEquals(
+            ArtistSectionPresentation.Error,
+            artistPlaylistsSectionPresentation(
+                hasLocalContent = false,
+                hasPlaylists = false,
                 loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Failed
             )
         )
@@ -692,58 +754,94 @@ class ArtistPageContentTest {
             hasAlbums = false,
             loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Unavailable
         )
+        val unsupportedPlaylists = artistPlaylistsSectionPresentation(
+            hasLocalContent = false,
+            hasPlaylists = false,
+            loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Unavailable
+        )
         assertEquals(ArtistSectionPresentation.Hidden, unsupportedSongs)
         assertEquals(ArtistSectionPresentation.Hidden, unsupportedAlbums)
+        assertEquals(ArtistSectionPresentation.Hidden, unsupportedPlaylists)
         val visibility = artistPageContentVisibility(
             songsPresentation = unsupportedSongs,
             albumsPresentation = unsupportedAlbums,
-            hasStatistics = false
+            playlistsPresentation = unsupportedPlaylists,
+            hasStatistics = false,
+            hasLocalContent = false
         )
         assertFalse(visibility.showSongs)
         assertFalse(visibility.showAlbums)
+        assertFalse(visibility.showPlaylists)
     }
 
     @Test
-    fun songAndAlbumErrorStatesDoNotHideEachOtherAndLocalArtistPageStaysUnchanged() {
+    fun sectionErrorStatesStayVisibleIndependentlyAndLocalArtistPageStaysUnchanged() {
         val songFailedVisibility = artistPageContentVisibility(
             songsPresentation = ArtistSectionPresentation.Error,
-            albumsPresentation = ArtistSectionPresentation.Ready,
-            hasStatistics = true
+            albumsPresentation = ArtistSectionPresentation.Empty,
+            playlistsPresentation = ArtistSectionPresentation.Ready,
+            hasStatistics = true,
+            hasLocalContent = false
         )
         assertTrue(songFailedVisibility.showSongs)
-        assertTrue(songFailedVisibility.showAlbums)
+        assertFalse(songFailedVisibility.showAlbums)
+        assertTrue(songFailedVisibility.showPlaylists)
 
-        val albumFailedVisibility = artistPageContentVisibility(
-            songsPresentation = ArtistSectionPresentation.Ready,
-            albumsPresentation = ArtistSectionPresentation.Error,
-            hasStatistics = false
+        val playlistFailedVisibility = artistPageContentVisibility(
+            songsPresentation = ArtistSectionPresentation.Empty,
+            albumsPresentation = ArtistSectionPresentation.Empty,
+            playlistsPresentation = ArtistSectionPresentation.Error,
+            hasStatistics = false,
+            hasLocalContent = false
         )
-        assertTrue(albumFailedVisibility.showSongs)
-        assertTrue(albumFailedVisibility.showAlbums)
+        assertFalse(playlistFailedVisibility.showSongs)
+        assertFalse(playlistFailedVisibility.showAlbums)
+        assertTrue(playlistFailedVisibility.showPlaylists)
 
-        // Local artist page ignores online ProviderCatalogLoadState completely
+        // Local artist page ignores online ProviderCatalogLoadState completely and keeps Empty songs visible
         for (onlineState in listOf(
             null,
             ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loading,
             ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Failed,
             ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Unavailable
         )) {
+            val localEmptySongs = artistSongsSectionPresentation(hasLocalContent = true, hasSongs = false, loadState = onlineState)
+            val localEmptyAlbums = artistAlbumsSectionPresentation(hasLocalContent = true, hasAlbums = false, loadState = onlineState)
+            val localPlaylists = artistPlaylistsSectionPresentation(hasLocalContent = true, hasPlaylists = true, loadState = onlineState)
             assertEquals(
                 ArtistSectionPresentation.Ready,
                 artistSongsSectionPresentation(hasLocalContent = true, hasSongs = true, loadState = onlineState)
             )
-            assertEquals(
-                ArtistSectionPresentation.Empty,
-                artistSongsSectionPresentation(hasLocalContent = true, hasSongs = false, loadState = onlineState)
-            )
+            assertEquals(ArtistSectionPresentation.Empty, localEmptySongs)
             assertEquals(
                 ArtistSectionPresentation.Ready,
                 artistAlbumsSectionPresentation(hasLocalContent = true, hasAlbums = true, loadState = onlineState)
             )
-            assertEquals(
-                ArtistSectionPresentation.Hidden,
-                artistAlbumsSectionPresentation(hasLocalContent = true, hasAlbums = false, loadState = onlineState)
+            assertEquals(ArtistSectionPresentation.Hidden, localEmptyAlbums)
+            assertEquals(ArtistSectionPresentation.Hidden, localPlaylists)
+
+            val localEmptyVisibility = artistPageContentVisibility(
+                songsPresentation = localEmptySongs,
+                albumsPresentation = localEmptyAlbums,
+                playlistsPresentation = localPlaylists,
+                hasStatistics = true,
+                hasLocalContent = true
             )
+            assertTrue(localEmptyVisibility.showSongs)
+            assertFalse(localEmptyVisibility.showAlbums)
+            assertFalse(localEmptyVisibility.showPlaylists)
         }
+    }
+
+    @Test
+    fun duplicateAlbumTrackSelectionKeysStayUniqueWhilePreservingTrackOrder() {
+        val ids = listOf(
+            ink.tenqui.flowtone.data.online.ProviderEntityIdentity("ext", "track-1"),
+            ink.tenqui.flowtone.data.online.ProviderEntityIdentity("ext", "track-2"),
+            ink.tenqui.flowtone.data.online.ProviderEntityIdentity("ext", "track-1")
+        )
+        val keys = providerPlaylistSelectionKeys(ids)
+        assertEquals(3, keys.size)
+        assertEquals(3, keys.distinct().size)
     }
 }

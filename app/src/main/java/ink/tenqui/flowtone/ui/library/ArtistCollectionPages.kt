@@ -29,8 +29,11 @@ import ink.tenqui.flowtone.BuildConfig
 import ink.tenqui.flowtone.core.model.LocalAlbum
 import ink.tenqui.flowtone.core.model.Song
 import ink.tenqui.flowtone.data.online.ProviderAlbum
+import ink.tenqui.flowtone.data.online.ProviderPlaylist
+import ink.tenqui.flowtone.data.online.ProviderPlaylistSearchItem
 import ink.tenqui.flowtone.data.online.ProviderSong
 import ink.tenqui.flowtone.data.online.toPresentationSong
+import ink.tenqui.flowtone.data.online.toSearchItem
 import ink.tenqui.flowtone.ui.components.FlowtoneCollectionArtworkCard
 import ink.tenqui.flowtone.ui.components.FlowtoneCollectionArtworkCardSkeleton
 import ink.tenqui.flowtone.ui.components.FlowtoneTopBarContentHeight
@@ -397,6 +400,163 @@ internal fun ArtistAlbumsPage(
                                     modifier = Modifier.fillMaxWidth()
                                 )
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ArtistPlaylistsPage(
+    entryKey: String,
+    artistCloudColor: Color,
+    hasLocalContent: Boolean,
+    providerPlaylists: List<ProviderPlaylist>,
+    providerPlaylistsLoadState: ProviderCatalogLoadState? = ProviderCatalogLoadState.Loaded,
+    onOpenProviderPlaylist: (ProviderPlaylistSearchItem) -> Unit,
+    onRetryPlaylists: () -> Unit = {},
+    onBack: () -> Unit,
+    pageTransition: PageTransitionScope,
+    artistTopBarOcclusionProgress: Float,
+    modifier: Modifier = Modifier
+) {
+    val gridState = rememberLazyGridState()
+    val playlistsPresentation = artistPlaylistsSectionPresentation(
+        hasLocalContent = hasLocalContent,
+        hasPlaylists = providerPlaylists.isNotEmpty(),
+        loadState = providerPlaylistsLoadState
+    )
+    val gridMotion = rememberGridCardPageMotion(
+        sessionKey = entryKey,
+        gridState = gridState,
+        pageTransition = pageTransition
+    )
+    val density = LocalDensity.current
+    val topPadding = with(density) { WindowInsets.statusBars.getTop(this).toDp() } +
+        FlowtoneTopBarContentHeight + ArtistCollectionTopGap
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .rightSwipeBackGesture(onBack)
+    ) {
+        ArtistCloudBackground(accentColor = artistCloudColor)
+        when (playlistsPresentation) {
+            ArtistSectionPresentation.Loading -> {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 140.dp),
+                    userScrollEnabled = false,
+                    contentPadding = PaddingValues(
+                        start = ArtistCollectionHorizontalPadding,
+                        top = topPadding,
+                        end = ArtistCollectionHorizontalPadding,
+                        bottom = ArtistCollectionBottomPadding
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .artistTopBarContentOcclusion(
+                            topBarHeight = topPadding - ArtistCollectionTopGap,
+                            progress = artistTopBarOcclusionProgress
+                        )
+                ) {
+                    items(
+                        ArtistPlaylistLoadingSkeletonCount,
+                        key = { index -> "artist-playlists-loading-$index" }
+                    ) { index ->
+                        FlowtoneCollectionArtworkCardSkeleton(
+                            modifier = pageTransition.elementModifier(index).fillMaxWidth()
+                        )
+                    }
+                }
+            }
+
+            ArtistSectionPresentation.Error -> {
+                Box(
+                    contentAlignment = Alignment.TopStart,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .artistTopBarContentOcclusion(
+                            topBarHeight = topPadding - ArtistCollectionTopGap,
+                            progress = artistTopBarOcclusionProgress
+                        )
+                        .padding(top = topPadding)
+                ) {
+                    ArtistInlineRetryMessage(
+                        message = "歌单加载失败",
+                        onRetry = onRetryPlaylists,
+                        modifier = pageTransition.elementModifier(0)
+                            .fillMaxWidth()
+                            .padding(horizontal = ArtistCollectionHorizontalPadding, vertical = 12.dp)
+                    )
+                }
+            }
+
+            ArtistSectionPresentation.Hidden,
+            ArtistSectionPresentation.Empty -> {
+                Box(
+                    contentAlignment = Alignment.TopStart,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .artistTopBarContentOcclusion(
+                            topBarHeight = topPadding - ArtistCollectionTopGap,
+                            progress = artistTopBarOcclusionProgress
+                        )
+                        .padding(top = topPadding)
+                ) {
+                    ArtistCollectionEmptyText(
+                        text = when {
+                            hasLocalContent ||
+                                playlistsPresentation == ArtistSectionPresentation.Hidden ->
+                                "当前来源不支持查看歌手歌单"
+                            else -> "暂无歌单"
+                        },
+                        modifier = pageTransition.elementModifier(0)
+                    )
+                }
+            }
+
+            ArtistSectionPresentation.Ready -> {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 140.dp),
+                    state = gridState,
+                    contentPadding = PaddingValues(
+                        start = ArtistCollectionHorizontalPadding,
+                        top = topPadding,
+                        end = ArtistCollectionHorizontalPadding,
+                        bottom = ArtistCollectionBottomPadding
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .artistTopBarContentOcclusion(
+                            topBarHeight = topPadding - ArtistCollectionTopGap,
+                            progress = artistTopBarOcclusionProgress
+                        )
+                ) {
+                    itemsIndexed(
+                        providerPlaylists,
+                        key = { _, playlist -> playlist.identity.stableKey }
+                    ) { _, playlist ->
+                        Box(
+                            contentAlignment = Alignment.TopCenter,
+                            modifier = gridMotion.itemModifier(
+                                playlist.identity.stableKey
+                            ).fillMaxWidth()
+                        ) {
+                            FlowtoneCollectionArtworkCard(
+                                title = playlist.title,
+                                subtitle = playlist.songCount?.let { "$it 首歌曲" }
+                                    ?: playlist.creator.ifBlank { "在线歌单" },
+                                extensionArtwork = playlist.artwork,
+                                onClick = { onOpenProviderPlaylist(playlist.toSearchItem()) },
+                                titleMaxLines = 2,
+                                modifier = Modifier.fillMaxWidth()
+                            )
                         }
                     }
                 }

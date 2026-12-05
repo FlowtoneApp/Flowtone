@@ -84,11 +84,15 @@ import ink.tenqui.flowtone.core.model.Song
 import ink.tenqui.flowtone.core.online.ExtensionImage
 import ink.tenqui.flowtone.data.online.ExtensionManager
 import ink.tenqui.flowtone.data.online.ProviderAlbum
+import ink.tenqui.flowtone.data.online.ProviderPlaylist
+import ink.tenqui.flowtone.data.online.ProviderPlaylistSearchItem
 import ink.tenqui.flowtone.data.online.ProviderSong
 import ink.tenqui.flowtone.data.online.providerScopedArtistAlbums
+import ink.tenqui.flowtone.data.online.providerScopedArtistPlaylists
 import ink.tenqui.flowtone.data.online.providerScopedArtistSongs
 import ink.tenqui.flowtone.data.online.resolveProviderArtistProfileMetadata
 import ink.tenqui.flowtone.data.online.toPresentationSong
+import ink.tenqui.flowtone.data.online.toSearchItem
 import ink.tenqui.flowtone.ui.components.FlowtoneArtwork
 import ink.tenqui.flowtone.ui.components.FlowtoneCollectionArtworkCard
 import ink.tenqui.flowtone.ui.components.FlowtoneCollectionArtworkCardSkeleton
@@ -126,6 +130,7 @@ private const val ArtistLazyAheadViewportFraction = 0.75f
 private const val ArtistLazyBehindViewportFraction = 0.25f
 private const val ArtistHeroMotionOrderCount = 7
 private const val ArtistAlbumsMoreCardKey = "artist-albums-more"
+private const val ArtistPlaylistsMoreCardKey = "artist-playlists-more"
 internal const val ArtistSongsHeaderItemKey = "artist-songs-header"
 
 internal fun artistPreviewSongMotionKeys(
@@ -196,8 +201,10 @@ internal fun ArtistPage(
     providerArtistId: String? = null,
     providerSongs: List<ProviderSong> = emptyList(),
     providerAlbums: List<ProviderAlbum> = emptyList(),
+    providerPlaylists: List<ProviderPlaylist> = emptyList(),
     providerSongsLoadState: ProviderCatalogLoadState? = ProviderCatalogLoadState.Loaded,
     providerAlbumsLoadState: ProviderCatalogLoadState? = ProviderCatalogLoadState.Loaded,
+    providerPlaylistsLoadState: ProviderCatalogLoadState? = ProviderCatalogLoadState.Loaded,
     songOrderTitle: String? = null,
     currentSong: Song?,
     onNavigateBack: () -> Unit,
@@ -205,10 +212,13 @@ internal fun ArtistPage(
     onProviderSongClick: (List<ProviderSong>, Int) -> Unit = { _, _ -> },
     onOpenAlbum: (Long) -> Unit,
     onOpenProviderAlbum: (ProviderAlbum) -> Unit = {},
+    onOpenProviderPlaylist: (ProviderPlaylistSearchItem) -> Unit = {},
     onOpenAllSongs: () -> Unit,
     onOpenAllAlbums: () -> Unit,
+    onOpenAllPlaylists: () -> Unit = {},
     onRetrySongs: () -> Unit = {},
     onRetryAlbums: () -> Unit = {},
+    onRetryPlaylists: () -> Unit = {},
     pageTransition: PageTransitionScope,
     socialStats: ArtistSocialStats = ArtistSocialStats(),
     modifier: Modifier = Modifier
@@ -231,6 +241,13 @@ internal fun ArtistPage(
         initialFirstVisibleItemIndex = initialAlbumsPreviewPosition.firstVisibleItemIndex,
         initialFirstVisibleItemScrollOffset =
             initialAlbumsPreviewPosition.firstVisibleItemScrollOffset,
+        cacheWindow = cacheWindow
+    )
+    val initialPlaylistsPreviewPosition = scrollStateOwner.playlistsPreviewPosition
+    val playlistPreviewState = rememberLazyListState(
+        initialFirstVisibleItemIndex = initialPlaylistsPreviewPosition.firstVisibleItemIndex,
+        initialFirstVisibleItemScrollOffset =
+            initialPlaylistsPreviewPosition.firstVisibleItemScrollOffset,
         cacheWindow = cacheWindow
     )
     val artistSongs = remember(displayArtist, allSongs, hasLocalContent) {
@@ -263,6 +280,18 @@ internal fun ArtistPage(
             emptyList()
         }
     }
+    val artistProviderPlaylists = remember(
+        providerId,
+        providerArtistId,
+        providerPlaylists,
+        hasLocalContent
+    ) {
+        if (!hasLocalContent && providerId != null && providerArtistId != null) {
+            providerScopedArtistPlaylists(providerPlaylists, providerId)
+        } else {
+            emptyList()
+        }
+    }
     val presentedArtistSongs = remember(artistSongs, artistProviderSongs, hasLocalContent) {
         if (hasLocalContent) artistSongs else artistProviderSongs.map(ProviderSong::toPresentationSong)
     }
@@ -275,6 +304,11 @@ internal fun ArtistPage(
         hasLocalContent = hasLocalContent,
         hasAlbums = artistAlbums.isNotEmpty() || artistProviderAlbums.isNotEmpty(),
         loadState = providerAlbumsLoadState
+    )
+    val playlistsSectionPresentation = artistPlaylistsSectionPresentation(
+        hasLocalContent = hasLocalContent,
+        hasPlaylists = artistProviderPlaylists.isNotEmpty(),
+        loadState = providerPlaylistsLoadState
     )
 
     LaunchedEffect(entryKey, listState, scrollStateOwner) {
@@ -290,6 +324,14 @@ internal fun ArtistPage(
                 albumPreviewState.firstVisibleItemScrollOffset
         }.distinctUntilChanged().collect { (index, offset) ->
             scrollStateOwner.updateAlbumsPreview(index, offset)
+        }
+    }
+    LaunchedEffect(entryKey, playlistPreviewState, scrollStateOwner) {
+        snapshotFlow {
+            playlistPreviewState.firstVisibleItemIndex to
+                playlistPreviewState.firstVisibleItemScrollOffset
+        }.distinctUntilChanged().collect { (index, offset) ->
+            scrollStateOwner.updatePlaylistsPreview(index, offset)
         }
     }
 
@@ -335,12 +377,16 @@ internal fun ArtistPage(
     val contentVisibility = remember(
         songsSectionPresentation,
         albumsSectionPresentation,
-        statistics
+        playlistsSectionPresentation,
+        statistics,
+        hasLocalContent
     ) {
         artistPageContentVisibility(
             songsPresentation = songsSectionPresentation,
             albumsPresentation = albumsSectionPresentation,
-            hasStatistics = statistics != null
+            playlistsPresentation = playlistsSectionPresentation,
+            hasStatistics = statistics != null,
+            hasLocalContent = hasLocalContent
         )
     }
     val songCount = artistMetadata?.songCount ?: presentedArtistSongs.size
@@ -367,12 +413,23 @@ internal fun ArtistPage(
     val previewProviderAlbums = remember(artistProviderAlbums) {
         artistAlbumPreview(artistProviderAlbums)
     }
+    val previewProviderPlaylists = remember(artistProviderPlaylists) {
+        artistPlaylistPreview(artistProviderPlaylists)
+    }
     val hasMoreAlbums = artistAlbumPreviewHasTrailingAction(
         artistAlbums.size + artistProviderAlbums.size
+    )
+    val hasMorePlaylists = artistPlaylistPreviewHasTrailingAction(
+        artistProviderPlaylists.size
     )
     val albumPreviewMotion = rememberHorizontalCardPageMotion(
         sessionKey = "$entryKey:albums-preview",
         listState = albumPreviewState,
+        pageTransition = pageTransition
+    )
+    val playlistPreviewMotion = rememberHorizontalCardPageMotion(
+        sessionKey = "$entryKey:playlists-preview",
+        listState = playlistPreviewState,
         pageTransition = pageTransition
     )
     val songsSectionTitle = remember(songOrderTitle) {
@@ -448,6 +505,8 @@ internal fun ArtistPage(
         avatar = artistAvatarImage,
         localArtwork = artistSongs.firstOrNull()?.artworkUri,
         providerArtwork = artistProviderSongs.firstOrNull()?.artwork
+            ?: artistProviderAlbums.firstOrNull()?.artwork
+            ?: artistProviderPlaylists.firstOrNull()?.artwork
     )
     val resolvedArtistArtworkColor = rememberArtworkBackgroundColor(
         artworkData = paletteArtworkData,
@@ -911,7 +970,8 @@ internal fun ArtistPage(
                             )
                         )
                         when (albumsSectionPresentation) {
-                            ArtistSectionPresentation.Hidden -> Unit
+                            ArtistSectionPresentation.Hidden,
+                            ArtistSectionPresentation.Empty -> Unit
 
                             ArtistSectionPresentation.Loading -> LazyRow(
                                 contentPadding = PaddingValues(horizontal = 20.dp),
@@ -933,15 +993,6 @@ internal fun ArtistPage(
                                     )
                                 }
                             }
-
-                            ArtistSectionPresentation.Empty -> Text(
-                                text = "暂无专辑",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 20.dp, vertical = 14.dp)
-                            )
 
                             ArtistSectionPresentation.Error -> ArtistInlineRetryMessage(
                                 message = "专辑加载失败",
@@ -991,6 +1042,92 @@ internal fun ArtistPage(
                                             onClick = onOpenAllAlbums,
                                             modifier = albumPreviewMotion.itemModifier(
                                                 ArtistAlbumsMoreCardKey
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (contentVisibility.showPlaylists) {
+                item(key = "artist-playlists-preview") {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        ArtistPreviewSectionHeader(
+                            title = "歌单",
+                            modifier = pageTransition.elementModifier(
+                                order = ArtistHeroElement.Content.order,
+                                orderCount = ArtistHeroMotionOrderCount
+                            ).padding(
+                                start = 20.dp,
+                                top = ArtistSectionHeaderTopSpacing,
+                                end = 20.dp,
+                                bottom = ArtistSectionHeaderBottomSpacing
+                            )
+                        )
+                        when (playlistsSectionPresentation) {
+                            ArtistSectionPresentation.Hidden,
+                            ArtistSectionPresentation.Empty -> Unit
+
+                            ArtistSectionPresentation.Loading -> LazyRow(
+                                contentPadding = PaddingValues(horizontal = 20.dp),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                userScrollEnabled = false,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                items(
+                                    items = artistPlaylistLoadingSkeletonKeys(),
+                                    key = { skeletonKey -> skeletonKey }
+                                ) { skeletonKey ->
+                                    val index = skeletonKey.substringAfterLast('-').toIntOrNull() ?: 0
+                                    FlowtoneCollectionArtworkCardSkeleton(
+                                        modifier = pageTransition.elementModifierAt(
+                                            pageProgress = pageTransition.progress,
+                                            order = index,
+                                            orderCount = ArtistPlaylistLoadingSkeletonCount
+                                        ).width(FlowtoneCollectionCardWidth)
+                                    )
+                                }
+                            }
+
+                            ArtistSectionPresentation.Error -> ArtistInlineRetryMessage(
+                                message = "歌单加载失败",
+                                onRetry = onRetryPlaylists,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp, vertical = 8.dp)
+                            )
+
+                            ArtistSectionPresentation.Ready -> LazyRow(
+                                state = playlistPreviewState,
+                                contentPadding = PaddingValues(horizontal = 20.dp),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                items(
+                                    previewProviderPlaylists,
+                                    key = { playlist -> playlist.identity.stableKey }
+                                ) { playlist ->
+                                    FlowtoneCollectionArtworkCard(
+                                        title = playlist.title,
+                                        subtitle = playlist.songCount?.let { "$it 首歌曲" }
+                                            ?: playlist.creator.ifBlank { "在线歌单" },
+                                        extensionArtwork = playlist.artwork,
+                                        onClick = { onOpenProviderPlaylist(playlist.toSearchItem()) },
+                                        titleMaxLines = 2,
+                                        modifier = playlistPreviewMotion.itemModifier(
+                                            playlist.identity.stableKey
+                                        ).width(FlowtoneCollectionCardWidth)
+                                    )
+                                }
+                                if (hasMorePlaylists) {
+                                    item(key = ArtistPlaylistsMoreCardKey) {
+                                        FlowtoneCollectionTrailingActionCard(
+                                            label = "查看更多",
+                                            onClick = onOpenAllPlaylists,
+                                            modifier = playlistPreviewMotion.itemModifier(
+                                                ArtistPlaylistsMoreCardKey
                                             )
                                         )
                                     }

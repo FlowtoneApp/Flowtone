@@ -326,6 +326,11 @@ fun FlowtoneApp(
         }
     }
 
+    fun syncActiveProviderDemands(entry: SecondaryStackEntry?) {
+        musicViewModel.setActiveProviderArtistDemand(activeProviderArtistDemand(entry))
+        musicViewModel.setActiveProviderAlbumDemand(activeProviderAlbumDemand(entry))
+    }
+
     val navigateBack: () -> Unit = {
         if (appState.secondaryPage == SecondaryPage.ExtensionInstall) {
             if (!appState.extensionInstallBusy) {
@@ -339,9 +344,7 @@ fun FlowtoneApp(
         } else {
             navigateFlowtoneAppBack(appState)
         }
-        musicViewModel.setActiveProviderArtistDemand(
-            activeProviderArtistDemand(appState.secondaryNavigation.currentEntry)
-        )
+        syncActiveProviderDemands(appState.secondaryNavigation.currentEntry)
     }
     fun confirmExtensionInstall() {
         val preview = appState.pendingExtensionPreview ?: return
@@ -473,9 +476,7 @@ fun FlowtoneApp(
         }
         val nextNavigation = appState.secondaryNavigation.push(destination)
         appState.secondaryNavigation = nextNavigation
-        musicViewModel.setActiveProviderArtistDemand(
-            activeProviderArtistDemand(nextNavigation.currentEntry)
-        )
+        syncActiveProviderDemands(nextNavigation.currentEntry)
     }
 
     LaunchedEffect(appState.searchActive, imeVisible) {
@@ -509,11 +510,15 @@ fun FlowtoneApp(
     val activeArtistDemand = remember(appState.secondaryNavigation.currentEntry) {
         activeProviderArtistDemand(appState.secondaryNavigation.currentEntry)
     }
+    val activeAlbumDemand = remember(appState.secondaryNavigation.currentEntry) {
+        activeProviderAlbumDemand(appState.secondaryNavigation.currentEntry)
+    }
 
     FlowtoneAppEffects(
         selectedTopLevelPage = selectedTopLevelPage,
         secondaryPage = appState.secondaryPage,
         activeArtistDemand = activeArtistDemand,
+        activeAlbumDemand = activeAlbumDemand,
         currentSong = playerUiState.currentSong,
         openExpandedPlayerRequest = openExpandedPlayerRequest,
         hasCurrentSong = hasCurrentSong,
@@ -644,7 +649,6 @@ fun FlowtoneApp(
                 val parentArtist = artistPathIdentity(
                     appState.secondaryNavigation.current
                 )
-                musicViewModel.loadProviderEntityCollections(album.providerId)
                 if (appState.searchActive) {
                     appState.searchInputFocused = false
                     appState.searchFocusRequest = 0
@@ -657,9 +661,7 @@ fun FlowtoneApp(
                     )
                 )
                 appState.secondaryNavigation = nextNavigation
-                musicViewModel.setActiveProviderArtistDemand(
-                    activeProviderArtistDemand(nextNavigation.currentEntry)
-                )
+                syncActiveProviderDemands(nextNavigation.currentEntry)
             },
             onOpenProviderPlaylist = { playlist ->
                 musicViewModel.loadProviderPlaylist(playlist)
@@ -668,40 +670,49 @@ fun FlowtoneApp(
                     appState.searchFocusRequest = 0
                     appState.searchKeyboardDismissRequest += 1
                 }
-                appState.secondaryNavigation = appState.secondaryNavigation.push(
+                val nextNavigation = appState.secondaryNavigation.push(
                     SecondaryDestination.Playlist(
                         playlistId = null,
                         title = playlist.title,
                         providerPlaylist = playlist
                     )
                 )
+                appState.secondaryNavigation = nextNavigation
+                syncActiveProviderDemands(nextNavigation.currentEntry)
             },
             onOpenProviderLikedSongs = { collection ->
                 musicViewModel.loadProviderLikedSongs(collection)
-                appState.secondaryNavigation = appState.secondaryNavigation.push(
+                val nextNavigation = appState.secondaryNavigation.push(
                     SecondaryDestination.ProviderLikedSongsDetail(collection)
                 )
+                appState.secondaryNavigation = nextNavigation
+                syncActiveProviderDemands(nextNavigation.currentEntry)
             },
             onOpenArtistSongs = { artist ->
                 val nextNavigation = appState.secondaryNavigation.push(
                     SecondaryDestination.ArtistSongs(artist)
                 )
                 appState.secondaryNavigation = nextNavigation
-                musicViewModel.setActiveProviderArtistDemand(
-                    activeProviderArtistDemand(nextNavigation.currentEntry)
-                )
+                syncActiveProviderDemands(nextNavigation.currentEntry)
             },
             onOpenArtistAlbums = { artist ->
                 val nextNavigation = appState.secondaryNavigation.push(
                     SecondaryDestination.ArtistAlbums(artist)
                 )
                 appState.secondaryNavigation = nextNavigation
-                musicViewModel.setActiveProviderArtistDemand(
-                    activeProviderArtistDemand(nextNavigation.currentEntry)
-                )
+                syncActiveProviderDemands(nextNavigation.currentEntry)
             },
+            onOpenArtistPlaylists = { artist ->
+                val nextNavigation = appState.secondaryNavigation.push(
+                    SecondaryDestination.ArtistPlaylists(artist)
+                )
+                appState.secondaryNavigation = nextNavigation
+                syncActiveProviderDemands(nextNavigation.currentEntry)
+            },
+            onRetryProviderAlbumSongs = musicViewModel::retryProviderAlbumSongs,
             onRetryProviderArtistSongs = musicViewModel::retryProviderArtistSongs,
             onRetryProviderArtistAlbums = musicViewModel::retryProviderArtistAlbums,
+            onRetryProviderArtistPlaylists = musicViewModel::retryProviderArtistPlaylists,
             onOpenArtist = { artistName -> openArtist(artistName) },
             onOpenProviderArtist = ::openProviderArtist,
             onExitMiniPlayerFullscreen = exitMiniPlayerFullscreen,

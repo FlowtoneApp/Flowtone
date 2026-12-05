@@ -18,6 +18,7 @@ import ink.tenqui.flowtone.ui.components.fullTitleOverlayBackResult
 import ink.tenqui.flowtone.ui.library.ArtistHeroBackgroundKind
 import ink.tenqui.flowtone.ui.screens.SettingsSection
 import ink.tenqui.flowtone.ui.screens.settingsSectionForPathSegments
+import ink.tenqui.flowtone.viewmodel.ActiveProviderAlbumDemand
 import ink.tenqui.flowtone.viewmodel.ActiveProviderArtistDemand
 import ink.tenqui.flowtone.viewmodel.ProviderArtistWorkRequirement
 import org.junit.Assert.assertNull
@@ -643,16 +644,17 @@ class SecondaryNavigationTest {
             )
         )
 
-        // Online Artist detail -> SongsAndAlbums
+        // Online Artist detail -> All (songs, albums, playlists)
         val detailNav = emptyNav.push(SecondaryDestination.Artist(onlineIdentity))
         assertEquals(
             ActiveProviderArtistDemand(
                 identity = expectedEntity,
-                requirement = ProviderArtistWorkRequirement.SongsAndAlbums,
+                requirement = ProviderArtistWorkRequirement.All,
                 sessionKey = requireNotNull(detailNav.currentEntry).id
             ),
             activeProviderArtistDemand(detailNav.currentEntry)
         )
+        assertNull(activeProviderAlbumDemand(detailNav.currentEntry))
 
         // Online ArtistSongs -> SongsOnly
         val songsNav = detailNav.push(SecondaryDestination.ArtistSongs(onlineIdentity))
@@ -676,7 +678,19 @@ class SecondaryNavigationTest {
             activeProviderArtistDemand(albumsNav.currentEntry)
         )
 
-        // Pushing Album or Settings on top of online Artist makes Artist invisible in back stack -> null
+        // Online ArtistPlaylists -> PlaylistsOnly + top-bar route "全部歌单"
+        val playlistsNav = detailNav.push(SecondaryDestination.ArtistPlaylists(onlineIdentity))
+        assertEquals(
+            ActiveProviderArtistDemand(
+                identity = expectedEntity,
+                requirement = ProviderArtistWorkRequirement.PlaylistsOnly,
+                sessionKey = requireNotNull(playlistsNav.currentEntry).id
+            ),
+            activeProviderArtistDemand(playlistsNav.currentEntry)
+        )
+        assertEquals(listOf("全部歌单"), artistTopBarRoute(playlistsNav.entries)?.pathSegments)
+
+        // Pushing Album on top of online Artist activates Album demand ONLY and makes Artist invisible -> artist demand null
         val albumOnTop = detailNav.push(
             SecondaryDestination.Album(
                 ProviderAlbum(ProviderEntityIdentity("provider-a", "album-1"), "Album"),
@@ -684,20 +698,45 @@ class SecondaryNavigationTest {
             )
         )
         assertNull(activeProviderArtistDemand(albumOnTop.currentEntry))
+        assertEquals(
+            ActiveProviderAlbumDemand(
+                identity = ProviderEntityIdentity("provider-a", "album-1"),
+                sessionKey = requireNotNull(albumOnTop.currentEntry).id
+            ),
+            activeProviderAlbumDemand(albumOnTop.currentEntry)
+        )
+
+        // Direct online album from Search (no parentArtist) produces identical Album identity
+        val directSearchAlbum = emptyNav.push(
+            SecondaryDestination.Album(
+                ProviderAlbum(ProviderEntityIdentity("provider-a", "album-1"), "Album")
+            )
+        )
+        assertNull(activeProviderArtistDemand(directSearchAlbum.currentEntry))
+        assertEquals(
+            ProviderEntityIdentity("provider-a", "album-1"),
+            activeProviderAlbumDemand(directSearchAlbum.currentEntry)?.identity
+        )
+
+        // Local album never triggers online Album demand
+        val localAlbumNav = emptyNav.push(SecondaryDestination.Album(99L, "Local Album"))
+        assertNull(activeProviderAlbumDemand(localAlbumNav.currentEntry))
 
         val settingsOnTop = detailNav.push(SecondaryDestination.Standard(SecondaryPage.Settings))
         assertNull(activeProviderArtistDemand(settingsOnTop.currentEntry))
+        assertNull(activeProviderAlbumDemand(settingsOnTop.currentEntry))
 
         // Popping back restores the exact Artist entry and sessionKey
         val poppedBack = albumOnTop.pop()
         assertEquals(
             ActiveProviderArtistDemand(
                 identity = expectedEntity,
-                requirement = ProviderArtistWorkRequirement.SongsAndAlbums,
+                requirement = ProviderArtistWorkRequirement.All,
                 sessionKey = requireNotNull(detailNav.currentEntry).id
             ),
             activeProviderArtistDemand(poppedBack.currentEntry)
         )
+        assertNull(activeProviderAlbumDemand(poppedBack.currentEntry))
     }
 
 }

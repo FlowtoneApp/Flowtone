@@ -14,6 +14,7 @@ import ink.tenqui.flowtone.data.online.ProviderEntityIdentity
 import ink.tenqui.flowtone.data.online.displayTitleOrNull
 import ink.tenqui.flowtone.data.online.preferredProfileArtwork
 import ink.tenqui.flowtone.data.online.sanitizedFor
+import ink.tenqui.flowtone.viewmodel.ActiveProviderAlbumDemand
 import ink.tenqui.flowtone.viewmodel.ActiveProviderArtistDemand
 import ink.tenqui.flowtone.viewmodel.ProviderArtistWorkRequirement
 
@@ -160,6 +161,12 @@ internal sealed interface SecondaryDestination {
         override val page: SecondaryPage = SecondaryPage.Artist
     }
 
+    data class ArtistPlaylists(
+        val parentArtist: ArtistDestinationIdentity
+    ) : SecondaryDestination {
+        override val page: SecondaryPage = SecondaryPage.Artist
+    }
+
     data object ExtensionInstall : SecondaryDestination {
         override val page: SecondaryPage = SecondaryPage.ExtensionInstall
     }
@@ -251,7 +258,8 @@ internal fun secondaryTopPresentationOwner(
 ): SecondaryTopPresentationOwner = when (destination) {
     is SecondaryDestination.Artist,
     is SecondaryDestination.ArtistSongs,
-    is SecondaryDestination.ArtistAlbums -> SecondaryTopPresentationOwner.ArtistTopBar
+    is SecondaryDestination.ArtistAlbums,
+    is SecondaryDestination.ArtistPlaylists -> SecondaryTopPresentationOwner.ArtistTopBar
     is SecondaryDestination.Album -> if (destination.parentArtist != null) {
         SecondaryTopPresentationOwner.ArtistTopBar
     } else {
@@ -293,6 +301,11 @@ internal fun artistTopBarRoute(entries: List<SecondaryStackEntry>): ArtistTopBar
             entries = entries,
             parentIdentity = current.parentArtist,
             pathSegments = listOf("全部专辑")
+        )
+        is SecondaryDestination.ArtistPlaylists -> artistChildTopBarRoute(
+            entries = entries,
+            parentIdentity = current.parentArtist,
+            pathSegments = listOf("全部歌单")
         )
         is SecondaryDestination.Album -> {
             val parentIdentity = current.parentArtist ?: return null
@@ -343,6 +356,7 @@ internal fun artistPathIdentity(
     is SecondaryDestination.Artist -> destination.identity
     is SecondaryDestination.ArtistSongs -> destination.parentArtist
     is SecondaryDestination.ArtistAlbums -> destination.parentArtist
+    is SecondaryDestination.ArtistPlaylists -> destination.parentArtist
     is SecondaryDestination.Album -> destination.parentArtist
     else -> null
 }
@@ -361,11 +375,13 @@ internal fun activeProviderArtistDemand(
 ): ActiveProviderArtistDemand? {
     val (artistIdentity, requirement) = when (destination) {
         is SecondaryDestination.Artist ->
-            destination.identity to ProviderArtistWorkRequirement.SongsAndAlbums
+            destination.identity to ProviderArtistWorkRequirement.All
         is SecondaryDestination.ArtistSongs ->
             destination.parentArtist to ProviderArtistWorkRequirement.SongsOnly
         is SecondaryDestination.ArtistAlbums ->
             destination.parentArtist to ProviderArtistWorkRequirement.AlbumsOnly
+        is SecondaryDestination.ArtistPlaylists ->
+            destination.parentArtist to ProviderArtistWorkRequirement.PlaylistsOnly
         else -> return null
     }
     val providerArtist = artistIdentity as? ArtistDestinationIdentity.Provider ?: return null
@@ -374,6 +390,28 @@ internal fun activeProviderArtistDemand(
     return ActiveProviderArtistDemand(
         identity = ProviderEntityIdentity(providerId, artistId),
         requirement = requirement,
+        sessionKey = sessionKey
+    )
+}
+
+/** 仅根据当前实际活动的在线专辑详情页解析曲目按需加载需求。 */
+internal fun activeProviderAlbumDemand(
+    entry: SecondaryStackEntry?
+): ActiveProviderAlbumDemand? = activeProviderAlbumDemand(
+    destination = entry?.destination,
+    sessionKey = entry?.id ?: 0L
+)
+
+internal fun activeProviderAlbumDemand(
+    destination: SecondaryDestination?,
+    sessionKey: Long = 0L
+): ActiveProviderAlbumDemand? {
+    val albumDestination = destination as? SecondaryDestination.Album ?: return null
+    val providerAlbum = albumDestination.identity as? AlbumDestinationIdentity.Provider ?: return null
+    val providerId = providerAlbum.providerId.trim().takeIf(String::isNotEmpty) ?: return null
+    val albumId = providerAlbum.albumId.trim().takeIf(String::isNotEmpty) ?: return null
+    return ActiveProviderAlbumDemand(
+        identity = ProviderEntityIdentity(providerId, albumId),
         sessionKey = sessionKey
     )
 }
@@ -465,7 +503,8 @@ internal fun secondaryDestinationBreadcrumbs(
         is SecondaryDestination.ExtensionCredentialGrants -> listOf(current.installed.manifest.name, "凭据授权")
         is SecondaryDestination.ExtensionCredentialSourcePicker -> listOf(current.installed.manifest.name, "选择凭据")
         is SecondaryDestination.ArtistSongs,
-        is SecondaryDestination.ArtistAlbums -> emptyList()
+        is SecondaryDestination.ArtistAlbums,
+        is SecondaryDestination.ArtistPlaylists -> emptyList()
         is SecondaryDestination.Artist,
         null -> emptyList()
     }

@@ -85,6 +85,7 @@ data class ProviderPlaylistSearchItem(
     override val title: String,
     override val artist: String,
     override val artwork: ExtensionImage? = null,
+    val songCount: Int? = null,
     override val metadata: List<ProviderSearchMetadata>? = null,
     /** 搜索结果可直接携带曲目；为空时 Host 会尝试可选的详情读取接口。 */
     val songs: List<ProviderSong> = emptyList()
@@ -100,6 +101,15 @@ data class ProviderPlaylist(
     val artwork: ExtensionImage? = null,
     val songCount: Int? = null,
     val metadata: List<ProviderSearchMetadata>? = null
+)
+
+fun ProviderPlaylist.toSearchItem(): ProviderPlaylistSearchItem = ProviderPlaylistSearchItem(
+    identity = identity,
+    title = title,
+    artist = creator,
+    artwork = artwork,
+    songCount = songCount,
+    metadata = metadata
 )
 
 /** 当前扩展账号的喜欢集合。每个 Provider 有且仅有一个集合身份。 */
@@ -170,6 +180,25 @@ fun providerScopedArtistAlbums(
     val normalizedProviderId = providerId.trim()
     if (normalizedProviderId.isEmpty()) return emptyList()
     return dedupeProviderAlbums(albums.filter { it.providerId == normalizedProviderId })
+}
+
+fun providerScopedArtistPlaylists(
+    playlists: List<ProviderPlaylist>,
+    providerId: String
+): List<ProviderPlaylist> {
+    val normalizedProviderId = providerId.trim()
+    if (normalizedProviderId.isEmpty()) return emptyList()
+    return dedupeProviderPlaylists(playlists.filter { it.identity.providerId == normalizedProviderId })
+}
+
+/** 专辑曲目保留扩展返回的原始顺序与重复曲目，不做艺术家筛选或按曲目 ID 去重。 */
+fun providerScopedAlbumSongs(
+    songs: List<ProviderSong>,
+    providerId: String
+): List<ProviderSong> {
+    val normalizedProviderId = providerId.trim()
+    if (normalizedProviderId.isEmpty()) return emptyList()
+    return songs.filter { it.providerId == normalizedProviderId }
 }
 
 /**
