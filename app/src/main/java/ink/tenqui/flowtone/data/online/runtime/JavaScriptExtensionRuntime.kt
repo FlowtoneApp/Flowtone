@@ -37,6 +37,14 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
+internal interface JavaScriptJsonInvoker {
+    val extensionId: String
+    suspend fun invokeJson(method: String, request: JSONObject): String
+    suspend fun invokeJson(method: String): String
+    suspend fun invokeObject(method: String, request: JSONObject): JSONObject =
+        JSONObject(invokeJson(method, request))
+}
+
 /** 一个扩展一个 isolate；能力代理仅通过它调用 JS，Host API 与生命周期在这里统一管理。 */
 class JavaScriptExtensionRuntime(
     val installed: InstalledExtension,
@@ -44,8 +52,8 @@ class JavaScriptExtensionRuntime(
     private val network: ExtensionNetworkClient,
     private val privateCache: ExtensionPrivateCache,
     private val configStore: ExtensionConfigStore? = null
-) : AutoCloseable {
-    val extensionId: String = installed.manifest.id
+) : AutoCloseable, JavaScriptJsonInvoker {
+    override val extensionId: String = installed.manifest.id
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val callbackExecutor = Executors.newSingleThreadExecutor()
     private val closed = AtomicBoolean(false)
@@ -61,16 +69,16 @@ class JavaScriptExtensionRuntime(
         evaluateStatements(bootstrapScript() + "\n" + installed.directory.resolve("main.js").readText())
     }
 
-    suspend fun invokeObject(method: String, request: JSONObject): JSONObject {
+    override suspend fun invokeObject(method: String, request: JSONObject): JSONObject {
         return JSONObject(invokeJson(method, request))
     }
 
-    internal suspend fun invokeJson(method: String, request: JSONObject): String {
+    override suspend fun invokeJson(method: String, request: JSONObject): String {
         require(MethodName.matches(method)) { "非法扩展方法" }
         return evaluateExpression("JSON.stringify(await globalThis.flowtoneExtension.$method(${request}))")
     }
 
-    internal suspend fun invokeJson(method: String): String {
+    override suspend fun invokeJson(method: String): String {
         require(MethodName.matches(method)) { "非法扩展方法" }
         return evaluateExpression("JSON.stringify(await globalThis.flowtoneExtension.$method())")
     }

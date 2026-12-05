@@ -44,6 +44,76 @@ class ExtensionManifestV2ParserTest {
     }
 
     @Test
+    fun artistWorkCapabilitiesParseIndependentlyAndRejectInvalidDeclarations() {
+        val artistWorks = ExtensionManifestParser.parseNormalized(
+            v2Manifest(
+                capabilities = listOf(
+                    "search.artist.page",
+                    "artist.songs.list",
+                    "artist.albums.list"
+                )
+            )
+        )
+        val searchOnly = ExtensionManifestParser.parseNormalized(
+            v2Manifest(capabilities = listOf("search.artist.page"))
+        )
+        val unimplementedProfile = ExtensionManifestParser.parseNormalized(
+            v2Manifest(capabilities = listOf("artist.profile.get", "artist.playlists.list"))
+        )
+
+        assertEquals(
+            setOf(
+                AtomicCapabilityId.SearchArtistPage,
+                AtomicCapabilityId.ArtistSongsList,
+                AtomicCapabilityId.ArtistAlbumsList
+            ),
+            artistWorks.canonicalCapabilities.values
+        )
+        assertTrue(artistWorks.unknownAtomicCapabilityIds.isEmpty())
+        assertTrue(ExtensionRuntimeCapabilityPolicy.requiresMusicProviderRuntime(artistWorks.canonicalCapabilities))
+        assertEquals(
+            SummaryCapabilityStatus.Supported,
+            ExtensionInstallPreviewBuilder.fromDescriptor(artistWorks)
+                .summaryCapabilities.single { it.id == SummaryCapabilityId.Artist }.status
+        )
+
+        assertEquals(setOf(AtomicCapabilityId.SearchArtistPage), searchOnly.canonicalCapabilities.values)
+        assertEquals(
+            SummaryCapabilityStatus.Partial,
+            ExtensionInstallPreviewBuilder.fromDescriptor(searchOnly)
+                .summaryCapabilities.single { it.id == SummaryCapabilityId.Artist }.status
+        )
+
+        assertTrue(unimplementedProfile.canonicalCapabilities.values.isEmpty())
+        assertEquals(
+            listOf("artist.profile.get", "artist.playlists.list"),
+            unimplementedProfile.unknownAtomicCapabilityIds
+        )
+
+        assertThrows(IllegalArgumentException::class.java) {
+            ExtensionManifestParser.parseNormalized(
+                v2Manifest().replace(
+                    "\"capabilities\": [",
+                    "\"capabilities\": [123,"
+                )
+            )
+        }
+        listOf(
+            emptyList(),
+            listOf(""),
+            listOf(" artist.songs.list "),
+            listOf("artist.songs.list", "song"),
+            listOf("artist.albums.list", "album")
+        ).forEach { invalidCapabilities ->
+            assertThrows(IllegalArgumentException::class.java) {
+                ExtensionManifestParser.parseNormalized(
+                    v2Manifest(capabilities = invalidCapabilities)
+                )
+            }
+        }
+    }
+
+    @Test
     fun v1IsRejectedWithDeprecatedFormatMessage() {
         val error = assertThrows(IllegalArgumentException::class.java) {
             ExtensionManifestParser.parseNormalized(v1Manifest())

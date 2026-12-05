@@ -6,6 +6,7 @@ import ink.tenqui.flowtone.data.online.ExtensionManager
 import ink.tenqui.flowtone.data.online.ExtensionRuntimeState
 import ink.tenqui.flowtone.data.online.LibraryProviderOption
 import ink.tenqui.flowtone.data.online.ProviderAlbum
+import ink.tenqui.flowtone.data.online.ProviderEntityIdentity
 import ink.tenqui.flowtone.data.online.ProviderLikedSongs
 import ink.tenqui.flowtone.data.online.ProviderPlaylist
 import ink.tenqui.flowtone.data.online.ProviderPlaylistSearchItem
@@ -28,6 +29,8 @@ import kotlinx.coroutines.launch
 internal data class ProviderLibraryState(
     val providerSongs: Map<String, List<ProviderSong>> = emptyMap(),
     val providerAlbums: Map<String, List<ProviderAlbum>> = emptyMap(),
+    val providerArtistSongs: Map<ProviderEntityIdentity, List<ProviderSong>> = emptyMap(),
+    val providerArtistAlbums: Map<ProviderEntityIdentity, List<ProviderAlbum>> = emptyMap(),
     val providerUserPlaylists: Map<String, List<ProviderPlaylist>> = emptyMap(),
     val providerPlaylistDetails: Map<String, ProviderPlaylistDetailState> = emptyMap(),
     val providerLikedSongs: Map<ProviderLikedSongs, ProviderLikedSongsState> = emptyMap(),
@@ -38,6 +41,8 @@ internal data class ProviderLibraryState(
     val libraryProviderSourcesResolved: Boolean = false,
     val providerSongCatalogLoadStates: Map<String, ProviderCatalogLoadState> = emptyMap(),
     val providerAlbumCatalogLoadStates: Map<String, ProviderCatalogLoadState> = emptyMap(),
+    val providerArtistSongLoadStates: Map<ProviderEntityIdentity, ProviderCatalogLoadState> = emptyMap(),
+    val providerArtistAlbumLoadStates: Map<ProviderEntityIdentity, ProviderCatalogLoadState> = emptyMap(),
     val providerUserPlaylistLoadStates: Map<String, ProviderCatalogLoadState> = emptyMap()
 )
 
@@ -56,6 +61,7 @@ private data class CachedProviderLikedSongStatus(
 internal const val ProviderLikedSongStatusBatchSize = 50
 private const val UnknownRetryCooldownMillis = 5_000L
 private const val MaxCachedLikedSongStatuses = 500
+private const val MaxRequestedProviderArtists = 32
 
 /** 统一持有曲库请求的去重与刷新版本；Runtime 和集合缓存仍由 ExtensionManager 管理。 */
 internal class ProviderLibraryCatalogCoordinator(
@@ -70,7 +76,9 @@ internal class ProviderLibraryCatalogCoordinator(
     val state: StateFlow<ProviderLibraryState> = _state.asStateFlow()
     private val providerCollectionLoads = mutableSetOf<String>()
     private val providerRefreshVersions = mutableMapOf<String, Long>()
+    private val artistRequestVersions = mutableMapOf<String, Long>()
     private val requestedProviderCollectionIds = mutableSetOf<String>()
+    private val requestedProviderArtists = linkedSetOf<ProviderEntityIdentity>()
     private val requestedProviderUserPlaylistIds = mutableSetOf<String>()
     private val requestedProviderPlaylists = mutableMapOf<String, ProviderPlaylistSearchItem>()
     private val requestedLikedSongs = mutableSetOf<ProviderLikedSongs>()
@@ -101,17 +109,22 @@ internal class ProviderLibraryCatalogCoordinator(
 
     fun invalidateRuntime() {
         providerCollectionLoads.clear()
+        artistRequestVersions.clear()
         likedSongsLoads.clear()
         _state.update {
             it.copy(
                 providerSongs = emptyMap(),
                 providerAlbums = emptyMap(),
+                providerArtistSongs = emptyMap(),
+                providerArtistAlbums = emptyMap(),
                 providerUserPlaylists = emptyMap(),
                 providerPlaylistDetails = emptyMap(),
                 providerLikedSongs = emptyMap(),
                 providerSongLikedStates = emptyMap(),
                 providerSongCatalogLoadStates = emptyMap(),
                 providerAlbumCatalogLoadStates = emptyMap(),
+                providerArtistSongLoadStates = emptyMap(),
+                providerArtistAlbumLoadStates = emptyMap(),
                 providerUserPlaylistLoadStates = emptyMap(),
                 libraryProviderSourcesResolved = false
             )
@@ -125,14 +138,30 @@ internal class ProviderLibraryCatalogCoordinator(
     fun invalidateProviderLikedSongStates() {
         likedSongsLoads.values.toList().forEach { it.cancel() }
         likedSongsLoads.clear()
+        providerCollectionLoads.removeAll { it.contains(":artist-") }
+        artistRequestVersions.clear()
         providerLikedSongStatusCache.clear()
         providerLikedSongStatusLoads.clear()
-        _state.update { it.copy(providerSongLikedStates = emptyMap(), providerLikedSongs = emptyMap(), likedStateRuntimeGeneration = -1, likedStateAccountGeneration = -1) }
+        _state.update {
+            it.copy(
+                providerSongLikedStates = emptyMap(),
+                providerLikedSongs = emptyMap(),
+                providerArtistSongs = emptyMap(),
+                providerArtistAlbums = emptyMap(),
+                providerArtistSongLoadStates = emptyMap(),
+                providerArtistAlbumLoadStates = emptyMap(),
+                likedStateRuntimeGeneration = -1,
+                likedStateAccountGeneration = -1
+            )
+        }
         requestedProviderLikedSongChecks.values.toList()
             .groupBy(ProviderSong::providerId)
             .values
             .forEach { loadProviderLikedSongStates(it, refresh = true) }
         requestedLikedSongs.toList().forEach { loadProviderLikedSongs(it) }
+        requestedProviderArtists.toList().forEach { artist ->
+            loadProviderArtistCollections(artist.providerId, artist.remoteId)
+        }
     }
 
     fun loadProviderLikedSongStates(songs: List<ProviderSong>, refresh: Boolean = false) {
@@ -399,6 +428,9 @@ internal class ProviderLibraryCatalogCoordinator(
 
     fun reloadRequestedProviderData() {
         requestedProviderCollectionIds.toList().forEach(::loadProviderEntityCollections)
+        requestedProviderArtists.toList().forEach { artist ->
+            loadProviderArtistCollections(artist.providerId, artist.remoteId)
+        }
         requestedProviderUserPlaylistIds.toList().forEach(::loadProviderUserPlaylists)
         requestedLikedSongs.toList().forEach { loadProviderLikedSongs(it) }
         requestedProviderPlaylists.values.toList().forEach { playlist ->
@@ -825,6 +857,260 @@ internal class ProviderLibraryCatalogCoordinator(
             }
         }
     }
+
+    fun loadProviderArtistCollections(providerId: String, artistId: String) {
+        requestProviderArtistSongs(providerId, artistId, refresh = false)
+        requestProviderArtistAlbums(providerId, artistId, refresh = false)
+    }
+
+    fun retryProviderArtistSongs(providerId: String, artistId: String) {
+        requestProviderArtistSongs(providerId, artistId, refresh = true)
+    }
+
+    fun retryProviderArtistAlbums(providerId: String, artistId: String) {
+        requestProviderArtistAlbums(providerId, artistId, refresh = true)
+    }
+
+    private fun rememberRequestedArtist(identity: ProviderEntityIdentity) {
+        requestedProviderArtists.remove(identity)
+        requestedProviderArtists.add(identity)
+        while (requestedProviderArtists.size > MaxRequestedProviderArtists) {
+            val oldest = requestedProviderArtists.first()
+            requestedProviderArtists.remove(oldest)
+        }
+    }
+
+    private fun requestProviderArtistSongs(
+        providerId: String,
+        artistId: String,
+        refresh: Boolean
+    ) {
+        val normalizedProviderId = providerId.trim()
+        val normalizedArtistId = artistId.trim()
+        if (normalizedProviderId.isEmpty() || normalizedArtistId.isEmpty()) return
+        val identity = ProviderEntityIdentity(normalizedProviderId, normalizedArtistId)
+        rememberRequestedArtist(identity)
+
+        val requestRuntime = gateway.runtimeState.value
+        if (requestRuntime.isReloading) return
+        if (!gateway.isMusicProviderRuntimeAvailable(normalizedProviderId)) {
+            _state.update { state ->
+                state.copy(
+                    providerArtistSongLoadStates = state.providerArtistSongLoadStates +
+                        (identity to ProviderCatalogLoadState.Failed)
+                )
+            }
+            return
+        }
+        val capabilities = gateway.providerCapabilities(normalizedProviderId)
+        if (AtomicCapabilityId.ArtistSongsList !in capabilities) {
+            _state.update { state ->
+                state.copy(
+                    providerArtistSongLoadStates = state.providerArtistSongLoadStates +
+                        (identity to ProviderCatalogLoadState.Unavailable)
+                )
+            }
+            return
+        }
+        if (!refresh && identity in _state.value.providerArtistSongs) {
+            _state.update { state ->
+                state.copy(
+                    providerArtistSongLoadStates = state.providerArtistSongLoadStates +
+                        (identity to ProviderCatalogLoadState.Loaded)
+                )
+            }
+            return
+        }
+
+        val runtimeGeneration = requestRuntime.generation
+        val accountContextGeneration = requestRuntime.accountContextGeneration
+        val versionKey = "songs:${identity.stableKey}"
+        val requestVersion = if (refresh) {
+            ((artistRequestVersions[versionKey] ?: 0L) + 1L).also {
+                artistRequestVersions[versionKey] = it
+            }
+        } else {
+            artistRequestVersions[versionKey] ?: 0L
+        }
+        val loadKey = "$runtimeGeneration:$accountContextGeneration:artist-songs:$requestVersion:${identity.stableKey}"
+        if (!providerCollectionLoads.add(loadKey)) return
+
+        _state.update { state ->
+            state.copy(
+                providerArtistSongLoadStates = state.providerArtistSongLoadStates +
+                    (identity to ProviderCatalogLoadState.Loading)
+            )
+        }
+        scope.launch {
+            var songs: List<ProviderSong>? = null
+            var failure: Throwable? = null
+            var cancelled = false
+            try {
+                songs = gateway.getProviderArtistSongs(
+                    normalizedProviderId,
+                    normalizedArtistId,
+                    refresh = refresh
+                )
+            } catch (error: CancellationException) {
+                cancelled = true
+                throw error
+            } catch (error: Throwable) {
+                failure = error
+            } finally {
+                providerCollectionLoads.remove(loadKey)
+                val runtimeState = gateway.runtimeState.value
+                if (!cancelled && !runtimeState.isReloading &&
+                    runtimeState.generation == runtimeGeneration &&
+                    runtimeState.accountContextGeneration == accountContextGeneration &&
+                    (artistRequestVersions[versionKey] ?: 0L) == requestVersion
+                ) {
+                    if (songs == null) {
+                        runCatching {
+                            Log.w(
+                                "FlowtoneLibrary",
+                                "Provider $normalizedProviderId artist songs load failed",
+                                failure
+                            )
+                        }
+                    }
+                    _state.update { state ->
+                        if (songs == null) {
+                            state.copy(
+                                providerArtistSongLoadStates = state.providerArtistSongLoadStates +
+                                    (identity to if (identity in state.providerArtistSongs) {
+                                        ProviderCatalogLoadState.Loaded
+                                    } else {
+                                        ProviderCatalogLoadState.Failed
+                                    })
+                            )
+                        } else {
+                            state.copy(
+                                providerArtistSongs = state.providerArtistSongs + (identity to songs),
+                                providerArtistSongLoadStates = state.providerArtistSongLoadStates +
+                                    (identity to ProviderCatalogLoadState.Loaded)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun requestProviderArtistAlbums(
+        providerId: String,
+        artistId: String,
+        refresh: Boolean
+    ) {
+        val normalizedProviderId = providerId.trim()
+        val normalizedArtistId = artistId.trim()
+        if (normalizedProviderId.isEmpty() || normalizedArtistId.isEmpty()) return
+        val identity = ProviderEntityIdentity(normalizedProviderId, normalizedArtistId)
+        rememberRequestedArtist(identity)
+
+        val requestRuntime = gateway.runtimeState.value
+        if (requestRuntime.isReloading) return
+        if (!gateway.isMusicProviderRuntimeAvailable(normalizedProviderId)) {
+            _state.update { state ->
+                state.copy(
+                    providerArtistAlbumLoadStates = state.providerArtistAlbumLoadStates +
+                        (identity to ProviderCatalogLoadState.Failed)
+                )
+            }
+            return
+        }
+        val capabilities = gateway.providerCapabilities(normalizedProviderId)
+        if (AtomicCapabilityId.ArtistAlbumsList !in capabilities) {
+            _state.update { state ->
+                state.copy(
+                    providerArtistAlbumLoadStates = state.providerArtistAlbumLoadStates +
+                        (identity to ProviderCatalogLoadState.Unavailable)
+                )
+            }
+            return
+        }
+        if (!refresh && identity in _state.value.providerArtistAlbums) {
+            _state.update { state ->
+                state.copy(
+                    providerArtistAlbumLoadStates = state.providerArtistAlbumLoadStates +
+                        (identity to ProviderCatalogLoadState.Loaded)
+                )
+            }
+            return
+        }
+
+        val runtimeGeneration = requestRuntime.generation
+        val accountContextGeneration = requestRuntime.accountContextGeneration
+        val versionKey = "albums:${identity.stableKey}"
+        val requestVersion = if (refresh) {
+            ((artistRequestVersions[versionKey] ?: 0L) + 1L).also {
+                artistRequestVersions[versionKey] = it
+            }
+        } else {
+            artistRequestVersions[versionKey] ?: 0L
+        }
+        val loadKey = "$runtimeGeneration:$accountContextGeneration:artist-albums:$requestVersion:${identity.stableKey}"
+        if (!providerCollectionLoads.add(loadKey)) return
+
+        _state.update { state ->
+            state.copy(
+                providerArtistAlbumLoadStates = state.providerArtistAlbumLoadStates +
+                    (identity to ProviderCatalogLoadState.Loading)
+            )
+        }
+        scope.launch {
+            var albums: List<ProviderAlbum>? = null
+            var failure: Throwable? = null
+            var cancelled = false
+            try {
+                albums = gateway.getProviderArtistAlbums(
+                    normalizedProviderId,
+                    normalizedArtistId,
+                    refresh = refresh
+                )
+            } catch (error: CancellationException) {
+                cancelled = true
+                throw error
+            } catch (error: Throwable) {
+                failure = error
+            } finally {
+                providerCollectionLoads.remove(loadKey)
+                val runtimeState = gateway.runtimeState.value
+                if (!cancelled && !runtimeState.isReloading &&
+                    runtimeState.generation == runtimeGeneration &&
+                    runtimeState.accountContextGeneration == accountContextGeneration &&
+                    (artistRequestVersions[versionKey] ?: 0L) == requestVersion
+                ) {
+                    if (albums == null) {
+                        runCatching {
+                            Log.w(
+                                "FlowtoneLibrary",
+                                "Provider $normalizedProviderId artist albums load failed",
+                                failure
+                            )
+                        }
+                    }
+                    _state.update { state ->
+                        if (albums == null) {
+                            state.copy(
+                                providerArtistAlbumLoadStates = state.providerArtistAlbumLoadStates +
+                                    (identity to if (identity in state.providerArtistAlbums) {
+                                        ProviderCatalogLoadState.Loaded
+                                    } else {
+                                        ProviderCatalogLoadState.Failed
+                                    })
+                            )
+                        } else {
+                            state.copy(
+                                providerArtistAlbums = state.providerArtistAlbums + (identity to albums),
+                                providerArtistAlbumLoadStates = state.providerArtistAlbumLoadStates +
+                                    (identity to ProviderCatalogLoadState.Loaded)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /** 隔离 Android Runtime，便于验证共享请求和刷新结果的先后顺序。 */
@@ -834,6 +1120,16 @@ internal interface ProviderLibraryCatalogGateway {
     fun isMusicProviderRuntimeAvailable(extensionId: String): Boolean
     suspend fun getProviderSongs(extensionId: String, refresh: Boolean = false): List<ProviderSong>?
     suspend fun getProviderAlbums(extensionId: String, refresh: Boolean = false): List<ProviderAlbum>?
+    suspend fun getProviderArtistSongs(
+        extensionId: String,
+        artistId: String,
+        refresh: Boolean = false
+    ): List<ProviderSong>? = null
+    suspend fun getProviderArtistAlbums(
+        extensionId: String,
+        artistId: String,
+        refresh: Boolean = false
+    ): List<ProviderAlbum>? = null
     suspend fun getProviderUserPlaylists(extensionId: String): List<ProviderPlaylist>?
     suspend fun getProviderLikedSongs(collection: ProviderLikedSongs): List<ProviderSong>?
     suspend fun getProviderLikedSongStates(
@@ -860,6 +1156,18 @@ internal class ExtensionManagerProviderLibraryCatalogGateway(
 
     override suspend fun getProviderAlbums(extensionId: String, refresh: Boolean): List<ProviderAlbum>? =
         extensionManager.getProviderAlbums(extensionId, refresh)
+
+    override suspend fun getProviderArtistSongs(
+        extensionId: String,
+        artistId: String,
+        refresh: Boolean
+    ): List<ProviderSong>? = extensionManager.getProviderArtistSongs(extensionId, artistId, refresh)
+
+    override suspend fun getProviderArtistAlbums(
+        extensionId: String,
+        artistId: String,
+        refresh: Boolean
+    ): List<ProviderAlbum>? = extensionManager.getProviderArtistAlbums(extensionId, artistId, refresh)
 
     override suspend fun getProviderUserPlaylists(extensionId: String): List<ProviderPlaylist>? =
         extensionManager.getProviderUserPlaylists(extensionId)

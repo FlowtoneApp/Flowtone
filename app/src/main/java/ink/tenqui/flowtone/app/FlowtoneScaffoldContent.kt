@@ -737,6 +737,8 @@ internal fun FlowtoneScaffoldContent(
                     onRefreshProviderLikedSongs = callbacks.onRefreshProviderLikedSongs,
                     onOpenArtistSongs = callbacks.onOpenArtistSongs,
                     onOpenArtistAlbums = callbacks.onOpenArtistAlbums,
+                    onRetryProviderArtistSongs = callbacks.onRetryProviderArtistSongs,
+                    onRetryProviderArtistAlbums = callbacks.onRetryProviderArtistAlbums,
                     onFullTitleRequest = onFullTitleRequest,
                     onCloseSecondaryPage = callbacks.onCloseSecondaryPage,
                     onOpenCredentialSources = callbacks.onOpenCredentialSources,

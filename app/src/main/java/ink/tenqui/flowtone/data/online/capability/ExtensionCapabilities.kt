@@ -8,6 +8,8 @@ enum class AtomicCapabilityId(val value: String) {
     SearchLandingGet("search.landing.get"),
     CatalogSongsList("catalog.songs.list"),
     CatalogAlbumsList("catalog.albums.list"),
+    ArtistSongsList("artist.songs.list"),
+    ArtistAlbumsList("artist.albums.list"),
     PlaylistSongsRead("playlist.songs.read"),
     UserPlaylistsList("user.playlists.list"),
     UserLikedSongsList("user.liked.songs.list"),
@@ -139,6 +141,18 @@ object AtomicCapabilityDefinitions {
             order = 110
         ),
         AtomicCapabilityDefinition(
+            AtomicCapabilityId.ArtistSongsList,
+            AtomicCapabilityGroup.Artist,
+            "读取歌手歌曲",
+            order = 112
+        ),
+        AtomicCapabilityDefinition(
+            AtomicCapabilityId.ArtistAlbumsList,
+            AtomicCapabilityGroup.Artist,
+            "读取歌手专辑",
+            order = 114
+        ),
+        AtomicCapabilityDefinition(
             AtomicCapabilityId.ArtistMetadataLookup,
             AtomicCapabilityGroup.Artist,
             "查找歌手资料",
@@ -222,7 +236,9 @@ object SummaryCapabilityDefinitions {
             coreRequirements = listOf(
                 setOf(
                     AtomicCapabilityId.ArtistAvatarLookup,
-                    AtomicCapabilityId.ArtistMetadataLookup
+                    AtomicCapabilityId.ArtistMetadataLookup,
+                    AtomicCapabilityId.ArtistSongsList,
+                    AtomicCapabilityId.ArtistAlbumsList
                 )
             ),
             optionalCapabilities = setOf(AtomicCapabilityId.SearchArtistPage)
@@ -236,7 +252,10 @@ object SummaryCapabilityDefinitions {
                     AtomicCapabilityId.CatalogAlbumsList
                 )
             ),
-            optionalCapabilities = setOf(AtomicCapabilityId.CatalogSongsList)
+            optionalCapabilities = setOf(
+                AtomicCapabilityId.CatalogSongsList,
+                AtomicCapabilityId.ArtistAlbumsList
+            )
         ),
         SummaryCapabilityDefinition(
             id = SummaryCapabilityId.Playlist,

@@ -13,7 +13,10 @@ internal class ProviderCollectionSessionCache<T> {
         if (existing != null) return existing.await()
 
         return try {
-            loader().also(ours::complete)
+            val result = loader()
+            ours.complete(result)
+            if (result == null) requests.remove(key, ours)
+            result
         } catch (error: Throwable) {
             ours.completeExceptionally(error)
             requests.remove(key, ours)
@@ -47,6 +50,14 @@ internal class ProviderCollectionSessionCache<T> {
 
     fun clear(key: String) {
         requests.remove(key)?.cancel()
+    }
+
+    fun clearMatching(predicate: (String) -> Boolean) {
+        requests.entries.removeIf { (key, deferred) ->
+            val matched = predicate(key)
+            if (matched) deferred.cancel()
+            matched
+        }
     }
 
     fun clearAll() {

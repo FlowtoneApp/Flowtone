@@ -39,11 +39,14 @@ internal object ExtensionManifestV2Parser {
     fun parse(json: JSONObject): NormalizedExtensionDescriptor {
         val loginMethods = parseLoginMethods(json)
         val capabilityIds = if (json.has("capabilities")) {
-            with(ExtensionManifestJson) { json.stringList("capabilities") }
+            parseCapabilityStrings(json)
         } else if (loginMethods.isNotEmpty()) {
             emptyList()
         } else {
-            with(ExtensionManifestJson) { json.stringList("capabilities") }
+            parseCapabilityStrings(json)
+        }
+        require(capabilityIds.all { it.isNotBlank() && it == it.trim() }) {
+            "Manifest v2 capability 不能为空或包含首尾空白"
         }
         require(capabilityIds.none { it in LegacyCapabilityIds }) {
             "Manifest v2 不能声明 legacy capability"
@@ -290,6 +293,16 @@ internal object ExtensionManifestV2Parser {
         require(!network.has("hosts")) { "Manifest v2 网络权限必须使用 origins" }
         return with(ExtensionManifestJson) { network.stringListOrEmpty("origins") }
             .mapTo(linkedSetOf(), NetworkOriginPermissionParser::parse)
+    }
+
+    private fun parseCapabilityStrings(json: JSONObject): List<String> {
+        require(json.has("capabilities")) { "Manifest v2 缺少 capabilities" }
+        val raw = json.opt("capabilities") as? org.json.JSONArray
+            ?: throw IllegalArgumentException("capabilities 必须是字符串数组")
+        return List(raw.length()) { index ->
+            raw.opt(index) as? String
+                ?: throw IllegalArgumentException("capabilities[$index] 必须是字符串")
+        }
     }
 
     private fun JSONObject.optionalText(name: String): String? =

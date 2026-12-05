@@ -399,6 +399,18 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         providerLibraryCatalogCoordinator.loadProviderEntityCollections(providerId)
     }
 
+    fun loadProviderArtistCollections(providerId: String, artistId: String) {
+        providerLibraryCatalogCoordinator.loadProviderArtistCollections(providerId, artistId)
+    }
+
+    fun retryProviderArtistSongs(providerId: String, artistId: String) {
+        providerLibraryCatalogCoordinator.retryProviderArtistSongs(providerId, artistId)
+    }
+
+    fun retryProviderArtistAlbums(providerId: String, artistId: String) {
+        providerLibraryCatalogCoordinator.retryProviderArtistAlbums(providerId, artistId)
+    }
+
     fun loadProviderUserPlaylists(providerId: String) {
         providerLibraryCatalogCoordinator.loadProviderUserPlaylists(providerId)
     }

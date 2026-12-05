@@ -153,6 +153,25 @@ fun providerAlbumsForArtist(
     )
 }
 
+/** 按艺术家接口已由远程 artistId 精确定位；Host 仅校验来源归属并去重，不再按显示名称猜测或过滤。 */
+fun providerScopedArtistSongs(
+    songs: List<ProviderSong>,
+    providerId: String
+): List<ProviderSong> {
+    val normalizedProviderId = providerId.trim()
+    if (normalizedProviderId.isEmpty()) return emptyList()
+    return dedupeProviderSongs(songs.filter { it.providerId == normalizedProviderId })
+}
+
+fun providerScopedArtistAlbums(
+    albums: List<ProviderAlbum>,
+    providerId: String
+): List<ProviderAlbum> {
+    val normalizedProviderId = providerId.trim()
+    if (normalizedProviderId.isEmpty()) return emptyList()
+    return dedupeProviderAlbums(albums.filter { it.providerId == normalizedProviderId })
+}
+
 /**
  * Resolves Provider Artist profile metadata without crossing source or name-only identity bounds.
  * The navigation snapshot remains authoritative. Legacy metadata only fills missing fields when a

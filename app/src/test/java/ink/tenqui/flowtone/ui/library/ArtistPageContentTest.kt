@@ -601,4 +601,149 @@ class ArtistPageContentTest {
         assertTrue(artistTopBarVisible(true, 0, 430, thresholds))
         assertFalse(artistTopBarVisible(true, 0, 416, thresholds))
     }
+
+    @Test
+    fun onlineArtistSectionPresentationsCoverAllSixStatesAndAvoidInfiniteSkeletonWhenUnavailable() {
+        // 1. Not loaded -> Loading
+        assertEquals(
+            ArtistSectionPresentation.Loading,
+            artistSongsSectionPresentation(hasLocalContent = false, hasSongs = false, loadState = null)
+        )
+        assertEquals(
+            ArtistSectionPresentation.Loading,
+            artistAlbumsSectionPresentation(hasLocalContent = false, hasAlbums = false, loadState = null)
+        )
+        // 2. Loading -> Loading
+        assertEquals(
+            ArtistSectionPresentation.Loading,
+            artistSongsSectionPresentation(
+                hasLocalContent = false,
+                hasSongs = false,
+                loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loading
+            )
+        )
+        assertEquals(
+            ArtistSectionPresentation.Loading,
+            artistAlbumsSectionPresentation(
+                hasLocalContent = false,
+                hasAlbums = false,
+                loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loading
+            )
+        )
+        // 3. Loaded with items -> Ready
+        assertEquals(
+            ArtistSectionPresentation.Ready,
+            artistSongsSectionPresentation(
+                hasLocalContent = false,
+                hasSongs = true,
+                loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loaded
+            )
+        )
+        assertEquals(
+            ArtistSectionPresentation.Ready,
+            artistAlbumsSectionPresentation(
+                hasLocalContent = false,
+                hasAlbums = true,
+                loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loaded
+            )
+        )
+        // 4. Loaded empty -> Empty
+        assertEquals(
+            ArtistSectionPresentation.Empty,
+            artistSongsSectionPresentation(
+                hasLocalContent = false,
+                hasSongs = false,
+                loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loaded
+            )
+        )
+        assertEquals(
+            ArtistSectionPresentation.Empty,
+            artistAlbumsSectionPresentation(
+                hasLocalContent = false,
+                hasAlbums = false,
+                loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loaded
+            )
+        )
+        // 5. Load failed -> Error
+        assertEquals(
+            ArtistSectionPresentation.Error,
+            artistSongsSectionPresentation(
+                hasLocalContent = false,
+                hasSongs = false,
+                loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Failed
+            )
+        )
+        assertEquals(
+            ArtistSectionPresentation.Error,
+            artistAlbumsSectionPresentation(
+                hasLocalContent = false,
+                hasAlbums = false,
+                loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Failed
+            )
+        )
+        // 6. Capability unsupported (Unavailable) -> Hidden (no infinite skeleton!)
+        val unsupportedSongs = artistSongsSectionPresentation(
+            hasLocalContent = false,
+            hasSongs = false,
+            loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Unavailable
+        )
+        val unsupportedAlbums = artistAlbumsSectionPresentation(
+            hasLocalContent = false,
+            hasAlbums = false,
+            loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Unavailable
+        )
+        assertEquals(ArtistSectionPresentation.Hidden, unsupportedSongs)
+        assertEquals(ArtistSectionPresentation.Hidden, unsupportedAlbums)
+        val visibility = artistPageContentVisibility(
+            songsPresentation = unsupportedSongs,
+            albumsPresentation = unsupportedAlbums,
+            hasStatistics = false
+        )
+        assertFalse(visibility.showSongs)
+        assertFalse(visibility.showAlbums)
+    }
+
+    @Test
+    fun songAndAlbumErrorStatesDoNotHideEachOtherAndLocalArtistPageStaysUnchanged() {
+        val songFailedVisibility = artistPageContentVisibility(
+            songsPresentation = ArtistSectionPresentation.Error,
+            albumsPresentation = ArtistSectionPresentation.Ready,
+            hasStatistics = true
+        )
+        assertTrue(songFailedVisibility.showSongs)
+        assertTrue(songFailedVisibility.showAlbums)
+
+        val albumFailedVisibility = artistPageContentVisibility(
+            songsPresentation = ArtistSectionPresentation.Ready,
+            albumsPresentation = ArtistSectionPresentation.Error,
+            hasStatistics = false
+        )
+        assertTrue(albumFailedVisibility.showSongs)
+        assertTrue(albumFailedVisibility.showAlbums)
+
+        // Local artist page ignores online ProviderCatalogLoadState completely
+        for (onlineState in listOf(
+            null,
+            ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loading,
+            ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Failed,
+            ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Unavailable
+        )) {
+            assertEquals(
+                ArtistSectionPresentation.Ready,
+                artistSongsSectionPresentation(hasLocalContent = true, hasSongs = true, loadState = onlineState)
+            )
+            assertEquals(
+                ArtistSectionPresentation.Empty,
+                artistSongsSectionPresentation(hasLocalContent = true, hasSongs = false, loadState = onlineState)
+            )
+            assertEquals(
+                ArtistSectionPresentation.Ready,
+                artistAlbumsSectionPresentation(hasLocalContent = true, hasAlbums = true, loadState = onlineState)
+            )
+            assertEquals(
+                ArtistSectionPresentation.Hidden,
+                artistAlbumsSectionPresentation(hasLocalContent = true, hasAlbums = false, loadState = onlineState)
+            )
+        }
+    }
 }

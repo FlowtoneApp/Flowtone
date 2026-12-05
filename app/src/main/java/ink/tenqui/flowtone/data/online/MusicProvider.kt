@@ -35,6 +35,12 @@ interface MusicProvider : UserPlaylistProvider, HomePlaylistRecommendationProvid
     /** 无参数全量专辑 collection；null 表示 capability unavailable。 */
     suspend fun getAlbums(): List<ProviderAlbum>? = null
 
+    /** 指定远程艺术家 ID 的歌曲集合；null 表示未声明 capability。 */
+    suspend fun getArtistSongs(artistId: String): List<ProviderSong>? = null
+
+    /** 指定远程艺术家 ID 的专辑集合；null 表示未声明 capability。 */
+    suspend fun getArtistAlbums(artistId: String): List<ProviderAlbum>? = null
+
     /** 可选的只读歌单曲目接口；未声明 capability 时保持 null。 */
     suspend fun getPlaylistSongs(playlistId: String): List<ProviderSong>? = null
 

@@ -118,6 +118,8 @@ class JavaScriptMusicProviderTest {
                   async getSearchLanding() { throw new Error('landing invoked'); },
                   async getSongs() { throw new Error('songs invoked'); },
                   async getAlbums() { throw new Error('albums invoked'); },
+                  async getArtistSongs() { throw new Error('artist songs invoked'); },
+                  async getArtistAlbums() { throw new Error('artist albums invoked'); },
                   async getPlaylistSongs() { throw new Error('playlist invoked'); },
                   async getLikedSongs() { throw new Error('liked songs invoked'); },
                   async resolvePersistentSong() { throw new Error('persistent invoked'); },
@@ -130,6 +132,8 @@ class JavaScriptMusicProviderTest {
         assertNull(provider.getSearchLanding())
         assertNull(provider.getSongs())
         assertNull(provider.getAlbums())
+        assertNull(provider.getArtistSongs("artist-1"))
+        assertNull(provider.getArtistAlbums("artist-1"))
         assertNull(provider.getPlaylistSongs("playlist-1"))
         assertNull(provider.getLikedSongs())
         assertNull(provider.resolvePersistentSong("persistent-1"))
@@ -228,6 +232,8 @@ class JavaScriptMusicProviderTest {
                   async getSearchLanding() { return {blocks:[]}; },
                   async getSongs() { return [{id:'song-1',title:'Song',artist:'Artist'}]; },
                   async getAlbums() { return [{id:'album-1',title:'Album',artist:'Artist'}]; },
+                  async getArtistSongs({id}) { return [{id:'artist-song:' + id,title:'Artist Song',artist:'Artist'}]; },
+                  async getArtistAlbums({id}) { return [{id:'artist-album:' + id,title:'Artist Album',artist:'Artist'}]; },
                   async getPlaylistSongs() { return [{id:'song-2',title:'Playlist Song',artist:'Artist'}]; },
                   async resolvePersistentSong() { return {id:'song-3',title:'Persistent Song',artist:'Artist'}; },
                   async getPlaybackResource() { return {type:'progressive',url:'https://example.com/song.mp3'}; }
@@ -237,6 +243,8 @@ class JavaScriptMusicProviderTest {
                 AtomicCapabilityId.SearchLandingGet,
                 AtomicCapabilityId.CatalogSongsList,
                 AtomicCapabilityId.CatalogAlbumsList,
+                AtomicCapabilityId.ArtistSongsList,
+                AtomicCapabilityId.ArtistAlbumsList,
                 AtomicCapabilityId.PlaylistSongsRead,
                 AtomicCapabilityId.SongPersistentResolve,
                 AtomicCapabilityId.PlaybackResourceResolve
@@ -246,6 +254,8 @@ class JavaScriptMusicProviderTest {
         assertNotNull(provider.getSearchLanding())
         assertEquals("song-1", provider.getSongs()?.single()?.id)
         assertEquals("album-1", provider.getAlbums()?.single()?.id)
+        assertEquals("artist-song:opaque:user:42", provider.getArtistSongs(" opaque:user:42 ")?.single()?.id)
+        assertEquals("artist-album:opaque:user:42", provider.getArtistAlbums(" opaque:user:42 ")?.single()?.id)
         assertEquals("song-2", provider.getPlaylistSongs("playlist-1")?.single()?.id)
         assertEquals("song-3", provider.resolvePersistentSong("persistent-1")?.id)
         assertNotNull(provider.getPlaybackResource(testSong()))

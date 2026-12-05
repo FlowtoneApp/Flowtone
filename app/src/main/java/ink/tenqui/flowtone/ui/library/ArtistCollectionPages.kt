@@ -32,6 +32,7 @@ import ink.tenqui.flowtone.data.online.ProviderAlbum
 import ink.tenqui.flowtone.data.online.ProviderSong
 import ink.tenqui.flowtone.data.online.toPresentationSong
 import ink.tenqui.flowtone.ui.components.FlowtoneCollectionArtworkCard
+import ink.tenqui.flowtone.ui.components.FlowtoneCollectionArtworkCardSkeleton
 import ink.tenqui.flowtone.ui.components.FlowtoneTopBarContentHeight
 import ink.tenqui.flowtone.ui.components.PageMotion
 import ink.tenqui.flowtone.ui.components.PageTransitionScope
@@ -39,6 +40,7 @@ import ink.tenqui.flowtone.ui.components.SongListItem
 import ink.tenqui.flowtone.ui.components.SongListItemSkeleton
 import ink.tenqui.flowtone.ui.components.rememberGridCardPageMotion
 import ink.tenqui.flowtone.ui.components.rightSwipeBackGesture
+import ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState
 
 private val ArtistCollectionHorizontalPadding = 20.dp
 private val ArtistCollectionTopGap = 12.dp
@@ -49,11 +51,12 @@ internal fun ArtistSongsPage(
     hasLocalContent: Boolean,
     localSongs: List<Song>,
     providerSongs: List<ProviderSong>,
-    providerSongsLoaded: Boolean,
+    providerSongsLoadState: ProviderCatalogLoadState? = ProviderCatalogLoadState.Loaded,
     orderTitle: String?,
     currentSong: Song?,
     onLocalSongClick: (List<Song>, Int) -> Unit,
     onProviderSongClick: (List<ProviderSong>, Int) -> Unit,
+    onRetrySongs: () -> Unit = {},
     onBack: () -> Unit,
     pageTransition: PageTransitionScope,
     artistTopBarOcclusionProgress: Float,
@@ -63,6 +66,11 @@ internal fun ArtistSongsPage(
     val songs = remember(localSongs, providerSongs, hasLocalContent) {
         if (hasLocalContent) localSongs else providerSongs.map(ProviderSong::toPresentationSong)
     }
+    val songsPresentation = artistSongsSectionPresentation(
+        hasLocalContent = hasLocalContent,
+        hasSongs = songs.isNotEmpty(),
+        loadState = providerSongsLoadState
+    )
     val density = LocalDensity.current
     val topPadding = with(density) { WindowInsets.statusBars.getTop(this).toDp() } +
         FlowtoneTopBarContentHeight + ArtistCollectionTopGap
@@ -129,41 +137,68 @@ internal fun ArtistSongsPage(
             }
         }
 
-        if (!hasLocalContent && !providerSongsLoaded) {
-            items(ArtistLoadingSkeletonCount, key = { index -> "artist-songs-loading-$index" }) {
-                index ->
-                SongListItemSkeleton(
-                    modifier = pageTransition.elementModifier(index + 1)
-                        .padding(horizontal = 8.dp)
-                )
-            }
-        } else if (songs.isEmpty()) {
-            item(key = "artist-songs-empty") {
-                ArtistCollectionEmptyText(
-                    text = "没有找到该艺术家的歌曲",
-                    modifier = pageTransition.elementModifier(1)
-                )
-            }
-        } else {
-            itemsIndexed(
-                items = songs,
-                key = { index, song ->
-                    if (hasLocalContent) "local-song:${song.id}:$index"
-                    else "provider-song:${providerSongs[index].identity.stableKey}"
+        when (songsPresentation) {
+            ArtistSectionPresentation.Loading -> {
+                items(ArtistLoadingSkeletonCount, key = { index -> "artist-songs-loading-$index" }) {
+                    index ->
+                    SongListItemSkeleton(
+                        modifier = pageTransition.elementModifier(index + 1)
+                            .padding(horizontal = 8.dp)
+                    )
                 }
-            ) { index, song ->
-                SongListItem(
-                    song = song,
-                    isCurrentSong = currentSong?.id == song.id || currentSong?.uri == song.uri,
-                    onClick = {
-                        if (hasLocalContent) onLocalSongClick(localSongs, index)
-                        else onProviderSongClick(providerSongs, index)
-                    },
-                    extensionArtwork = providerSongs.getOrNull(index)?.artwork
-                        .takeIf { !hasLocalContent },
-                    modifier = pageTransition.elementModifier(index + 1)
-                        .padding(horizontal = 8.dp)
-                )
+            }
+
+            ArtistSectionPresentation.Error -> {
+                item(key = "artist-songs-error") {
+                    ArtistInlineRetryMessage(
+                        message = "歌曲加载失败",
+                        onRetry = onRetrySongs,
+                        modifier = pageTransition.elementModifier(1)
+                            .fillMaxWidth()
+                            .padding(horizontal = ArtistCollectionHorizontalPadding, vertical = 12.dp)
+                    )
+                }
+            }
+
+            ArtistSectionPresentation.Hidden -> {
+                item(key = "artist-songs-unavailable") {
+                    ArtistCollectionEmptyText(
+                        text = "当前来源不支持查看歌手歌曲",
+                        modifier = pageTransition.elementModifier(1)
+                    )
+                }
+            }
+
+            ArtistSectionPresentation.Empty -> {
+                item(key = "artist-songs-empty") {
+                    ArtistCollectionEmptyText(
+                        text = if (hasLocalContent) "没有找到该艺术家的歌曲" else "暂无歌曲",
+                        modifier = pageTransition.elementModifier(1)
+                    )
+                }
+            }
+
+            ArtistSectionPresentation.Ready -> {
+                itemsIndexed(
+                    items = songs,
+                    key = { index, song ->
+                        if (hasLocalContent) "local-song:${song.id}:$index"
+                        else "provider-song:${providerSongs[index].identity.stableKey}"
+                    }
+                ) { index, song ->
+                    SongListItem(
+                        song = song,
+                        isCurrentSong = currentSong?.id == song.id || currentSong?.uri == song.uri,
+                        onClick = {
+                            if (hasLocalContent) onLocalSongClick(localSongs, index)
+                            else onProviderSongClick(providerSongs, index)
+                        },
+                        extensionArtwork = providerSongs.getOrNull(index)?.artwork
+                            .takeIf { !hasLocalContent },
+                        modifier = pageTransition.elementModifier(index + 1)
+                            .padding(horizontal = 8.dp)
+                    )
+                }
             }
         }
     }
@@ -176,14 +211,21 @@ internal fun ArtistAlbumsPage(
     hasLocalContent: Boolean,
     localAlbums: List<LocalAlbum>,
     providerAlbums: List<ProviderAlbum>,
+    providerAlbumsLoadState: ProviderCatalogLoadState? = ProviderCatalogLoadState.Loaded,
     onOpenAlbum: (Long) -> Unit,
     onOpenProviderAlbum: (ProviderAlbum) -> Unit,
+    onRetryAlbums: () -> Unit = {},
     onBack: () -> Unit,
     pageTransition: PageTransitionScope,
     artistTopBarOcclusionProgress: Float,
     modifier: Modifier = Modifier
 ) {
     val gridState = rememberLazyGridState()
+    val albumsPresentation = artistAlbumsSectionPresentation(
+        hasLocalContent = hasLocalContent,
+        hasAlbums = if (hasLocalContent) localAlbums.isNotEmpty() else providerAlbums.isNotEmpty(),
+        loadState = providerAlbumsLoadState
+    )
     val gridMotion = rememberGridCardPageMotion(
         sessionKey = entryKey,
         gridState = gridState,
@@ -227,77 +269,134 @@ internal fun ArtistAlbumsPage(
             .rightSwipeBackGesture(onBack)
     ) {
         ArtistCloudBackground(accentColor = artistCloudColor)
-        if (localAlbums.isEmpty() && providerAlbums.isEmpty()) {
-            Box(
-                contentAlignment = Alignment.TopStart,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .artistTopBarContentOcclusion(
-                        topBarHeight = topPadding - ArtistCollectionTopGap,
-                        progress = artistTopBarOcclusionProgress
-                    )
-                    .padding(top = topPadding)
-            ) {
-                ArtistCollectionEmptyText(
-                    text = "没有找到该艺术家的专辑",
-                    modifier = pageTransition.elementModifier(0)
-                )
-            }
-        } else {
-            LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 140.dp),
-                state = gridState,
-                contentPadding = PaddingValues(
-                    start = ArtistCollectionHorizontalPadding,
-                    top = topPadding,
-                    end = ArtistCollectionHorizontalPadding,
-                    bottom = ArtistCollectionBottomPadding
-                ),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
-                modifier = Modifier
-                    .fillMaxSize()
-                    .artistTopBarContentOcclusion(
-                        topBarHeight = topPadding - ArtistCollectionTopGap,
-                        progress = artistTopBarOcclusionProgress
-                    )
-            ) {
-                if (hasLocalContent) {
-                    itemsIndexed(localAlbums, key = { _, album -> album.id }) { _, album ->
-                        Box(
-                            contentAlignment = Alignment.TopCenter,
-                            modifier = gridMotion.itemModifier(album.id).fillMaxWidth()
-                        ) {
-                            FlowtoneCollectionArtworkCard(
-                                title = album.title,
-                                subtitle = "${album.songs.size} 首歌曲",
-                                artworkUri = album.artworkUri,
-                                onClick = { onOpenAlbum(album.id) },
-                                titleMaxLines = 2,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
+        when (albumsPresentation) {
+            ArtistSectionPresentation.Loading -> {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 140.dp),
+                    userScrollEnabled = false,
+                    contentPadding = PaddingValues(
+                        start = ArtistCollectionHorizontalPadding,
+                        top = topPadding,
+                        end = ArtistCollectionHorizontalPadding,
+                        bottom = ArtistCollectionBottomPadding
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .artistTopBarContentOcclusion(
+                            topBarHeight = topPadding - ArtistCollectionTopGap,
+                            progress = artistTopBarOcclusionProgress
+                        )
+                ) {
+                    items(ArtistAlbumLoadingSkeletonCount, key = { index -> "artist-albums-loading-$index" }) { index ->
+                        FlowtoneCollectionArtworkCardSkeleton(
+                            modifier = pageTransition.elementModifier(index).fillMaxWidth()
+                        )
                     }
-                } else {
-                    itemsIndexed(
-                        providerAlbums,
-                        key = { _, album -> album.identity.stableKey }
-                    ) { _, album ->
-                        Box(
-                            contentAlignment = Alignment.TopCenter,
-                            modifier = gridMotion.itemModifier(
-                                album.identity.stableKey
-                            ).fillMaxWidth()
-                        ) {
-                            FlowtoneCollectionArtworkCard(
-                                title = album.title,
-                                subtitle = album.songCount?.let { "$it 首歌曲" }
-                                    ?: album.artist.ifBlank { "未知艺术家" },
-                                extensionArtwork = album.artwork,
-                                onClick = { onOpenProviderAlbum(album) },
-                                titleMaxLines = 2,
-                                modifier = Modifier.fillMaxWidth()
-                            )
+                }
+            }
+
+            ArtistSectionPresentation.Error -> {
+                Box(
+                    contentAlignment = Alignment.TopStart,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .artistTopBarContentOcclusion(
+                            topBarHeight = topPadding - ArtistCollectionTopGap,
+                            progress = artistTopBarOcclusionProgress
+                        )
+                        .padding(top = topPadding)
+                ) {
+                    ArtistInlineRetryMessage(
+                        message = "专辑加载失败",
+                        onRetry = onRetryAlbums,
+                        modifier = pageTransition.elementModifier(0)
+                            .fillMaxWidth()
+                            .padding(horizontal = ArtistCollectionHorizontalPadding, vertical = 12.dp)
+                    )
+                }
+            }
+
+            ArtistSectionPresentation.Hidden,
+            ArtistSectionPresentation.Empty -> {
+                Box(
+                    contentAlignment = Alignment.TopStart,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .artistTopBarContentOcclusion(
+                            topBarHeight = topPadding - ArtistCollectionTopGap,
+                            progress = artistTopBarOcclusionProgress
+                        )
+                        .padding(top = topPadding)
+                ) {
+                    ArtistCollectionEmptyText(
+                        text = when {
+                            hasLocalContent -> "没有找到该艺术家的专辑"
+                            albumsPresentation == ArtistSectionPresentation.Hidden -> "当前来源不支持查看歌手专辑"
+                            else -> "暂无专辑"
+                        },
+                        modifier = pageTransition.elementModifier(0)
+                    )
+                }
+            }
+
+            ArtistSectionPresentation.Ready -> {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 140.dp),
+                    state = gridState,
+                    contentPadding = PaddingValues(
+                        start = ArtistCollectionHorizontalPadding,
+                        top = topPadding,
+                        end = ArtistCollectionHorizontalPadding,
+                        bottom = ArtistCollectionBottomPadding
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .artistTopBarContentOcclusion(
+                            topBarHeight = topPadding - ArtistCollectionTopGap,
+                            progress = artistTopBarOcclusionProgress
+                        )
+                ) {
+                    if (hasLocalContent) {
+                        itemsIndexed(localAlbums, key = { _, album -> album.id }) { _, album ->
+                            Box(
+                                contentAlignment = Alignment.TopCenter,
+                                modifier = gridMotion.itemModifier(album.id).fillMaxWidth()
+                            ) {
+                                FlowtoneCollectionArtworkCard(
+                                    title = album.title,
+                                    subtitle = "${album.songs.size} 首歌曲",
+                                    artworkUri = album.artworkUri,
+                                    onClick = { onOpenAlbum(album.id) },
+                                    titleMaxLines = 2,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                    } else {
+                        itemsIndexed(
+                            providerAlbums,
+                            key = { _, album -> album.identity.stableKey }
+                        ) { _, album ->
+                            Box(
+                                contentAlignment = Alignment.TopCenter,
+                                modifier = gridMotion.itemModifier(
+                                    album.identity.stableKey
+                                ).fillMaxWidth()
+                            ) {
+                                FlowtoneCollectionArtworkCard(
+                                    title = album.title,
+                                    subtitle = album.songCount?.let { "$it 首歌曲" }
+                                        ?: album.artist.ifBlank { "未知艺术家" },
+                                    extensionArtwork = album.artwork,
+                                    onClick = { onOpenProviderAlbum(album) },
+                                    titleMaxLines = 2,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
                         }
                     }
                 }

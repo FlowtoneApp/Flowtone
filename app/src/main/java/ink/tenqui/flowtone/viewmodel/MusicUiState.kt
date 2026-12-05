@@ -6,6 +6,7 @@ import ink.tenqui.flowtone.core.model.Song
 import ink.tenqui.flowtone.data.listening.ListeningStatsSnapshot
 import ink.tenqui.flowtone.data.online.LibraryProviderOption
 import ink.tenqui.flowtone.data.online.ProviderAlbum
+import ink.tenqui.flowtone.data.online.ProviderEntityIdentity
 import ink.tenqui.flowtone.data.online.ProviderLikedSongs
 import ink.tenqui.flowtone.data.online.ProviderPlaylist
 import ink.tenqui.flowtone.data.online.ProviderSong
@@ -38,6 +39,8 @@ data class MusicUiState(
     /** 在线请求尚未被播放器确认；绝不能覆盖 confirmed PlaybackState。 */
     val providerSongs: Map<String, List<ProviderSong>> = emptyMap(),
     val providerAlbums: Map<String, List<ProviderAlbum>> = emptyMap(),
+    val providerArtistSongs: Map<ProviderEntityIdentity, List<ProviderSong>> = emptyMap(),
+    val providerArtistAlbums: Map<ProviderEntityIdentity, List<ProviderAlbum>> = emptyMap(),
     val providerUserPlaylists: Map<String, List<ProviderPlaylist>> = emptyMap(),
     val providerPlaylistDetails: Map<String, ProviderPlaylistDetailState> = emptyMap(),
     val providerLikedSongs: Map<ProviderLikedSongs, ProviderLikedSongsState> = emptyMap(),
@@ -48,6 +51,8 @@ data class MusicUiState(
     val libraryProviderSourcesResolved: Boolean = false,
     val providerSongCatalogLoadStates: Map<String, ProviderCatalogLoadState> = emptyMap(),
     val providerAlbumCatalogLoadStates: Map<String, ProviderCatalogLoadState> = emptyMap(),
+    val providerArtistSongLoadStates: Map<ProviderEntityIdentity, ProviderCatalogLoadState> = emptyMap(),
+    val providerArtistAlbumLoadStates: Map<ProviderEntityIdentity, ProviderCatalogLoadState> = emptyMap(),
     val providerUserPlaylistLoadStates: Map<String, ProviderCatalogLoadState> = emptyMap(),
     val extensionContentFailures: List<ExtensionContentFailure> = emptyList(),
     val libraryRefreshingSources: Set<String> = emptySet(),
@@ -113,6 +118,8 @@ internal fun assembleMusicUiState(
     trackPlaybackErrorEventId = queue.trackPlaybackErrorEventId,
     providerSongs = provider.providerSongs,
     providerAlbums = provider.providerAlbums,
+    providerArtistSongs = provider.providerArtistSongs,
+    providerArtistAlbums = provider.providerArtistAlbums,
     providerUserPlaylists = provider.providerUserPlaylists,
     providerPlaylistDetails = provider.providerPlaylistDetails,
     providerLikedSongs = provider.providerLikedSongs,
@@ -123,6 +130,8 @@ internal fun assembleMusicUiState(
     libraryProviderSourcesResolved = provider.libraryProviderSourcesResolved,
     providerSongCatalogLoadStates = provider.providerSongCatalogLoadStates,
     providerAlbumCatalogLoadStates = provider.providerAlbumCatalogLoadStates,
+    providerArtistSongLoadStates = provider.providerArtistSongLoadStates,
+    providerArtistAlbumLoadStates = provider.providerArtistAlbumLoadStates,
     providerUserPlaylistLoadStates = provider.providerUserPlaylistLoadStates,
     extensionContentFailures = feedback.extensionContentFailures,
     libraryRefreshingSources = feedback.libraryRefreshingSources,

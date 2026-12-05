@@ -624,12 +624,176 @@ class ProviderLibraryCatalogCoordinatorTest {
         }
     }
 
+    @Test
+    fun artistCollectionsIsolateUsersPassOpaqueIdsAndIgnoreEmptyCatalogCache() = runBlocking {
+        withTimeout(5_000) {
+            val gateway = FakeGateway(
+                AtomicCapabilityId.CatalogSongsList,
+                AtomicCapabilityId.ArtistSongsList,
+                AtomicCapabilityId.ArtistAlbumsList
+            )
+            val failures = mutableListOf<Throwable>()
+            val coordinator = ProviderLibraryCatalogCoordinator(
+                scope = this,
+                gateway = gateway,
+                onFailure = { _, _, error -> failures += error },
+                initialState = ProviderLibraryState(
+                    providerSongs = mapOf("a" to emptyList()),
+                    providerAlbums = mapOf("a" to emptyList()),
+                    providerSongCatalogLoadStates = mapOf("a" to ProviderCatalogLoadState.Loaded),
+                    providerAlbumCatalogLoadStates = mapOf("a" to ProviderCatalogLoadState.Unavailable)
+                )
+            )
+            val state = coordinator.state
+            val userA = ProviderEntityIdentity("a", "ext:user/alpha-1")
+            val userB = ProviderEntityIdentity("a", "ext:user/beta-2")
+
+            // Rapidly open User A then switch to User B
+            coordinator.loadProviderArtistCollections(" a ", " ext:user/alpha-1 ")
+            coordinator.loadProviderArtistCollections("a", "ext:user/beta-2")
+            yield()
+
+            assertEquals(listOf("ext:user/alpha-1", "ext:user/beta-2"), gateway.artistSongCalls.map { it.artistId })
+            assertEquals(listOf("ext:user/alpha-1", "ext:user/beta-2"), gateway.artistAlbumCalls.map { it.artistId })
+            assertTrue(gateway.songCalls.isEmpty())
+            assertEquals(0, gateway.albumCalls)
+            assertEquals(ProviderCatalogLoadState.Loading, state.value.providerArtistSongLoadStates[userA])
+            assertEquals(ProviderCatalogLoadState.Loading, state.value.providerArtistSongLoadStates[userB])
+
+            // User B finishes first, then User A finishes later -> neither overwrites the other
+            val albumB = ProviderAlbum(ProviderEntityIdentity("a", "album-b"), "Album B", "Beta")
+            gateway.artistSongCalls[1].result.complete(listOf(song("song-b")))
+            gateway.artistAlbumCalls[1].result.complete(listOf(albumB))
+            yield()
+            assertEquals(listOf(song("song-b")), state.value.providerArtistSongs[userB])
+            assertEquals(listOf(albumB), state.value.providerArtistAlbums[userB])
+
+            gateway.artistSongCalls[0].result.complete(listOf(song("song-a")))
+            gateway.artistAlbumCalls[0].result.complete(emptyList())
+            yield()
+
+            assertEquals(listOf(song("song-a")), state.value.providerArtistSongs[userA])
+            assertEquals(emptyList<ProviderAlbum>(), state.value.providerArtistAlbums[userA])
+            assertEquals(ProviderCatalogLoadState.Loaded, state.value.providerArtistAlbumLoadStates[userA])
+            assertEquals(listOf(song("song-b")), state.value.providerArtistSongs[userB])
+            assertEquals(emptyList<ProviderSong>(), state.value.providerSongs["a"])
+
+            // Re-entering User A hits cached state without issuing new gateway calls
+            coordinator.loadProviderArtistCollections("a", "ext:user/alpha-1")
+            yield()
+            assertEquals(2, gateway.artistSongCalls.size)
+            assertEquals(2, gateway.artistAlbumCalls.size)
+            assertTrue(failures.isEmpty())
+        }
+    }
+
+    @Test
+    fun artistCollectionsKeepSongAndAlbumFailuresIndependentAndRetryWithoutCachingFailureAsEmpty() = runBlocking {
+        withTimeout(5_000) {
+            val gateway = FakeGateway(
+                AtomicCapabilityId.ArtistSongsList,
+                AtomicCapabilityId.ArtistAlbumsList
+            )
+            val failures = mutableListOf<Throwable>()
+            val coordinator = ProviderLibraryCatalogCoordinator(
+                scope = this,
+                gateway = gateway,
+                onFailure = { _, _, error -> failures += error }
+            )
+            val state = coordinator.state
+            val artist = ProviderEntityIdentity("a", "artist-42")
+            val album = ProviderAlbum(ProviderEntityIdentity("a", "album-1"), "Album 1", "Artist")
+
+            coordinator.loadProviderArtistCollections("a", "artist-42")
+            yield()
+
+            // Songs fail with exception while albums succeed
+            gateway.artistSongCalls[0].result.completeExceptionally(IllegalStateException("network timeout"))
+            gateway.artistAlbumCalls[0].result.complete(listOf(album))
+            yield()
+
+            assertFalse(artist in state.value.providerArtistSongs)
+            assertEquals(ProviderCatalogLoadState.Failed, state.value.providerArtistSongLoadStates[artist])
+            assertEquals(listOf(album), state.value.providerArtistAlbums[artist])
+            assertEquals(ProviderCatalogLoadState.Loaded, state.value.providerArtistAlbumLoadStates[artist])
+            // Page-level inline error is used instead of enqueuing debug stack-trace dialog
+            assertTrue(failures.isEmpty())
+
+            // Retrying songs only retries songs (refresh = true) and leaves loaded albums untouched
+            coordinator.retryProviderArtistSongs("a", "artist-42")
+            yield()
+            assertEquals(2, gateway.artistSongCalls.size)
+            assertTrue(gateway.artistSongCalls[1].refresh)
+            assertEquals(1, gateway.artistAlbumCalls.size)
+            assertEquals(ProviderCatalogLoadState.Loading, state.value.providerArtistSongLoadStates[artist])
+            assertEquals(ProviderCatalogLoadState.Loaded, state.value.providerArtistAlbumLoadStates[artist])
+
+            gateway.artistSongCalls[1].result.complete(listOf(song("recovered-song")))
+            yield()
+            assertEquals(listOf(song("recovered-song")), state.value.providerArtistSongs[artist])
+            assertEquals(ProviderCatalogLoadState.Loaded, state.value.providerArtistSongLoadStates[artist])
+        }
+    }
+
+    @Test
+    fun unsupportedArtistCapabilitiesMarkUnavailableImmediatelyAndRuntimeReloadDiscardsStaleArtistResults() = runBlocking {
+        withTimeout(5_000) {
+            val unsupportedGateway = FakeGateway(AtomicCapabilityId.SearchArtistPage)
+            val unsupportedCoordinator = ProviderLibraryCatalogCoordinator(
+                scope = this,
+                gateway = unsupportedGateway,
+                onFailure = { _, _, _ -> }
+            )
+            val artist = ProviderEntityIdentity("a", "artist-1")
+            unsupportedCoordinator.loadProviderArtistCollections("a", "artist-1")
+            yield()
+            assertEquals(
+                ProviderCatalogLoadState.Unavailable,
+                unsupportedCoordinator.state.value.providerArtistSongLoadStates[artist]
+            )
+            assertEquals(
+                ProviderCatalogLoadState.Unavailable,
+                unsupportedCoordinator.state.value.providerArtistAlbumLoadStates[artist]
+            )
+            assertTrue(unsupportedGateway.artistSongCalls.isEmpty())
+            assertTrue(unsupportedGateway.artistAlbumCalls.isEmpty())
+
+            // Runtime reload invalidates old in-flight artist request and reloads under new generation
+            val gateway = FakeGateway(AtomicCapabilityId.ArtistSongsList)
+            val coordinator = ProviderLibraryCatalogCoordinator(
+                scope = this,
+                gateway = gateway,
+                onFailure = { _, _, _ -> }
+            )
+            coordinator.loadProviderArtistCollections("a", "artist-1")
+            yield()
+            assertEquals(1, gateway.artistSongCalls.size)
+
+            gateway.runtimeState.value = ExtensionRuntimeState(generation = 2)
+            coordinator.invalidateRuntime()
+            coordinator.reloadRequestedProviderData()
+            yield()
+            assertEquals(2, gateway.artistSongCalls.size)
+
+            gateway.artistSongCalls[1].result.complete(listOf(song("gen-2")))
+            yield()
+            assertEquals(listOf(song("gen-2")), coordinator.state.value.providerArtistSongs[artist])
+
+            // Stale completion from generation 1 cannot overwrite generation 2 state
+            gateway.artistSongCalls[0].result.complete(listOf(song("stale-gen-1")))
+            yield()
+            assertEquals(listOf(song("gen-2")), coordinator.state.value.providerArtistSongs[artist])
+        }
+    }
+
     private fun song(id: String) = ProviderSong(ExtensionTrackRef("a", id), id, "artist")
 
     private class FakeGateway(vararg capabilities: AtomicCapabilityId) : ProviderLibraryCatalogGateway {
         override val runtimeState = MutableStateFlow(ExtensionRuntimeState(generation = 1))
         private val capabilities = CanonicalAtomicCapabilitySet.of(*capabilities)
         val songCalls = mutableListOf<SongCall>()
+        val artistSongCalls = mutableListOf<ArtistSongCall>()
+        val artistAlbumCalls = mutableListOf<ArtistAlbumCall>()
         val userPlaylistCalls = mutableListOf<CompletableDeferred<List<ProviderPlaylist>?>>()
         val detailCalls = mutableListOf<DetailCall>()
         val likedCalls = mutableListOf<Pair<ProviderLikedSongs, CompletableDeferred<List<ProviderSong>?>>>()
@@ -650,6 +814,26 @@ class ProviderLibraryCatalogCoordinatorTest {
         override suspend fun getProviderAlbums(extensionId: String, refresh: Boolean): List<ProviderAlbum>? {
             albumCalls++
             return emptyList()
+        }
+
+        override suspend fun getProviderArtistSongs(
+            extensionId: String,
+            artistId: String,
+            refresh: Boolean
+        ): List<ProviderSong>? {
+            val call = ArtistSongCall(extensionId, artistId, refresh)
+            artistSongCalls += call
+            return call.result.await()
+        }
+
+        override suspend fun getProviderArtistAlbums(
+            extensionId: String,
+            artistId: String,
+            refresh: Boolean
+        ): List<ProviderAlbum>? {
+            val call = ArtistAlbumCall(extensionId, artistId, refresh)
+            artistAlbumCalls += call
+            return call.result.await()
         }
 
         override suspend fun getProviderUserPlaylists(extensionId: String): List<ProviderPlaylist>? {
@@ -688,6 +872,20 @@ class ProviderLibraryCatalogCoordinatorTest {
         class SongCall(
             val refresh: Boolean,
             val result: CompletableDeferred<List<ProviderSong>?> = CompletableDeferred()
+        )
+
+        class ArtistSongCall(
+            val extensionId: String,
+            val artistId: String,
+            val refresh: Boolean,
+            val result: CompletableDeferred<List<ProviderSong>?> = CompletableDeferred()
+        )
+
+        class ArtistAlbumCall(
+            val extensionId: String,
+            val artistId: String,
+            val refresh: Boolean,
+            val result: CompletableDeferred<List<ProviderAlbum>?> = CompletableDeferred()
         )
 
         class DetailCall(val result: CompletableDeferred<List<ProviderSong>?> = CompletableDeferred())

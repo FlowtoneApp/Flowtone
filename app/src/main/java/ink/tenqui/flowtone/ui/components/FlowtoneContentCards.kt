@@ -211,6 +211,43 @@ internal fun FlowtoneCollectionArtworkCard(
     }
 }
 
+@Composable
+internal fun FlowtoneCollectionArtworkCardSkeleton(
+    modifier: Modifier = Modifier
+) {
+    val placeholderColor = skeletonPlaceholderColor()
+    val barShape = RoundedCornerShape(percent = 50)
+    Column(
+        modifier = modifier
+            .clip(FlowtoneContentCardShape)
+            .padding(bottom = 4.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(FlowtoneContentCardShape)
+                .background(placeholderColor)
+        )
+        Box(
+            modifier = Modifier
+                .padding(top = 10.dp)
+                .fillMaxWidth(0.76f)
+                .height(14.dp)
+                .clip(barShape)
+                .background(placeholderColor)
+        )
+        Box(
+            modifier = Modifier
+                .padding(top = 6.dp)
+                .fillMaxWidth(0.48f)
+                .height(11.dp)
+                .clip(barShape)
+                .background(placeholderColor.copy(alpha = placeholderColor.alpha * 0.82f))
+        )
+    }
+}
+
 /** A compact terminal action using the same shape and surface language as collection cards. */
 @Composable
 internal fun FlowtoneCollectionTrailingActionCard(

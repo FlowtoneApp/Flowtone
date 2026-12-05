@@ -45,10 +45,16 @@ internal fun isValidPlaybackResourceUrl(url: String): Boolean =
 
 /** Canonical MusicProvider capabilities 的最小 JS bridge，不包含任何 Provider 专用协议。 */
 class JavaScriptMusicProvider internal constructor(
-    private val runtime: JavaScriptExtensionRuntime,
+    private val runtime: JavaScriptJsonInvoker,
     override val musicSources: Set<String> = emptySet(),
     override val capabilities: CanonicalAtomicCapabilitySet
 ) : MusicProvider {
+    internal constructor(
+        runtime: JavaScriptExtensionRuntime,
+        musicSources: Set<String> = emptySet(),
+        capabilities: CanonicalAtomicCapabilitySet
+    ) : this(runtime as JavaScriptJsonInvoker, musicSources, capabilities)
+
     private val songEntities = ConcurrentHashMap<String, ProviderSong>()
     private val albumEntities = ConcurrentHashMap<String, ProviderAlbum>()
 
@@ -75,20 +81,24 @@ class JavaScriptMusicProvider internal constructor(
                 if (result.searchCategory == request.category) {
                     add(result)
                 } else {
-                    Log.w(
-                        "FlowtoneExtension",
-                        "search.page.category_mismatch extension=${runtime.extensionId} expected=${request.category} actual=${result.searchCategory}"
-                    )
+                    runCatching {
+                        Log.w(
+                            "FlowtoneExtension",
+                            "search.page.category_mismatch extension=${runtime.extensionId} expected=${request.category} actual=${result.searchCategory}"
+                        )
+                    }
                 }
             }
         }
         val nextCursor = response.opt("nextCursor") as? String
-        Log.d(
-            "FlowtoneExtension",
-            "extension.music.search.page.bridge extension=${runtime.extensionId} " +
-                "category=${request.category} results=${results.size} " +
-                "hasNextCursor=${nextCursor != null} nextCursorLength=${nextCursor?.length ?: 0}"
-        )
+        runCatching {
+            Log.d(
+                "FlowtoneExtension",
+                "extension.music.search.page.bridge extension=${runtime.extensionId} " +
+                    "category=${request.category} results=${results.size} " +
+                    "hasNextCursor=${nextCursor != null} nextCursorLength=${nextCursor?.length ?: 0}"
+            )
+        }
         return ProviderSearchPage(results = results, nextCursor = nextCursor)
     }
 
@@ -105,7 +115,27 @@ class JavaScriptMusicProvider internal constructor(
 
     override suspend fun getAlbums(): List<ProviderAlbum>? {
         if (AtomicCapabilityId.CatalogAlbumsList !in capabilities) return null
-        val values = JSONArray(runtime.invokeJson("getAlbums"))
+        return parseAlbumList(runtime.invokeJson("getAlbums"))
+    }
+
+    override suspend fun getArtistSongs(artistId: String): List<ProviderSong>? {
+        if (AtomicCapabilityId.ArtistSongsList !in capabilities) return null
+        val normalizedId = artistId.trim().takeIf(String::isNotEmpty) ?: return null
+        return parseSongList(
+            runtime.invokeJson("getArtistSongs", JSONObject().put("id", normalizedId))
+        )
+    }
+
+    override suspend fun getArtistAlbums(artistId: String): List<ProviderAlbum>? {
+        if (AtomicCapabilityId.ArtistAlbumsList !in capabilities) return null
+        val normalizedId = artistId.trim().takeIf(String::isNotEmpty) ?: return null
+        return parseAlbumList(
+            runtime.invokeJson("getArtistAlbums", JSONObject().put("id", normalizedId))
+        )
+    }
+
+    private fun parseAlbumList(raw: String): List<ProviderAlbum> {
+        val values = JSONArray(raw)
         return buildList {
             repeat(values.length()) { index ->
                 parseAlbum(values.optJSONObject(index))?.let(::add)

@@ -25,11 +25,12 @@ import ink.tenqui.flowtone.core.model.PlaylistSongEntry
 import ink.tenqui.flowtone.core.model.PersistentTrack
 import ink.tenqui.flowtone.core.model.Song
 import ink.tenqui.flowtone.data.online.ProviderAlbum
+import ink.tenqui.flowtone.data.online.ProviderEntityIdentity
 import ink.tenqui.flowtone.data.online.ProviderLikedSongs
 import ink.tenqui.flowtone.data.online.ProviderSong
 import ink.tenqui.flowtone.data.online.displayTitleOrNull
-import ink.tenqui.flowtone.data.online.providerAlbumsForArtist
-import ink.tenqui.flowtone.data.online.providerSongsForArtist
+import ink.tenqui.flowtone.data.online.providerScopedArtistAlbums
+import ink.tenqui.flowtone.data.online.providerScopedArtistSongs
 import ink.tenqui.flowtone.data.online.providerSongsForAlbum
 import ink.tenqui.flowtone.playback.PlaybackSource
 import ink.tenqui.flowtone.ui.components.PageTransitionScope
@@ -194,6 +195,8 @@ internal fun SecondaryPageHost(
     onRefreshProviderLikedSongs: (ProviderLikedSongs) -> Unit,
     onOpenArtistSongs: (ArtistDestinationIdentity) -> Unit,
     onOpenArtistAlbums: (ArtistDestinationIdentity) -> Unit,
+    onRetryProviderArtistSongs: (String, String) -> Unit = { _, _ -> },
+    onRetryProviderArtistAlbums: (String, String) -> Unit = { _, _ -> },
     onFullTitleRequest: (String) -> Unit = {},
     onCloseSecondaryPage: () -> Unit,
     onOpenCredentialSources: () -> Unit,
@@ -660,13 +663,33 @@ internal fun SecondaryPageHost(
                     is AlbumDestinationIdentity.Provider -> {
                         val album = navigationDestination.providerAlbum ?: return@Box
                         val catalog = uiState.providerSongs[identity.providerId].orEmpty()
-                        val songs = remember(catalog, album) { providerSongsForAlbum(catalog, album) }
+                        val parentProviderArtist = (parentArtist as? ArtistDestinationIdentity.Provider)
+                            ?.takeIf { it.providerId == identity.providerId }
+                        val parentArtistKey = parentProviderArtist?.let {
+                            ProviderEntityIdentity(it.providerId, it.artistId)
+                        }
+                        val artistSongs = parentArtistKey?.let { uiState.providerArtistSongs[it] }.orEmpty()
+                        val songs = remember(catalog, artistSongs, album) {
+                            providerSongsForAlbum(
+                                (catalog + artistSongs).distinctBy(ProviderSong::identity),
+                                album
+                            )
+                        }
+                        val catalogLoadState = uiState.providerSongCatalogLoadStates[identity.providerId]
+                        val effectiveLoadState = if (
+                            catalogLoadState == ProviderCatalogLoadState.Unavailable &&
+                            parentArtistKey != null
+                        ) {
+                            uiState.providerArtistSongLoadStates[parentArtistKey]
+                        } else {
+                            catalogLoadState
+                        }
                         ProviderSongCollectionDetailScreen(
                             header = album.collectionHeader(),
                             songs = songs,
                             presentation = providerCatalogPresentation(
                                 hasContent = songs.isNotEmpty(),
-                                loadState = uiState.providerSongCatalogLoadStates[identity.providerId],
+                                loadState = effectiveLoadState,
                                 isRefreshing = "extension:${identity.providerId}" in uiState.libraryRefreshingSources
                             ),
                             presentationSessionKey = navigationEntryKey,
@@ -699,6 +722,9 @@ internal fun SecondaryPageHost(
                     is SecondaryDestination.Artist -> {
                         val providerIdentity = artistDestination.identity
                             as? ArtistDestinationIdentity.Provider
+                        val artistEntityKey = providerIdentity?.let {
+                            ProviderEntityIdentity(it.providerId, it.artistId)
+                        }
                         ArtistPage(
                             entryKey = navigationEntryKey,
                             scrollStateOwner = checkNotNull(artistScrollStateOwner),
@@ -713,15 +739,20 @@ internal fun SecondaryPageHost(
                             albums = uiState.albums,
                             providerId = providerIdentity?.providerId,
                             providerArtistId = providerIdentity?.artistId,
-                            providerSongs = providerIdentity?.providerId
-                                ?.let { uiState.providerSongs[it] }.orEmpty(),
-                            providerAlbums = providerIdentity?.providerId
-                                ?.let { uiState.providerAlbums[it] }.orEmpty(),
-                            providerSongsLoaded = providerIdentity?.providerId?.let { providerId ->
-                                uiState.providerSongs.containsKey(providerId) ||
-                                    uiState.providerSongCatalogLoadStates[providerId] ==
-                                    ProviderCatalogLoadState.Failed
-                            } ?: true,
+                            providerSongs = artistEntityKey
+                                ?.let { uiState.providerArtistSongs[it] }.orEmpty(),
+                            providerAlbums = artistEntityKey
+                                ?.let { uiState.providerArtistAlbums[it] }.orEmpty(),
+                            providerSongsLoadState = if (providerIdentity != null) {
+                                artistEntityKey?.let { uiState.providerArtistSongLoadStates[it] }
+                            } else {
+                                ProviderCatalogLoadState.Loaded
+                            },
+                            providerAlbumsLoadState = if (providerIdentity != null) {
+                                artistEntityKey?.let { uiState.providerArtistAlbumLoadStates[it] }
+                            } else {
+                                ProviderCatalogLoadState.Loaded
+                            },
                             songOrderTitle = providerIdentity?.songOrder.displayTitleOrNull(),
                             currentSong = currentSong,
                             onNavigateBack = onCloseSecondaryPage,
@@ -753,6 +784,16 @@ internal fun SecondaryPageHost(
                             onOpenAllAlbums = {
                                 onOpenArtistAlbums(artistDestination.identity)
                             },
+                            onRetrySongs = {
+                                providerIdentity?.let { identity ->
+                                    onRetryProviderArtistSongs(identity.providerId, identity.artistId)
+                                }
+                            },
+                            onRetryAlbums = {
+                                providerIdentity?.let { identity ->
+                                    onRetryProviderArtistAlbums(identity.providerId, identity.artistId)
+                                }
+                            },
                             pageTransition = pageScope,
                             modifier = Modifier.fillMaxSize()
                         )
@@ -761,8 +802,11 @@ internal fun SecondaryPageHost(
                     is SecondaryDestination.ArtistSongs -> {
                         val identity = artistDestination.parentArtist
                         val providerIdentity = identity as? ArtistDestinationIdentity.Provider
-                        val providerCollection = providerIdentity?.providerId
-                            ?.let { uiState.providerSongs[it] }.orEmpty()
+                        val artistEntityKey = providerIdentity?.let {
+                            ProviderEntityIdentity(it.providerId, it.artistId)
+                        }
+                        val providerCollection = artistEntityKey
+                            ?.let { uiState.providerArtistSongs[it] }.orEmpty()
                         val localSongs = remember(identity, uiState.songs) {
                             if (identity.hasLocalContent) {
                                 localSongsForArtist(uiState.songs, identity.displayName)
@@ -772,11 +816,9 @@ internal fun SecondaryPageHost(
                         }
                         val providerSongs = remember(providerIdentity, providerCollection) {
                             if (providerIdentity != null) {
-                                providerSongsForArtist(
+                                providerScopedArtistSongs(
                                     providerCollection,
-                                    providerIdentity.providerId,
-                                    providerIdentity.artistId,
-                                    providerIdentity.displayName
+                                    providerIdentity.providerId
                                 )
                             } else {
                                 emptyList()
@@ -786,11 +828,11 @@ internal fun SecondaryPageHost(
                             hasLocalContent = identity.hasLocalContent,
                             localSongs = localSongs,
                             providerSongs = providerSongs,
-                            providerSongsLoaded = providerIdentity?.providerId?.let { providerId ->
-                                uiState.providerSongs.containsKey(providerId) ||
-                                    uiState.providerSongCatalogLoadStates[providerId] ==
-                                    ProviderCatalogLoadState.Failed
-                            } ?: true,
+                            providerSongsLoadState = if (providerIdentity != null) {
+                                artistEntityKey?.let { uiState.providerArtistSongLoadStates[it] }
+                            } else {
+                                ProviderCatalogLoadState.Loaded
+                            },
                             orderTitle = providerIdentity?.songOrder.displayTitleOrNull(),
                             currentSong = currentSong,
                             onLocalSongClick = { songs, index ->
@@ -813,6 +855,11 @@ internal fun SecondaryPageHost(
                                     )
                                 }
                             },
+                            onRetrySongs = {
+                                providerIdentity?.let { provider ->
+                                    onRetryProviderArtistSongs(provider.providerId, provider.artistId)
+                                }
+                            },
                             onBack = onCloseSecondaryPage,
                             pageTransition = pageScope,
                             artistTopBarOcclusionProgress = artistTopBarOcclusionProgress,
@@ -823,8 +870,11 @@ internal fun SecondaryPageHost(
                     is SecondaryDestination.ArtistAlbums -> {
                         val identity = artistDestination.parentArtist
                         val providerIdentity = identity as? ArtistDestinationIdentity.Provider
-                        val providerCollection = providerIdentity?.providerId
-                            ?.let { uiState.providerAlbums[it] }.orEmpty()
+                        val artistEntityKey = providerIdentity?.let {
+                            ProviderEntityIdentity(it.providerId, it.artistId)
+                        }
+                        val providerCollection = artistEntityKey
+                            ?.let { uiState.providerArtistAlbums[it] }.orEmpty()
                         val localAlbums = remember(identity, uiState.albums) {
                             if (identity.hasLocalContent) {
                                 artistAlbumsFor(uiState.albums, identity.displayName)
@@ -834,11 +884,9 @@ internal fun SecondaryPageHost(
                         }
                         val providerAlbums = remember(providerIdentity, providerCollection) {
                             if (providerIdentity != null) {
-                                providerAlbumsForArtist(
+                                providerScopedArtistAlbums(
                                     providerCollection,
-                                    providerIdentity.providerId,
-                                    providerIdentity.artistId,
-                                    providerIdentity.displayName
+                                    providerIdentity.providerId
                                 )
                             } else {
                                 emptyList()
@@ -852,8 +900,18 @@ internal fun SecondaryPageHost(
                             hasLocalContent = identity.hasLocalContent,
                             localAlbums = localAlbums,
                             providerAlbums = providerAlbums,
+                            providerAlbumsLoadState = if (providerIdentity != null) {
+                                artistEntityKey?.let { uiState.providerArtistAlbumLoadStates[it] }
+                            } else {
+                                ProviderCatalogLoadState.Loaded
+                            },
                             onOpenAlbum = onOpenAlbum,
                             onOpenProviderAlbum = onOpenProviderAlbum,
+                            onRetryAlbums = {
+                                providerIdentity?.let { provider ->
+                                    onRetryProviderArtistAlbums(provider.providerId, provider.artistId)
+                                }
+                            },
                             onBack = onCloseSecondaryPage,
                             pageTransition = pageScope,
                             artistTopBarOcclusionProgress = artistTopBarOcclusionProgress,

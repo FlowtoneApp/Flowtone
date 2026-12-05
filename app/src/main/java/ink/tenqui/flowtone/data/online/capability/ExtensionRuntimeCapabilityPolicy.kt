@@ -20,6 +20,8 @@ object ExtensionRuntimeCapabilityPolicy {
         AtomicCapabilityId.SearchLandingGet,
         AtomicCapabilityId.CatalogSongsList,
         AtomicCapabilityId.CatalogAlbumsList,
+        AtomicCapabilityId.ArtistSongsList,
+        AtomicCapabilityId.ArtistAlbumsList,
         AtomicCapabilityId.PlaylistSongsRead,
         AtomicCapabilityId.UserPlaylistsList,
         AtomicCapabilityId.UserLikedSongsList,

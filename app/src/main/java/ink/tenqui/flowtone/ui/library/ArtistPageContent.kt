@@ -3,6 +3,7 @@ package ink.tenqui.flowtone.ui.library
 import ink.tenqui.flowtone.core.model.LocalAlbum
 import ink.tenqui.flowtone.data.local.localArtistStableId
 import ink.tenqui.flowtone.ui.player.parseArtistCandidates
+import ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState
 
 internal fun artistAlbumsFor(
     albums: List<LocalAlbum>,
@@ -57,7 +58,16 @@ internal enum class ArtistPrimaryContentPresentation {
     Empty
 }
 
+internal enum class ArtistSectionPresentation {
+    Hidden,
+    Loading,
+    Ready,
+    Empty,
+    Error
+}
+
 internal const val ArtistLoadingSkeletonCount = 7
+internal const val ArtistAlbumLoadingSkeletonCount = 4
 internal const val ArtistSongPreviewLimit = 10
 internal const val ArtistAlbumPreviewLimit = 6
 
@@ -139,10 +149,42 @@ internal fun artistPrimaryContentPresentation(
     else -> ArtistPrimaryContentPresentation.Empty
 }
 
+internal fun artistSongsSectionPresentation(
+    hasLocalContent: Boolean,
+    hasSongs: Boolean,
+    loadState: ProviderCatalogLoadState?
+): ArtistSectionPresentation = when {
+    hasLocalContent -> if (hasSongs) ArtistSectionPresentation.Ready else ArtistSectionPresentation.Empty
+    hasSongs -> ArtistSectionPresentation.Ready
+    loadState == ProviderCatalogLoadState.Unavailable -> ArtistSectionPresentation.Hidden
+    loadState == null || loadState == ProviderCatalogLoadState.Loading -> ArtistSectionPresentation.Loading
+    loadState == ProviderCatalogLoadState.Failed -> ArtistSectionPresentation.Error
+    else -> ArtistSectionPresentation.Empty
+}
+
+internal fun artistAlbumsSectionPresentation(
+    hasLocalContent: Boolean,
+    hasAlbums: Boolean,
+    loadState: ProviderCatalogLoadState?
+): ArtistSectionPresentation = when {
+    hasLocalContent -> if (hasAlbums) ArtistSectionPresentation.Ready else ArtistSectionPresentation.Hidden
+    hasAlbums -> ArtistSectionPresentation.Ready
+    loadState == ProviderCatalogLoadState.Unavailable -> ArtistSectionPresentation.Hidden
+    loadState == null || loadState == ProviderCatalogLoadState.Loading -> ArtistSectionPresentation.Loading
+    loadState == ProviderCatalogLoadState.Failed -> ArtistSectionPresentation.Error
+    else -> ArtistSectionPresentation.Empty
+}
+
 internal fun artistLoadingSkeletonKeys(
     skeletonCount: Int = ArtistLoadingSkeletonCount
 ): List<String> = List(skeletonCount.coerceAtLeast(0)) { index ->
         "artist-loading-skeleton-$index"
+}
+
+internal fun artistAlbumLoadingSkeletonKeys(
+    skeletonCount: Int = ArtistAlbumLoadingSkeletonCount
+): List<String> = List(skeletonCount.coerceAtLeast(0)) { index ->
+    "artist-album-loading-skeleton-$index"
 }
 
 internal fun artistPageContentVisibility(
@@ -155,4 +197,14 @@ internal fun artistPageContentVisibility(
     showStatistics = hasStatistics,
     showSongs = hasLocalContent || hasSongs || songsLoading,
     showAlbums = hasAlbums
+)
+
+internal fun artistPageContentVisibility(
+    songsPresentation: ArtistSectionPresentation,
+    albumsPresentation: ArtistSectionPresentation,
+    hasStatistics: Boolean
+): ArtistPageContentVisibility = ArtistPageContentVisibility(
+    showStatistics = hasStatistics,
+    showSongs = songsPresentation != ArtistSectionPresentation.Hidden,
+    showAlbums = albumsPresentation != ArtistSectionPresentation.Hidden
 )

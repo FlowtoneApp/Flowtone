@@ -81,6 +81,35 @@ class ExtensionCapabilitiesTest {
     }
 
     @Test
+    fun artistWorksCapabilitiesSupportArtistSummaryAndRequireMusicProviderRuntime() {
+        assertSummary(
+            SummaryCapabilityId.Artist,
+            SummaryCapabilityStatus.Supported,
+            AtomicCapabilityId.SearchArtistPage,
+            AtomicCapabilityId.ArtistSongsList
+        )
+        assertSummary(
+            SummaryCapabilityId.Artist,
+            SummaryCapabilityStatus.Supported,
+            AtomicCapabilityId.ArtistAlbumsList
+        )
+        assertSummary(
+            SummaryCapabilityId.Album,
+            SummaryCapabilityStatus.Partial,
+            AtomicCapabilityId.ArtistAlbumsList
+        )
+        assertEquals(
+            ExtensionRuntimeRequirements(artistAvatar = false, artistMetadata = false, musicProvider = true),
+            ExtensionRuntimeCapabilityPolicy.registrationRequirements(
+                CanonicalAtomicCapabilitySet.of(
+                    AtomicCapabilityId.ArtistSongsList,
+                    AtomicCapabilityId.ArtistAlbumsList
+                )
+            )
+        )
+    }
+
+    @Test
     fun playlistRequiresBothCoreCapabilities() {
         assertSummary(
             SummaryCapabilityId.Playlist,

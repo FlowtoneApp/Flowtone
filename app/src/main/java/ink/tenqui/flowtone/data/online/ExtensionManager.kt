@@ -141,6 +141,8 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
     private val searchLandingCache = ConcurrentHashMap<String, ProviderSearchLanding>()
     private val songCollectionCache = ProviderCollectionSessionCache<ProviderSong>()
     private val albumCollectionCache = ProviderCollectionSessionCache<ProviderAlbum>()
+    private val artistSongCollectionCache = ProviderCollectionSessionCache<ProviderSong>()
+    private val artistAlbumCollectionCache = ProviderCollectionSessionCache<ProviderAlbum>()
     @Volatile
     private var cachedInstalledSnapshot: List<InstalledExtension>? = null
     @Volatile
@@ -322,6 +324,8 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
 
     /** Invalidates account-scoped in-memory results after a credential source or grant changes. */
     internal fun invalidateCredentialContext() {
+        artistSongCollectionCache.clearAll()
+        artistAlbumCollectionCache.clearAll()
         synchronized(accountContextGeneration) {
             val nextGeneration = accountContextGeneration.incrementAndGet()
             _runtimeState.update { it.copy(accountContextGeneration = nextGeneration) }
@@ -606,6 +610,66 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
                 throw error
             }
         }
+
+    internal suspend fun getProviderArtistSongs(
+        extensionId: String,
+        artistId: String,
+        refresh: Boolean = false
+    ): List<ProviderSong>? = runtimeLifecycle.execute {
+        val normalizedExtensionId = extensionId.trim().takeIf(String::isNotEmpty) ?: return@execute null
+        val normalizedArtistId = artistId.trim().takeIf(String::isNotEmpty) ?: return@execute null
+        val provider = musicProviders[normalizedExtensionId] ?: return@execute null
+        if (AtomicCapabilityId.ArtistSongsList !in provider.capabilities) return@execute null
+        val cacheKey = ProviderEntityIdentity(normalizedExtensionId, normalizedArtistId).stableKey
+        try {
+            if (refresh) {
+                artistSongCollectionCache.refresh(cacheKey) {
+                    provider.getArtistSongs(normalizedArtistId)
+                        ?.let { providerScopedArtistSongs(it, normalizedExtensionId) }
+                }
+            } else {
+                artistSongCollectionCache.getOrLoad(cacheKey) {
+                    provider.getArtistSongs(normalizedArtistId)
+                        ?.let { providerScopedArtistSongs(it, normalizedExtensionId) }
+                }
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            Log.w(LogTag, "extension.music.artist_songs.failed extension=$normalizedExtensionId", error)
+            throw error
+        }
+    }
+
+    internal suspend fun getProviderArtistAlbums(
+        extensionId: String,
+        artistId: String,
+        refresh: Boolean = false
+    ): List<ProviderAlbum>? = runtimeLifecycle.execute {
+        val normalizedExtensionId = extensionId.trim().takeIf(String::isNotEmpty) ?: return@execute null
+        val normalizedArtistId = artistId.trim().takeIf(String::isNotEmpty) ?: return@execute null
+        val provider = musicProviders[normalizedExtensionId] ?: return@execute null
+        if (AtomicCapabilityId.ArtistAlbumsList !in provider.capabilities) return@execute null
+        val cacheKey = ProviderEntityIdentity(normalizedExtensionId, normalizedArtistId).stableKey
+        try {
+            if (refresh) {
+                artistAlbumCollectionCache.refresh(cacheKey) {
+                    provider.getArtistAlbums(normalizedArtistId)
+                        ?.let { providerScopedArtistAlbums(it, normalizedExtensionId) }
+                }
+            } else {
+                artistAlbumCollectionCache.getOrLoad(cacheKey) {
+                    provider.getArtistAlbums(normalizedArtistId)
+                        ?.let { providerScopedArtistAlbums(it, normalizedExtensionId) }
+                }
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            Log.w(LogTag, "extension.music.artist_albums.failed extension=$normalizedExtensionId", error)
+            throw error
+        }
+    }
 
     internal suspend fun getProviderPlaylistSongs(
         extensionId: String,
@@ -900,6 +964,9 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
         searchLandingCache.remove(id)
         songCollectionCache.clear(id)
         albumCollectionCache.clear(id)
+        val artistPrefix = "$id\u0000"
+        artistSongCollectionCache.clearMatching { it.startsWith(artistPrefix) }
+        artistAlbumCollectionCache.clearMatching { it.startsWith(artistPrefix) }
         if (clearExtensionData) {
             disposeStep(id, "privateCache") { privateCache.deleteForUninstall(id) }
         }

@@ -317,6 +317,37 @@ class ProviderEntityTest {
         assertEquals(listOf(firstAlbum), dedupeProviderAlbums(listOf(firstAlbum, firstAlbum.copy(title = "Second"))))
     }
 
+    @Test
+    fun providerScopedArtistCollectionsPreserveStageNamesWithoutNameGuessingAndIsolateSessionCache() = kotlinx.coroutines.runBlocking {
+        val collabSong = song("a", "1", artist = "Record Label feat. Guest")
+        val duplicateSong = song("a", "1", artist = "Ignored Duplicate")
+        val foreignSong = song("b", "2", artist = "Same Name")
+        assertEquals(
+            listOf(collabSong),
+            providerScopedArtistSongs(listOf(collabSong, duplicateSong, foreignSong), "a")
+        )
+
+        val cache = ProviderCollectionSessionCache<ProviderSong>()
+        val userAKey = ProviderEntityIdentity("a", "user-1").stableKey
+        val userBKey = ProviderEntityIdentity("a", "user-2").stableKey
+        val otherProviderKey = ProviderEntityIdentity("b", "user-1").stableKey
+        var calls = 0
+
+        // Null result is not cached as a successful empty list
+        assertNull(cache.getOrLoad(userAKey) { calls++; null })
+        assertEquals(listOf(collabSong), cache.getOrLoad(userAKey) { calls++; listOf(collabSong) })
+        assertEquals(listOf(collabSong), cache.getOrLoad(userAKey) { calls++; emptyList() })
+        assertEquals(emptyList<ProviderSong>(), cache.getOrLoad(userBKey) { emptyList() })
+        assertEquals(listOf(foreignSong), cache.getOrLoad(otherProviderKey) { listOf(foreignSong) })
+        assertEquals(2, calls)
+
+        // Stopping provider "a" clears both userA and userB without touching provider "b"
+        cache.clearMatching { it.startsWith("a\u0000") }
+        assertEquals(emptyList<ProviderSong>(), cache.getOrLoad(userAKey) { calls++; emptyList() })
+        assertEquals(listOf(foreignSong), cache.getOrLoad(otherProviderKey) { calls++; emptyList() })
+        assertEquals(3, calls)
+    }
+
     private fun song(
         provider: String,
         id: String,
