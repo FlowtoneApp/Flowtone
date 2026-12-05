@@ -3,6 +3,7 @@ package ink.tenqui.flowtone.app
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import ink.tenqui.flowtone.core.model.Song
+import ink.tenqui.flowtone.viewmodel.ActiveProviderArtistDemand
 import ink.tenqui.flowtone.viewmodel.MusicViewModel
 import kotlinx.coroutines.delay
 
@@ -10,6 +11,7 @@ import kotlinx.coroutines.delay
 internal fun FlowtoneAppEffects(
     selectedTopLevelPage: TopLevelPage,
     secondaryPage: SecondaryPage?,
+    activeArtistDemand: ActiveProviderArtistDemand?,
     currentSong: Song?,
     openExpandedPlayerRequest: Int,
     hasCurrentSong: Boolean,
@@ -26,6 +28,10 @@ internal fun FlowtoneAppEffects(
     onOpenExpandedPlayerRequestConsumed: () -> Unit,
     onHideSwipeHint: () -> Unit
 ) {
+    LaunchedEffect(musicViewModel, activeArtistDemand) {
+        musicViewModel.setActiveProviderArtistDemand(activeArtistDemand)
+    }
+
     LaunchedEffect(selectedTopLevelPage, secondaryPage) {
         onContentScrollOffsetChange(0f)
     }

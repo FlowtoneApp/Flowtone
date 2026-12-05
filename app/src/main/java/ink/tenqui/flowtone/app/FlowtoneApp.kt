@@ -339,6 +339,9 @@ fun FlowtoneApp(
         } else {
             navigateFlowtoneAppBack(appState)
         }
+        musicViewModel.setActiveProviderArtistDemand(
+            activeProviderArtistDemand(appState.secondaryNavigation.currentEntry)
+        )
     }
     fun confirmExtensionInstall() {
         val preview = appState.pendingExtensionPreview ?: return
@@ -463,17 +466,16 @@ fun FlowtoneApp(
 
     fun openProviderArtist(artist: ProviderArtist) {
         val destination = providerArtistDestination(artist) ?: return
-        val providerIdentity = destination.identity as ArtistDestinationIdentity.Provider
-        musicViewModel.loadProviderArtistCollections(
-            providerIdentity.providerId,
-            providerIdentity.artistId
-        )
         if (appState.searchActive) {
             appState.searchInputFocused = false
             appState.searchFocusRequest = 0
             appState.searchKeyboardDismissRequest += 1
         }
-        appState.secondaryNavigation = appState.secondaryNavigation.push(destination)
+        val nextNavigation = appState.secondaryNavigation.push(destination)
+        appState.secondaryNavigation = nextNavigation
+        musicViewModel.setActiveProviderArtistDemand(
+            activeProviderArtistDemand(nextNavigation.currentEntry)
+        )
     }
 
     LaunchedEffect(appState.searchActive, imeVisible) {
@@ -504,9 +506,14 @@ fun FlowtoneApp(
         onExitSearch = ::exitSearchMode
     )
 
+    val activeArtistDemand = remember(appState.secondaryNavigation.currentEntry) {
+        activeProviderArtistDemand(appState.secondaryNavigation.currentEntry)
+    }
+
     FlowtoneAppEffects(
         selectedTopLevelPage = selectedTopLevelPage,
         secondaryPage = appState.secondaryPage,
+        activeArtistDemand = activeArtistDemand,
         currentSong = playerUiState.currentSong,
         openExpandedPlayerRequest = openExpandedPlayerRequest,
         hasCurrentSong = hasCurrentSong,
@@ -637,25 +644,21 @@ fun FlowtoneApp(
                 val parentArtist = artistPathIdentity(
                     appState.secondaryNavigation.current
                 )
-                if (parentArtist is ArtistDestinationIdentity.Provider &&
-                    parentArtist.providerId == album.providerId
-                ) {
-                    musicViewModel.loadProviderArtistCollections(
-                        parentArtist.providerId,
-                        parentArtist.artistId
-                    )
-                }
                 musicViewModel.loadProviderEntityCollections(album.providerId)
                 if (appState.searchActive) {
                     appState.searchInputFocused = false
                     appState.searchFocusRequest = 0
                     appState.searchKeyboardDismissRequest += 1
                 }
-                appState.secondaryNavigation = appState.secondaryNavigation.push(
+                val nextNavigation = appState.secondaryNavigation.push(
                     SecondaryDestination.Album(
                         album,
                         parentArtist = parentArtist
                     )
+                )
+                appState.secondaryNavigation = nextNavigation
+                musicViewModel.setActiveProviderArtistDemand(
+                    activeProviderArtistDemand(nextNavigation.currentEntry)
                 )
             },
             onOpenProviderPlaylist = { playlist ->
@@ -680,19 +683,21 @@ fun FlowtoneApp(
                 )
             },
             onOpenArtistSongs = { artist ->
-                if (artist is ArtistDestinationIdentity.Provider) {
-                    musicViewModel.loadProviderArtistCollections(artist.providerId, artist.artistId)
-                }
-                appState.secondaryNavigation = appState.secondaryNavigation.push(
+                val nextNavigation = appState.secondaryNavigation.push(
                     SecondaryDestination.ArtistSongs(artist)
+                )
+                appState.secondaryNavigation = nextNavigation
+                musicViewModel.setActiveProviderArtistDemand(
+                    activeProviderArtistDemand(nextNavigation.currentEntry)
                 )
             },
             onOpenArtistAlbums = { artist ->
-                if (artist is ArtistDestinationIdentity.Provider) {
-                    musicViewModel.loadProviderArtistCollections(artist.providerId, artist.artistId)
-                }
-                appState.secondaryNavigation = appState.secondaryNavigation.push(
+                val nextNavigation = appState.secondaryNavigation.push(
                     SecondaryDestination.ArtistAlbums(artist)
+                )
+                appState.secondaryNavigation = nextNavigation
+                musicViewModel.setActiveProviderArtistDemand(
+                    activeProviderArtistDemand(nextNavigation.currentEntry)
                 )
             },
             onRetryProviderArtistSongs = musicViewModel::retryProviderArtistSongs,

@@ -1,5 +1,10 @@
 package ink.tenqui.flowtone.viewmodel
 
+import ink.tenqui.flowtone.app.ArtistDestinationIdentity
+import ink.tenqui.flowtone.app.SecondaryDestination
+import ink.tenqui.flowtone.app.SecondaryNavigationState
+import ink.tenqui.flowtone.app.SecondaryPage
+import ink.tenqui.flowtone.app.activeProviderArtistDemand
 import ink.tenqui.flowtone.core.online.ExtensionTrackRef
 import ink.tenqui.flowtone.data.online.ExtensionRuntimeState
 import ink.tenqui.flowtone.data.online.ProviderAlbum
@@ -649,8 +654,20 @@ class ProviderLibraryCatalogCoordinatorTest {
             val userB = ProviderEntityIdentity("a", "ext:user/beta-2")
 
             // Rapidly open User A then switch to User B
-            coordinator.loadProviderArtistCollections(" a ", " ext:user/alpha-1 ")
-            coordinator.loadProviderArtistCollections("a", "ext:user/beta-2")
+            coordinator.setActiveProviderArtistDemand(
+                ActiveProviderArtistDemand(
+                    ProviderEntityIdentity("a", "ext:user/alpha-1"),
+                    ProviderArtistWorkRequirement.SongsAndAlbums,
+                    sessionKey = 1L
+                )
+            )
+            coordinator.setActiveProviderArtistDemand(
+                ActiveProviderArtistDemand(
+                    ProviderEntityIdentity("a", "ext:user/beta-2"),
+                    ProviderArtistWorkRequirement.SongsAndAlbums,
+                    sessionKey = 2L
+                )
+            )
             yield()
 
             assertEquals(listOf("ext:user/alpha-1", "ext:user/beta-2"), gateway.artistSongCalls.map { it.artistId })
@@ -679,7 +696,13 @@ class ProviderLibraryCatalogCoordinatorTest {
             assertEquals(emptyList<ProviderSong>(), state.value.providerSongs["a"])
 
             // Re-entering User A hits cached state without issuing new gateway calls
-            coordinator.loadProviderArtistCollections("a", "ext:user/alpha-1")
+            coordinator.setActiveProviderArtistDemand(
+                ActiveProviderArtistDemand(
+                    userA,
+                    ProviderArtistWorkRequirement.SongsAndAlbums,
+                    sessionKey = 3L
+                )
+            )
             yield()
             assertEquals(2, gateway.artistSongCalls.size)
             assertEquals(2, gateway.artistAlbumCalls.size)
@@ -704,7 +727,9 @@ class ProviderLibraryCatalogCoordinatorTest {
             val artist = ProviderEntityIdentity("a", "artist-42")
             val album = ProviderAlbum(ProviderEntityIdentity("a", "album-1"), "Album 1", "Artist")
 
-            coordinator.loadProviderArtistCollections("a", "artist-42")
+            coordinator.setActiveProviderArtistDemand(
+                ActiveProviderArtistDemand(artist, ProviderArtistWorkRequirement.SongsAndAlbums, sessionKey = 1L)
+            )
             yield()
 
             // Songs fail with exception while albums succeed
@@ -745,7 +770,9 @@ class ProviderLibraryCatalogCoordinatorTest {
                 onFailure = { _, _, _ -> }
             )
             val artist = ProviderEntityIdentity("a", "artist-1")
-            unsupportedCoordinator.loadProviderArtistCollections("a", "artist-1")
+            unsupportedCoordinator.setActiveProviderArtistDemand(
+                ActiveProviderArtistDemand(artist, ProviderArtistWorkRequirement.SongsAndAlbums, sessionKey = 1L)
+            )
             yield()
             assertEquals(
                 ProviderCatalogLoadState.Unavailable,
@@ -758,14 +785,16 @@ class ProviderLibraryCatalogCoordinatorTest {
             assertTrue(unsupportedGateway.artistSongCalls.isEmpty())
             assertTrue(unsupportedGateway.artistAlbumCalls.isEmpty())
 
-            // Runtime reload invalidates old in-flight artist request and reloads under new generation
+            // Runtime reload invalidates old in-flight artist request and reloads active artist under new generation
             val gateway = FakeGateway(AtomicCapabilityId.ArtistSongsList)
             val coordinator = ProviderLibraryCatalogCoordinator(
                 scope = this,
                 gateway = gateway,
                 onFailure = { _, _, _ -> }
             )
-            coordinator.loadProviderArtistCollections("a", "artist-1")
+            coordinator.setActiveProviderArtistDemand(
+                ActiveProviderArtistDemand(artist, ProviderArtistWorkRequirement.SongsAndAlbums, sessionKey = 1L)
+            )
             yield()
             assertEquals(1, gateway.artistSongCalls.size)
 
@@ -783,6 +812,351 @@ class ProviderLibraryCatalogCoordinatorTest {
             gateway.artistSongCalls[0].result.complete(listOf(song("stale-gen-1")))
             yield()
             assertEquals(listOf(song("gen-2")), coordinator.state.value.providerArtistSongs[artist])
+        }
+    }
+
+    @Test
+    fun scenarioA_visitingThirtyTwoArtistsThenLeavingTriggersZeroCallsOnRuntimeOrAccountReload() = runBlocking {
+        withTimeout(5_000) {
+            val gateway = FakeGateway(
+                AtomicCapabilityId.ArtistSongsList,
+                AtomicCapabilityId.ArtistAlbumsList
+            )
+            val coordinator = ProviderLibraryCatalogCoordinator(this, gateway, { _, _, _ -> })
+            var nav = SecondaryNavigationState()
+
+            for (index in 1..32) {
+                val id = "artist-$index"
+                nav = nav.replaceWith(
+                    SecondaryDestination.Artist(
+                        ArtistDestinationIdentity.Provider("a", id, "Artist $index", null)
+                    )
+                )
+                coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+                yield()
+                gateway.artistSongCalls.last().result.complete(listOf(song("song-$id")))
+                gateway.artistAlbumCalls.last().result.complete(emptyList())
+                yield()
+            }
+            assertEquals(32, gateway.artistSongCalls.size)
+            assertEquals(32, gateway.artistAlbumCalls.size)
+
+            // Leave to MainTabs / Library (no active artist page)
+            nav = nav.pop()
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            gateway.artistSongCalls.clear()
+            gateway.artistAlbumCalls.clear()
+
+            // Trigger extension runtime reload & recovery
+            gateway.runtimeState.value = ExtensionRuntimeState(generation = 2, isReloading = true)
+            coordinator.invalidateRuntime()
+            gateway.runtimeState.value = ExtensionRuntimeState(generation = 2, isReloading = false)
+            coordinator.reloadRequestedProviderData()
+            yield()
+
+            assertEquals(0, gateway.artistSongCalls.size)
+            assertEquals(0, gateway.artistAlbumCalls.size)
+            assertTrue(coordinator.state.value.providerArtistSongs.isEmpty())
+            assertTrue(coordinator.state.value.providerArtistAlbums.isEmpty())
+
+            // Also verify credential / configuration invalidation triggers 0 artist calls
+            gateway.runtimeState.value = ExtensionRuntimeState(generation = 2, accountContextGeneration = 1)
+            coordinator.invalidateProviderLikedSongStates()
+            yield()
+            assertEquals(0, gateway.artistSongCalls.size)
+            assertEquals(0, gateway.artistAlbumCalls.size)
+        }
+    }
+
+    @Test
+    fun scenarioB_stayingOnArtistDetailReloadsOnlyVisibleArtistAndSupportedCapabilities() = runBlocking {
+        withTimeout(5_000) {
+            // Sub-case B1: Both songs and albums supported; A and B remain in navigation back stack while staying on C
+            val gateway = FakeGateway(
+                AtomicCapabilityId.ArtistSongsList,
+                AtomicCapabilityId.ArtistAlbumsList
+            )
+            val coordinator = ProviderLibraryCatalogCoordinator(this, gateway, { _, _, _ -> })
+            var nav = SecondaryNavigationState()
+            for (id in listOf("user-a", "user-b", "user-c")) {
+                nav = nav.push(
+                    SecondaryDestination.Artist(
+                        ArtistDestinationIdentity.Provider("a", id, id, null)
+                    )
+                )
+                coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+                yield()
+                gateway.artistSongCalls.last().result.complete(listOf(song("initial-$id")))
+                gateway.artistAlbumCalls.last().result.complete(emptyList())
+                yield()
+            }
+            assertEquals(3, nav.entries.size)
+            gateway.artistSongCalls.clear()
+            gateway.artistAlbumCalls.clear()
+
+            gateway.runtimeState.value = ExtensionRuntimeState(generation = 2, isReloading = true)
+            coordinator.invalidateRuntime()
+            gateway.runtimeState.value = ExtensionRuntimeState(generation = 2, isReloading = false)
+            coordinator.reloadRequestedProviderData()
+            yield()
+
+            assertEquals(listOf("user-c"), gateway.artistSongCalls.map { it.artistId })
+            assertEquals(listOf("user-c"), gateway.artistAlbumCalls.map { it.artistId })
+            gateway.artistSongCalls.single().result.complete(listOf(song("reloaded-c")))
+            gateway.artistAlbumCalls.single().result.complete(emptyList())
+            yield()
+            assertEquals(
+                listOf(song("reloaded-c")),
+                coordinator.state.value.providerArtistSongs[ProviderEntityIdentity("a", "user-c")]
+            )
+            assertFalse(ProviderEntityIdentity("a", "user-a") in coordinator.state.value.providerArtistSongs)
+            assertFalse(ProviderEntityIdentity("a", "user-b") in coordinator.state.value.providerArtistSongs)
+
+            // Sub-case B2: Provider supports only ArtistSongsList -> only songs requested for C, albums marked Unavailable
+            val songsOnlyGateway = FakeGateway(AtomicCapabilityId.ArtistSongsList)
+            val songsOnlyCoordinator = ProviderLibraryCatalogCoordinator(this, songsOnlyGateway, { _, _, _ -> })
+            songsOnlyCoordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            yield()
+            songsOnlyGateway.artistSongCalls.single().result.complete(listOf(song("c-1")))
+            yield()
+            songsOnlyGateway.artistSongCalls.clear()
+
+            songsOnlyGateway.runtimeState.value = ExtensionRuntimeState(generation = 2)
+            songsOnlyCoordinator.invalidateRuntime()
+            songsOnlyCoordinator.reloadRequestedProviderData()
+            yield()
+
+            assertEquals(listOf("user-c"), songsOnlyGateway.artistSongCalls.map { it.artistId })
+            assertEquals(0, songsOnlyGateway.artistAlbumCalls.size)
+            assertEquals(
+                ProviderCatalogLoadState.Unavailable,
+                songsOnlyCoordinator.state.value.providerArtistAlbumLoadStates[ProviderEntityIdentity("a", "user-c")]
+            )
+            songsOnlyGateway.artistSongCalls.single().result.complete(listOf(song("c-2")))
+            yield()
+            assertEquals(
+                listOf(song("c-2")),
+                songsOnlyCoordinator.state.value.providerArtistSongs[ProviderEntityIdentity("a", "user-c")]
+            )
+        }
+    }
+
+    @Test
+    fun scenarioC_backStackArtistDoesNotReloadEarlyAndLoadsOnDemandUponReturn() = runBlocking {
+        withTimeout(5_000) {
+            val gateway = FakeGateway(
+                AtomicCapabilityId.ArtistSongsList,
+                AtomicCapabilityId.ArtistAlbumsList
+            )
+            val coordinator = ProviderLibraryCatalogCoordinator(this, gateway, { _, _, _ -> })
+            val userAIdentity = ArtistDestinationIdentity.Provider("a", "user-a", "User A", null)
+            val userAKey = ProviderEntityIdentity("a", "user-a")
+
+            // 1. Enter User A
+            var nav = SecondaryNavigationState().push(SecondaryDestination.Artist(userAIdentity))
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            yield()
+            gateway.artistSongCalls.single().result.complete(listOf(song("v1-song")))
+            gateway.artistAlbumCalls.single().result.complete(
+                listOf(ProviderAlbum(ProviderEntityIdentity("a", "v1-album"), "V1 Album", "User A"))
+            )
+            yield()
+
+            // 2. Push Settings page on top of User A (User A stays in back stack)
+            nav = nav.push(SecondaryDestination.Standard(SecondaryPage.Settings))
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            gateway.artistSongCalls.clear()
+            gateway.artistAlbumCalls.clear()
+
+            // 3. Invalidate cache & recover runtime while User A is invisible in back stack
+            gateway.runtimeState.value = ExtensionRuntimeState(generation = 2, isReloading = true)
+            coordinator.invalidateRuntime()
+            gateway.runtimeState.value = ExtensionRuntimeState(generation = 2, isReloading = false)
+            coordinator.reloadRequestedProviderData()
+            yield()
+
+            assertEquals(0, gateway.artistSongCalls.size)
+            assertEquals(0, gateway.artistAlbumCalls.size)
+            assertFalse(userAKey in coordinator.state.value.providerArtistSongs)
+            assertFalse(userAKey in coordinator.state.value.providerArtistAlbums)
+
+            // 4. Pop back to User A -> loads on demand cleanly without permanent blank or stuck skeleton
+            nav = nav.pop()
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            assertEquals(ProviderCatalogLoadState.Loading, coordinator.state.value.providerArtistSongLoadStates[userAKey])
+            assertEquals(ProviderCatalogLoadState.Loading, coordinator.state.value.providerArtistAlbumLoadStates[userAKey])
+            yield()
+
+            assertEquals(listOf("user-a"), gateway.artistSongCalls.map { it.artistId })
+            assertEquals(listOf("user-a"), gateway.artistAlbumCalls.map { it.artistId })
+            val v2Album = ProviderAlbum(ProviderEntityIdentity("a", "v2-album"), "V2 Album", "User A")
+            gateway.artistSongCalls.single().result.complete(listOf(song("v2-song")))
+            gateway.artistAlbumCalls.single().result.complete(listOf(v2Album))
+            yield()
+
+            assertEquals(listOf(song("v2-song")), coordinator.state.value.providerArtistSongs[userAKey])
+            assertEquals(listOf(v2Album), coordinator.state.value.providerArtistAlbums[userAKey])
+            assertEquals(ProviderCatalogLoadState.Loaded, coordinator.state.value.providerArtistSongLoadStates[userAKey])
+            assertEquals(ProviderCatalogLoadState.Loaded, coordinator.state.value.providerArtistAlbumLoadStates[userAKey])
+        }
+    }
+
+    @Test
+    fun scenarioD_singleWorkTypePagesReloadOnlyRequiredTypeAndLoadRemainingOnBack() = runBlocking {
+        withTimeout(5_000) {
+            val gateway = FakeGateway(
+                AtomicCapabilityId.ArtistSongsList,
+                AtomicCapabilityId.ArtistAlbumsList
+            )
+            val coordinator = ProviderLibraryCatalogCoordinator(this, gateway, { _, _, _ -> })
+            val artistIdentity = ArtistDestinationIdentity.Provider("a", "user-a", "User A", null)
+            val artistKey = ProviderEntityIdentity("a", "user-a")
+
+            // Open Artist detail -> push ArtistSongs
+            var nav = SecondaryNavigationState()
+                .push(SecondaryDestination.Artist(artistIdentity))
+                .push(SecondaryDestination.ArtistSongs(artistIdentity))
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            yield()
+            assertEquals(1, gateway.artistSongCalls.size)
+            assertEquals(0, gateway.artistAlbumCalls.size)
+            gateway.artistSongCalls.single().result.complete(listOf(song("s1")))
+            yield()
+            gateway.artistSongCalls.clear()
+
+            // Invalidate while staying on ArtistSongs -> reloads ONLY songs (0 album calls)
+            gateway.runtimeState.value = ExtensionRuntimeState(generation = 2)
+            coordinator.invalidateRuntime()
+            coordinator.reloadRequestedProviderData()
+            yield()
+            assertEquals(1, gateway.artistSongCalls.size)
+            assertEquals(0, gateway.artistAlbumCalls.size)
+            gateway.artistSongCalls.single().result.complete(listOf(song("s2")))
+            yield()
+            gateway.artistSongCalls.clear()
+
+            // Pop back from ArtistSongs to Artist detail -> reuses loaded songs (0 song calls), loads missing albums (1 album call)
+            nav = nav.pop()
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            yield()
+            assertEquals(0, gateway.artistSongCalls.size)
+            assertEquals(1, gateway.artistAlbumCalls.size)
+            val album1 = ProviderAlbum(ProviderEntityIdentity("a", "al-1"), "Album 1", "User A")
+            gateway.artistAlbumCalls.single().result.complete(listOf(album1))
+            yield()
+            gateway.artistAlbumCalls.clear()
+
+            // Push ArtistAlbums and trigger credential context invalidation -> reloads ONLY albums (0 song calls)
+            nav = nav.push(SecondaryDestination.ArtistAlbums(artistIdentity))
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            yield()
+            assertEquals(0, gateway.artistSongCalls.size)
+            assertEquals(0, gateway.artistAlbumCalls.size)
+
+            gateway.runtimeState.value = ExtensionRuntimeState(generation = 2, accountContextGeneration = 1)
+            coordinator.invalidateProviderLikedSongStates()
+            yield()
+            assertEquals(0, gateway.artistSongCalls.size)
+            assertEquals(1, gateway.artistAlbumCalls.size)
+            val album2 = ProviderAlbum(ProviderEntityIdentity("a", "al-2"), "Album 2", "User A")
+            gateway.artistAlbumCalls.single().result.complete(listOf(album2))
+            yield()
+            assertEquals(listOf(album2), coordinator.state.value.providerArtistAlbums[artistKey])
+            assertFalse(artistKey in coordinator.state.value.providerArtistSongs)
+        }
+    }
+
+    @Test
+    fun scenarioE_concurrencyRecompositionNavigationDuringReloadContinuousReloadsAndAccountIsolation() = runBlocking {
+        withTimeout(5_000) {
+            val gateway = FakeGateway(
+                AtomicCapabilityId.ArtistSongsList,
+                AtomicCapabilityId.ArtistAlbumsList
+            )
+            val coordinator = ProviderLibraryCatalogCoordinator(this, gateway, { _, _, _ -> })
+            val userA = ArtistDestinationIdentity.Provider("a", "user-a", "User A", null)
+            val userB = ArtistDestinationIdentity.Provider("a", "user-b", "User B", null)
+            val userAKey = ProviderEntityIdentity("a", "user-a")
+            val userBKey = ProviderEntityIdentity("a", "user-b")
+
+            // 1. Enter User A; repeated recompositions with identical demand do not duplicate in-flight requests
+            var nav = SecondaryNavigationState().push(SecondaryDestination.Artist(userA))
+            val demandA1 = activeProviderArtistDemand(nav.currentEntry)
+            repeat(5) { coordinator.setActiveProviderArtistDemand(demandA1) }
+            yield()
+            assertEquals(1, gateway.artistSongCalls.size)
+            assertEquals(1, gateway.artistAlbumCalls.size)
+
+            // 2. Rapidly exit and re-enter User A while request is still in-flight -> reuses in-flight request
+            nav = nav.pop().push(SecondaryDestination.Artist(userA))
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            yield()
+            assertEquals(1, gateway.artistSongCalls.size)
+            assertEquals(1, gateway.artistAlbumCalls.size)
+
+            // Fail User A songs -> repeated recomposition on same entry does NOT loop failed request,
+            // but leaving and re-entering User A (new entry sessionKey) allows reloading!
+            gateway.artistSongCalls[0].result.complete(null)
+            gateway.artistAlbumCalls[0].result.complete(emptyList())
+            yield()
+            assertEquals(ProviderCatalogLoadState.Failed, coordinator.state.value.providerArtistSongLoadStates[userAKey])
+            val currentDemandAfterFail = activeProviderArtistDemand(nav.currentEntry)
+            repeat(3) { coordinator.setActiveProviderArtistDemand(currentDemandAfterFail) }
+            yield()
+            assertEquals(1, gateway.artistSongCalls.size)
+
+            nav = nav.pop().push(SecondaryDestination.Artist(userA))
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            yield()
+            assertEquals(2, gateway.artistSongCalls.size)
+            assertEquals(1, gateway.artistAlbumCalls.size) // Albums were already cached empty!
+
+            // 3. Continuous reloads + switching from User A to User B DURING reload (isReloading = true)
+            gateway.runtimeState.value = ExtensionRuntimeState(generation = 2, isReloading = true)
+            coordinator.invalidateRuntime()
+            // Switch to User B while reloading -> does not fire doomed request during reload
+            nav = nav.push(SecondaryDestination.Artist(userB))
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            yield()
+            assertEquals(2, gateway.artistSongCalls.size)
+
+            // Consecutive reload starts (generation 3) before generation 2 even settled
+            gateway.runtimeState.value = ExtensionRuntimeState(generation = 3, isReloading = true)
+            coordinator.invalidateRuntime()
+            gateway.runtimeState.value = ExtensionRuntimeState(generation = 3, isReloading = false)
+            coordinator.reloadRequestedProviderData()
+            yield()
+
+            // Only User B is requested under generation 3; User A is NOT requested
+            assertEquals(3, gateway.artistSongCalls.size)
+            assertEquals("user-b", gateway.artistSongCalls.last().artistId)
+            assertEquals(2, gateway.artistAlbumCalls.size)
+            assertEquals("user-b", gateway.artistAlbumCalls.last().artistId)
+
+            // Late completion from generation 1 User A cannot pollute generation 3 state
+            gateway.artistSongCalls[1].result.complete(listOf(song("stale-a")))
+            yield()
+            assertFalse(userAKey in coordinator.state.value.providerArtistSongs)
+
+            // 4. Account context change while User B is in-flight under (gen=3, account=0)
+            gateway.runtimeState.value = ExtensionRuntimeState(generation = 3, accountContextGeneration = 1)
+            coordinator.invalidateProviderLikedSongStates()
+            yield()
+            assertEquals(4, gateway.artistSongCalls.size)
+            assertEquals(3, gateway.artistAlbumCalls.size)
+
+            // Complete new account=1 calls first, then complete old account=0 calls -> old calls ignored
+            gateway.artistSongCalls[3].result.complete(listOf(song("b-account-1")))
+            gateway.artistAlbumCalls[2].result.complete(emptyList())
+            yield()
+            gateway.artistSongCalls[2].result.complete(listOf(song("stale-b-account-0")))
+            gateway.artistAlbumCalls[1].result.complete(
+                listOf(ProviderAlbum(ProviderEntityIdentity("a", "stale-al"), "Stale", "User B"))
+            )
+            yield()
+
+            assertEquals(listOf(song("b-account-1")), coordinator.state.value.providerArtistSongs[userBKey])
+            assertEquals(emptyList<ProviderAlbum>(), coordinator.state.value.providerArtistAlbums[userBKey])
         }
     }
 

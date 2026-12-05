@@ -18,6 +18,9 @@ import ink.tenqui.flowtone.ui.components.fullTitleOverlayBackResult
 import ink.tenqui.flowtone.ui.library.ArtistHeroBackgroundKind
 import ink.tenqui.flowtone.ui.screens.SettingsSection
 import ink.tenqui.flowtone.ui.screens.settingsSectionForPathSegments
+import ink.tenqui.flowtone.viewmodel.ActiveProviderArtistDemand
+import ink.tenqui.flowtone.viewmodel.ProviderArtistWorkRequirement
+import org.junit.Assert.assertNull
 
 class SecondaryNavigationTest {
 
@@ -615,6 +618,86 @@ class SecondaryNavigationTest {
         )
         assertEquals(albumsState.current, albumState.pop().current)
         assertEquals(artist.identity, artistPathIdentity(albumsState.current))
+    }
+
+    @Test
+    fun activeProviderArtistDemandTracksOnlyVisibleOnlineArtistDestinationAndRequiredWorkTypes() {
+        val onlineIdentity = ArtistDestinationIdentity.Provider(
+            providerId = " provider-a ",
+            artistId = " ext:user/42 ",
+            displayName = "Kou!",
+            avatar = null
+        )
+        val expectedEntity = ProviderEntityIdentity("provider-a", "ext:user/42")
+
+        // MainTabs (empty secondary stack) -> null
+        val emptyNav = SecondaryNavigationState()
+        assertNull(activeProviderArtistDemand(emptyNav.currentEntry))
+
+        // Local artist pages -> null
+        val localArtistNav = emptyNav.push(SecondaryDestination.Artist("Local Artist"))
+        assertNull(activeProviderArtistDemand(localArtistNav.currentEntry))
+        assertNull(
+            activeProviderArtistDemand(
+                localArtistNav.push(SecondaryDestination.ArtistSongs(ArtistDestinationIdentity.Local("Local Artist"))).currentEntry
+            )
+        )
+
+        // Online Artist detail -> SongsAndAlbums
+        val detailNav = emptyNav.push(SecondaryDestination.Artist(onlineIdentity))
+        assertEquals(
+            ActiveProviderArtistDemand(
+                identity = expectedEntity,
+                requirement = ProviderArtistWorkRequirement.SongsAndAlbums,
+                sessionKey = requireNotNull(detailNav.currentEntry).id
+            ),
+            activeProviderArtistDemand(detailNav.currentEntry)
+        )
+
+        // Online ArtistSongs -> SongsOnly
+        val songsNav = detailNav.push(SecondaryDestination.ArtistSongs(onlineIdentity))
+        assertEquals(
+            ActiveProviderArtistDemand(
+                identity = expectedEntity,
+                requirement = ProviderArtistWorkRequirement.SongsOnly,
+                sessionKey = requireNotNull(songsNav.currentEntry).id
+            ),
+            activeProviderArtistDemand(songsNav.currentEntry)
+        )
+
+        // Online ArtistAlbums -> AlbumsOnly
+        val albumsNav = detailNav.push(SecondaryDestination.ArtistAlbums(onlineIdentity))
+        assertEquals(
+            ActiveProviderArtistDemand(
+                identity = expectedEntity,
+                requirement = ProviderArtistWorkRequirement.AlbumsOnly,
+                sessionKey = requireNotNull(albumsNav.currentEntry).id
+            ),
+            activeProviderArtistDemand(albumsNav.currentEntry)
+        )
+
+        // Pushing Album or Settings on top of online Artist makes Artist invisible in back stack -> null
+        val albumOnTop = detailNav.push(
+            SecondaryDestination.Album(
+                ProviderAlbum(ProviderEntityIdentity("provider-a", "album-1"), "Album"),
+                parentArtist = onlineIdentity
+            )
+        )
+        assertNull(activeProviderArtistDemand(albumOnTop.currentEntry))
+
+        val settingsOnTop = detailNav.push(SecondaryDestination.Standard(SecondaryPage.Settings))
+        assertNull(activeProviderArtistDemand(settingsOnTop.currentEntry))
+
+        // Popping back restores the exact Artist entry and sessionKey
+        val poppedBack = albumOnTop.pop()
+        assertEquals(
+            ActiveProviderArtistDemand(
+                identity = expectedEntity,
+                requirement = ProviderArtistWorkRequirement.SongsAndAlbums,
+                sessionKey = requireNotNull(detailNav.currentEntry).id
+            ),
+            activeProviderArtistDemand(poppedBack.currentEntry)
+        )
     }
 
 }

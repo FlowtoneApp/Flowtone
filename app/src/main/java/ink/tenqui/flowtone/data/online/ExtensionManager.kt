@@ -618,20 +618,34 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
     ): List<ProviderSong>? = runtimeLifecycle.execute {
         val normalizedExtensionId = extensionId.trim().takeIf(String::isNotEmpty) ?: return@execute null
         val normalizedArtistId = artistId.trim().takeIf(String::isNotEmpty) ?: return@execute null
+        val runtimeSnapshot = _runtimeState.value
+        if (runtimeSnapshot.isReloading) return@execute null
         val provider = musicProviders[normalizedExtensionId] ?: return@execute null
         if (AtomicCapabilityId.ArtistSongsList !in provider.capabilities) return@execute null
-        val cacheKey = ProviderEntityIdentity(normalizedExtensionId, normalizedArtistId).stableKey
+        val cacheKey = buildArtistCollectionCacheKey(
+            extensionId = normalizedExtensionId,
+            generation = runtimeSnapshot.generation,
+            accountContextGeneration = runtimeSnapshot.accountContextGeneration,
+            artistId = normalizedArtistId
+        )
+        val loadCurrent: suspend () -> List<ProviderSong>? = {
+            val loaded = provider.getArtistSongs(normalizedArtistId)
+                ?.let { providerScopedArtistSongs(it, normalizedExtensionId) }
+            val currentRuntime = _runtimeState.value
+            if (!currentRuntime.isReloading &&
+                currentRuntime.generation == runtimeSnapshot.generation &&
+                currentRuntime.accountContextGeneration == runtimeSnapshot.accountContextGeneration
+            ) {
+                loaded
+            } else {
+                null
+            }
+        }
         try {
             if (refresh) {
-                artistSongCollectionCache.refresh(cacheKey) {
-                    provider.getArtistSongs(normalizedArtistId)
-                        ?.let { providerScopedArtistSongs(it, normalizedExtensionId) }
-                }
+                artistSongCollectionCache.refresh(cacheKey, loadCurrent)
             } else {
-                artistSongCollectionCache.getOrLoad(cacheKey) {
-                    provider.getArtistSongs(normalizedArtistId)
-                        ?.let { providerScopedArtistSongs(it, normalizedExtensionId) }
-                }
+                artistSongCollectionCache.getOrLoad(cacheKey, loadCurrent)
             }
         } catch (error: CancellationException) {
             throw error
@@ -648,20 +662,34 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
     ): List<ProviderAlbum>? = runtimeLifecycle.execute {
         val normalizedExtensionId = extensionId.trim().takeIf(String::isNotEmpty) ?: return@execute null
         val normalizedArtistId = artistId.trim().takeIf(String::isNotEmpty) ?: return@execute null
+        val runtimeSnapshot = _runtimeState.value
+        if (runtimeSnapshot.isReloading) return@execute null
         val provider = musicProviders[normalizedExtensionId] ?: return@execute null
         if (AtomicCapabilityId.ArtistAlbumsList !in provider.capabilities) return@execute null
-        val cacheKey = ProviderEntityIdentity(normalizedExtensionId, normalizedArtistId).stableKey
+        val cacheKey = buildArtistCollectionCacheKey(
+            extensionId = normalizedExtensionId,
+            generation = runtimeSnapshot.generation,
+            accountContextGeneration = runtimeSnapshot.accountContextGeneration,
+            artistId = normalizedArtistId
+        )
+        val loadCurrent: suspend () -> List<ProviderAlbum>? = {
+            val loaded = provider.getArtistAlbums(normalizedArtistId)
+                ?.let { providerScopedArtistAlbums(it, normalizedExtensionId) }
+            val currentRuntime = _runtimeState.value
+            if (!currentRuntime.isReloading &&
+                currentRuntime.generation == runtimeSnapshot.generation &&
+                currentRuntime.accountContextGeneration == runtimeSnapshot.accountContextGeneration
+            ) {
+                loaded
+            } else {
+                null
+            }
+        }
         try {
             if (refresh) {
-                artistAlbumCollectionCache.refresh(cacheKey) {
-                    provider.getArtistAlbums(normalizedArtistId)
-                        ?.let { providerScopedArtistAlbums(it, normalizedExtensionId) }
-                }
+                artistAlbumCollectionCache.refresh(cacheKey, loadCurrent)
             } else {
-                artistAlbumCollectionCache.getOrLoad(cacheKey) {
-                    provider.getArtistAlbums(normalizedArtistId)
-                        ?.let { providerScopedArtistAlbums(it, normalizedExtensionId) }
-                }
+                artistAlbumCollectionCache.getOrLoad(cacheKey, loadCurrent)
             }
         } catch (error: CancellationException) {
             throw error
@@ -1090,3 +1118,10 @@ internal suspend fun resolvePersistentSongWithProviders(
             // direct resolve -> cached metadata fuzzy search -> high-confidence rebind -> unavailable.
         }
 }
+
+internal fun buildArtistCollectionCacheKey(
+    extensionId: String,
+    generation: Long,
+    accountContextGeneration: Long,
+    artistId: String
+): String = "$extensionId\u0000$generation\u0000$accountContextGeneration\u0000$artistId"

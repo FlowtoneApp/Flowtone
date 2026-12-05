@@ -10,9 +10,12 @@ import ink.tenqui.flowtone.data.online.ProviderPlaylistSearchItem
 import ink.tenqui.flowtone.data.online.packageformat.InstalledExtension
 import ink.tenqui.flowtone.data.online.permission.NetworkOriginPermission
 import ink.tenqui.flowtone.data.online.ArtistSongOrderInfo
+import ink.tenqui.flowtone.data.online.ProviderEntityIdentity
 import ink.tenqui.flowtone.data.online.displayTitleOrNull
 import ink.tenqui.flowtone.data.online.preferredProfileArtwork
 import ink.tenqui.flowtone.data.online.sanitizedFor
+import ink.tenqui.flowtone.viewmodel.ActiveProviderArtistDemand
+import ink.tenqui.flowtone.viewmodel.ProviderArtistWorkRequirement
 
 /** Artist destination identity remains source-scoped; local and Provider names are not merged. */
 internal sealed interface ArtistDestinationIdentity {
@@ -342,6 +345,37 @@ internal fun artistPathIdentity(
     is SecondaryDestination.ArtistAlbums -> destination.parentArtist
     is SecondaryDestination.Album -> destination.parentArtist
     else -> null
+}
+
+/** 仅根据当前实际活动路由解析在线艺术家按需加载需求；返回栈中的不可见页面不产生需求。 */
+internal fun activeProviderArtistDemand(
+    entry: SecondaryStackEntry?
+): ActiveProviderArtistDemand? = activeProviderArtistDemand(
+    destination = entry?.destination,
+    sessionKey = entry?.id ?: 0L
+)
+
+internal fun activeProviderArtistDemand(
+    destination: SecondaryDestination?,
+    sessionKey: Long = 0L
+): ActiveProviderArtistDemand? {
+    val (artistIdentity, requirement) = when (destination) {
+        is SecondaryDestination.Artist ->
+            destination.identity to ProviderArtistWorkRequirement.SongsAndAlbums
+        is SecondaryDestination.ArtistSongs ->
+            destination.parentArtist to ProviderArtistWorkRequirement.SongsOnly
+        is SecondaryDestination.ArtistAlbums ->
+            destination.parentArtist to ProviderArtistWorkRequirement.AlbumsOnly
+        else -> return null
+    }
+    val providerArtist = artistIdentity as? ArtistDestinationIdentity.Provider ?: return null
+    val providerId = providerArtist.providerId.trim().takeIf(String::isNotEmpty) ?: return null
+    val artistId = providerArtist.artistId.trim().takeIf(String::isNotEmpty) ?: return null
+    return ActiveProviderArtistDemand(
+        identity = ProviderEntityIdentity(providerId, artistId),
+        requirement = requirement,
+        sessionKey = sessionKey
+    )
 }
 
 internal data class SecondaryNavigationState(
