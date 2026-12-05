@@ -18,12 +18,13 @@ internal fun rememberProviderRowEnterScope(
     rowKeys: List<String>,
     viewportKeys: List<String>,
     initiallyEnteredKeys: Set<String>,
-    phase: PageTransitionPhase
+    phase: PageTransitionPhase,
+    awaitViewportKeys: Boolean = true
 ): PageElementEnterScope = rememberPageElementEnterScope(
     sessionKey = sessionKey,
     elementKeys = providerRowEnterKeys(rowKeys, phase),
     viewportKeys = viewportKeys,
-    awaitViewportKeys = true,
+    awaitViewportKeys = awaitViewportKeys,
     initiallyEnteredKeys = initiallyEnteredKeys,
     durationMillis = FlowtoneMotion.ShortDurationMillis
 )
@@ -32,6 +33,21 @@ internal fun providerRowEnterKeys(
     rowKeys: List<String>,
     phase: PageTransitionPhase
 ): List<String> = if (phase == PageTransitionPhase.Outgoing) emptyList() else rowKeys
+
+/**
+ * 骨架屏切换为真实歌曲的同一帧内，LazyListLayoutInfo 仍保留等高骨架槽位的索引；
+ * 直接按可见槽位映射首批真实行 key，避免真实歌曲到达后再额外空等一轮测量与重组。
+ */
+internal fun providerDynamicRowViewportKeys(
+    visibleItemIndices: List<Int>,
+    headerItemCount: Int,
+    rowKeys: List<String>
+): List<String> {
+    if (rowKeys.isEmpty()) return emptyList()
+    return visibleItemIndices.mapNotNull { index ->
+        rowKeys.getOrNull(index - headerItemCount)
+    }.distinct()
+}
 
 @Composable
 internal fun rememberProviderSkeletonEnterScope(

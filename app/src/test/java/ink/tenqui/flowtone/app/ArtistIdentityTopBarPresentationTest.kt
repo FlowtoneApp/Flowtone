@@ -166,4 +166,19 @@ class ArtistIdentityTopBarPresentationTest {
             )
         }
     }
+
+    @Test
+    fun exitBackdropReportsTopBarHeightInsteadOfConsumingFullScreenScaffoldPadding() {
+        assertEquals(
+            288,
+            artistTopBarBackdropLayoutHeightPx(
+                topBarHeightPx = 288,
+                minHeightPx = 0,
+                maxHeightPx = 2400
+            )
+        )
+        assertTrue(artistTopBarExitOverlayVisible(exiting = false, presentationProgress = 0f))
+        assertTrue(artistTopBarExitOverlayVisible(exiting = true, presentationProgress = 0.35f))
+        assertFalse(artistTopBarExitOverlayVisible(exiting = true, presentationProgress = 0f))
+    }
 }

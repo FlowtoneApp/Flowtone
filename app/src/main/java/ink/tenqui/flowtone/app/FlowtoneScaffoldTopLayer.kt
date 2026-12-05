@@ -1,18 +1,18 @@
 package ink.tenqui.flowtone.app
 
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -186,38 +186,41 @@ internal fun FlowtoneScaffoldTopLayer(
                 retainedArtistPresentation.value = null
             }
         }
-        key(presentation.route.artistEntryKey) {
-            if (target.exiting) {
-                ArtistTopBarExitBackdrop(
-                    cloudColor = presentation.cloudColor,
-                    presentationProgress = presentation.stateOwner.presentationProgress.value
+        val presentationProgress = presentation.stateOwner.presentationProgress.value
+        if (artistTopBarExitOverlayVisible(target.exiting, presentationProgress)) {
+            key(presentation.route.artistEntryKey) {
+                if (target.exiting) {
+                    ArtistTopBarExitBackdrop(
+                        cloudColor = presentation.cloudColor,
+                        presentationProgress = presentationProgress
+                    )
+                }
+                ArtistIdentityTopBar(
+                    artistName = presentation.route.artist.name,
+                    avatarImage = presentation.avatarImage,
+                    backgroundKind = presentation.backgroundKind,
+                    identityVisible = target.targetVisible,
+                    identityProgress = presentationProgress,
+                    pathSegments = presentation.route.pathSegments,
+                    onBack = if (target.targetVisible) {
+                        {
+                            val heroOwner = artistHeroStateStore.ownerFor(
+                                entryKey = presentation.route.artistEntryKey,
+                                initialAvatar = presentation.route.artist.identity.avatar,
+                                initialBackgroundKind = presentation.backgroundKind
+                            )
+                            if (heroOwner.focusRequested) {
+                                heroOwner.focusRequested = false
+                            } else {
+                                callbacks.onCloseSecondaryPage()
+                            }
+                        }
+                    } else {
+                        {}
+                    },
+                    onFullTitleRequest = onFullTitleRequest
                 )
             }
-            ArtistIdentityTopBar(
-                artistName = presentation.route.artist.name,
-                avatarImage = presentation.avatarImage,
-                backgroundKind = presentation.backgroundKind,
-                identityVisible = target.targetVisible,
-                identityProgress = presentation.stateOwner.presentationProgress.value,
-                pathSegments = presentation.route.pathSegments,
-                onBack = if (target.targetVisible) {
-                    {
-                        val heroOwner = artistHeroStateStore.ownerFor(
-                            entryKey = presentation.route.artistEntryKey,
-                            initialAvatar = presentation.route.artist.identity.avatar,
-                            initialBackgroundKind = presentation.backgroundKind
-                        )
-                        if (heroOwner.focusRequested) {
-                            heroOwner.focusRequested = false
-                        } else {
-                            callbacks.onCloseSecondaryPage()
-                        }
-                    }
-                } else {
-                    {}
-                },
-                onFullTitleRequest = onFullTitleRequest
-            )
         }
     }
 }
@@ -258,6 +261,17 @@ internal fun artistTopBarExitSnapshotShouldRelease(
     presentationProgress: Float
 ): Boolean = presentationProgress <= 0f
 
+internal fun artistTopBarExitOverlayVisible(
+    exiting: Boolean,
+    presentationProgress: Float
+): Boolean = !exiting || !artistTopBarExitSnapshotShouldRelease(presentationProgress)
+
+internal fun artistTopBarBackdropLayoutHeightPx(
+    topBarHeightPx: Int,
+    minHeightPx: Int,
+    maxHeightPx: Int
+): Int = topBarHeightPx.coerceIn(minHeightPx, maxHeightPx)
+
 internal fun artistTopBarBackdropAlpha(
     presentationProgress: Float
 ): Float = presentationProgress.coerceIn(0f, 1f)
@@ -268,21 +282,32 @@ private fun ArtistTopBarExitBackdrop(
     presentationProgress: Float
 ) {
     val density = LocalDensity.current
-    val topBarHeightPx = with(density) {
-        WindowInsets.statusBars.getTop(this).toFloat() + FlowtoneTopBarContentHeight.toPx()
-    }
-    Box(
+    val statusBarTop = with(density) { WindowInsets.statusBars.getTop(this).toDp() }
+    val topBarHeight = statusBarTop + FlowtoneTopBarContentHeight
+    // 保持整屏高度计算云层渐变半径，但只向 Scaffold topBar 报告顶栏自身高度，避免挤压下方入场页面。
+    Layout(
+        content = {
+            ArtistCloudBackdrop(accentColor = cloudColor)
+        },
         modifier = Modifier
-            .fillMaxSize()
+            .fillMaxWidth()
             .graphicsLayer {
                 alpha = artistTopBarBackdropAlpha(presentationProgress)
             }
-            .drawWithContent {
-                clipRect(bottom = topBarHeightPx) {
-                    this@drawWithContent.drawContent()
-                }
-            }
-    ) {
-        ArtistCloudBackdrop(accentColor = cloudColor)
+            .clipToBounds()
+    ) { measurables, constraints ->
+        val width = constraints.maxWidth
+        val height = artistTopBarBackdropLayoutHeightPx(
+            topBarHeightPx = topBarHeight.roundToPx(),
+            minHeightPx = constraints.minHeight,
+            maxHeightPx = constraints.maxHeight
+        )
+        val backdropHeight = constraints.maxHeight.takeIf { it != Constraints.Infinity } ?: height
+        val placeable = measurables.single().measure(
+            Constraints.fixed(width, backdropHeight)
+        )
+        layout(width, height) {
+            placeable.place(0, 0)
+        }
     }
 }

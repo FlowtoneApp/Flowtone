@@ -363,12 +363,35 @@ internal fun ProviderAlbum.collectionHeader() = ProviderSongCollectionHeader(
 internal fun ProviderPlaylistSearchItem.collectionHeader() = ProviderSongCollectionHeader(
     key = identity.stableKey,
     title = title,
-    subtitle = artist.ifBlank { "在线歌单" },
+    subtitle = artist.ifBlank {
+        metadata?.firstOrNull { it.type == "creator" }?.text?.trim().orEmpty()
+    }.ifBlank { "在线歌单" },
     artwork = artwork,
     songCount = songCount
         ?: metadata?.firstOrNull { it.type == "track_count" }?.value
             ?.takeIf { it in 0..Int.MAX_VALUE.toLong() }?.toInt()
 )
+
+internal fun providerCollectionResolvedSongCount(
+    loadedSongCount: Int,
+    headerSongCount: Int?,
+    presentation: ProviderLibraryPresentation
+): Int? = when {
+    loadedSongCount > 0 -> loadedSongCount
+    presentation == ProviderLibraryPresentation.Empty -> 0
+    headerSongCount != null -> headerSongCount
+    else -> null
+}
+
+internal fun albumMetadataSupportingText(
+    artist: String,
+    releaseMetadata: String? = null,
+    songCount: Int?
+): String = listOfNotNull(
+    artist,
+    releaseMetadata?.trim()?.takeIf(String::isNotEmpty),
+    songCount?.let { "$it 首歌曲" }
+).joinToString(" · ")
 
 @SuppressLint("ModifierParameter")
 @Composable
@@ -398,12 +421,26 @@ internal fun ProviderSongCollectionDetailScreen(
     val songKeys = remember(songs) { providerPlaylistSelectionKeys(songs.map { it.identity }) }
     val currentUri = currentSong?.uri
     val vinylMotionActive = isPlaying && presentedSongs.any { it.uri == currentUri }
+    val resolvedSongCount = providerCollectionResolvedSongCount(
+        loadedSongCount = presentedSongs.size,
+        headerSongCount = header.songCount,
+        presentation = presentation
+    )
+    ProviderCollectionTimingDiagnostic(
+        sessionKey = presentationSessionKey,
+        listState = listState,
+        transition = pageTransition,
+        presentation = presentation,
+        songCount = presentedSongs.size,
+        hasHeaderArtwork = header.artwork != null || header.likedArtwork,
+        hasKnownSongCount = resolvedSongCount != null
+    )
     val headerContent: @Composable () -> Unit = {
         AlbumMetadataHeader(
             vinylSeed = header.key.hashCode().toLong(),
             title = header.title,
             artist = header.subtitle,
-            songCount = presentedSongs.size.takeIf { it > 0 } ?: header.songCount ?: 0,
+            songCount = resolvedSongCount,
             releaseMetadata = header.releaseMetadata,
             artworkUri = null,
             extensionArtwork = header.artwork,
@@ -491,12 +528,25 @@ internal fun ProviderSongCollectionDetailScreen(
     }
     val songPageMotion = rememberSongListViewportMotion(presentationSessionKey, pageTransition, visibleSongKeys)
     val initialSongKeys = remember(presentationSessionKey) { songKeys.toSet() }
+    val dynamicViewportKeys by remember(listState, songKeys) {
+        derivedStateOf {
+            providerDynamicRowViewportKeys(
+                visibleItemIndices = listState.layoutInfo.visibleItemsInfo.map { it.index },
+                headerItemCount = 1,
+                rowKeys = songKeys
+            )
+        }
+    }
+    val layoutNotReady by remember(listState) {
+        derivedStateOf { listState.layoutInfo.visibleItemsInfo.isEmpty() }
+    }
     val dynamicEnterScope = rememberProviderRowEnterScope(
         sessionKey = presentationSessionKey,
         rowKeys = songKeys,
-        viewportKeys = visibleSongKeys,
+        viewportKeys = dynamicViewportKeys,
         initiallyEnteredKeys = initialSongKeys,
-        phase = pageTransition.phase
+        phase = pageTransition.phase,
+        awaitViewportKeys = layoutNotReady
     )
 
     PlaylistDetailCollapsingHeaderScaffold(
@@ -566,7 +616,7 @@ private fun AlbumMetadataHeader(
     vinylSeed: Long,
     title: String,
     artist: String,
-    songCount: Int,
+    songCount: Int?,
     releaseMetadata: String? = null,
     artworkUri: android.net.Uri?,
     extensionArtwork: ExtensionImage? = null,
@@ -576,11 +626,11 @@ private fun AlbumMetadataHeader(
     modifier: Modifier = Modifier,
     additionalContent: @Composable ColumnScope.() -> Unit = {}
 ) {
-    val supportingText = listOfNotNull(
-        artist,
-        releaseMetadata?.trim()?.takeIf(String::isNotEmpty),
-        "$songCount \u9996\u6b4c\u66f2"
-    ).joinToString(" \u00b7 ")
+    val supportingText = albumMetadataSupportingText(
+        artist = artist,
+        releaseMetadata = releaseMetadata,
+        songCount = songCount
+    )
     CollectionMetadataHeader(
         title = title,
         supportingText = supportingText,

@@ -270,12 +270,25 @@ internal fun SelectablePlaylistSongList(
         remember(dynamicEnterSessionKey) { entryKeys.toSet() }
     } else emptySet()
     val dynamicEnterScope = if (dynamicEnterSessionKey != null) {
+        val dynamicViewportKeys by remember(listState, entryKeys, headerItemCount) {
+            derivedStateOf {
+                providerDynamicRowViewportKeys(
+                    visibleItemIndices = listState.layoutInfo.visibleItemsInfo.map { it.index },
+                    headerItemCount = headerItemCount,
+                    rowKeys = entryKeys
+                )
+            }
+        }
+        val layoutNotReady by remember(listState) {
+            derivedStateOf { listState.layoutInfo.visibleItemsInfo.isEmpty() }
+        }
         rememberProviderRowEnterScope(
             sessionKey = dynamicEnterSessionKey,
             rowKeys = entryKeys,
-            viewportKeys = visibleSongKeys,
+            viewportKeys = dynamicViewportKeys,
             initiallyEnteredKeys = initialDynamicKeys,
-            phase = pageTransition.phase
+            phase = pageTransition.phase,
+            awaitViewportKeys = layoutNotReady
         )
     } else null
     LaunchedEffect(

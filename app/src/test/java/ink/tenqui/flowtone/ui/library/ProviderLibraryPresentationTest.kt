@@ -1,14 +1,21 @@
 package ink.tenqui.flowtone.ui.library
 
+import ink.tenqui.flowtone.core.online.ExtensionImage
 import ink.tenqui.flowtone.data.online.ProviderEntityIdentity
 import ink.tenqui.flowtone.core.online.ExtensionTrackRef
+import ink.tenqui.flowtone.data.online.ProviderPlaylist
+import ink.tenqui.flowtone.data.online.ProviderPlaylistSearchItem
+import ink.tenqui.flowtone.data.online.ProviderSearchMetadata
 import ink.tenqui.flowtone.data.online.ProviderSong
+import ink.tenqui.flowtone.data.online.toSearchItem
 import ink.tenqui.flowtone.ui.components.PageTransitionPhase
 import ink.tenqui.flowtone.ui.components.pageElementKeysAwaitingEntry
+import ink.tenqui.flowtone.ui.components.pageElementStaggerKeys
 import ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState
 import ink.tenqui.flowtone.viewmodel.ProviderPlaylistDetailState
 import ink.tenqui.flowtone.viewmodel.ProviderLikedSongsState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -126,6 +133,111 @@ class ProviderLibraryPresentationTest {
         val currentKeys = providerRowEnterKeys(loadedRows, PageTransitionPhase.Current)
         assertEquals(emptyList<Any>(), pageElementKeysAwaitingEntry(currentKeys, enteredKeys, incomingBatch.toSet()))
         assertEquals(emptyList<String>(), providerRowEnterKeys(loadedRows, PageTransitionPhase.Outgoing))
+    }
+
+    @Test
+    fun artistPlaylistSummaryPreservesHeaderMetadataImmediatelyBeforeTracksLoad() {
+        val artwork = ExtensionImage("soundcloud", "https://images.example/playlist.jpg")
+        val artistPlaylist = ProviderPlaylist(
+            identity = ProviderEntityIdentity("soundcloud", "playlist-42"),
+            title = "Synthwave Selects",
+            creator = "Kou!",
+            artwork = artwork,
+            songCount = 18
+        )
+
+        val header = artistPlaylist.toSearchItem().collectionHeader()
+
+        assertEquals("Synthwave Selects", header.title)
+        assertEquals("Kou!", header.subtitle)
+        assertEquals(artwork, header.artwork)
+        assertEquals(18, header.songCount)
+        assertEquals(
+            18,
+            providerCollectionResolvedSongCount(
+                loadedSongCount = 0,
+                headerSongCount = header.songCount,
+                presentation = ProviderLibraryPresentation.Loading
+            )
+        )
+        assertEquals(
+            "Kou! · 18 首歌曲",
+            albumMetadataSupportingText(artist = header.subtitle, songCount = header.songCount)
+        )
+    }
+
+    @Test
+    fun playlistHeaderFallsBackToCreatorMetadataAndDoesNotShowFakeZeroWhileLoadingUnknownCount() {
+        val searchItem = ProviderPlaylistSearchItem(
+            identity = ProviderEntityIdentity("soundcloud", "playlist-99"),
+            title = "Late Night",
+            artist = "",
+            metadata = listOf(ProviderSearchMetadata(type = "creator", text = "Curator"))
+        )
+
+        val header = searchItem.collectionHeader()
+        assertEquals("Curator", header.subtitle)
+        assertNull(header.songCount)
+
+        val loadingCount = providerCollectionResolvedSongCount(
+            loadedSongCount = 0,
+            headerSongCount = header.songCount,
+            presentation = ProviderLibraryPresentation.Loading
+        )
+        assertNull(loadingCount)
+        assertEquals(
+            "Curator",
+            albumMetadataSupportingText(artist = header.subtitle, songCount = loadingCount)
+        )
+
+        val emptyCount = providerCollectionResolvedSongCount(
+            loadedSongCount = 0,
+            headerSongCount = header.songCount,
+            presentation = ProviderLibraryPresentation.Empty
+        )
+        assertEquals(0, emptyCount)
+        assertEquals(
+            "Curator · 0 首歌曲",
+            albumMetadataSupportingText(artist = header.subtitle, songCount = emptyCount)
+        )
+
+        val loadedCount = providerCollectionResolvedSongCount(
+            loadedSongCount = 24,
+            headerSongCount = header.songCount,
+            presentation = ProviderLibraryPresentation.Ready
+        )
+        assertEquals(24, loadedCount)
+        assertEquals(
+            "Curator · 24 首歌曲",
+            albumMetadataSupportingText(artist = header.subtitle, songCount = loadedCount)
+        )
+    }
+
+    @Test
+    fun dynamicRowViewportKeysMapFromVisibleSkeletonSlotsOnTheSameFrameSongsArrive() {
+        val songKeys = (0 until 20).map { index -> "provider:12:song-$index:0" }
+        // Header occupies index 0; 6 skeleton rows occupy indices 1..6 on the frame songs arrive.
+        val skeletonLayoutIndices = listOf(0, 1, 2, 3, 4, 5, 6)
+
+        val viewportKeys = providerDynamicRowViewportKeys(
+            visibleItemIndices = skeletonLayoutIndices,
+            headerItemCount = 1,
+            rowKeys = songKeys
+        )
+
+        assertEquals(songKeys.take(6), viewportKeys)
+        assertEquals(
+            songKeys.take(6),
+            pageElementStaggerKeys(newKeys = songKeys, viewportKeys = viewportKeys)
+        )
+        assertEquals(
+            emptyList<String>(),
+            providerDynamicRowViewportKeys(
+                visibleItemIndices = listOf(0),
+                headerItemCount = 1,
+                rowKeys = songKeys
+            )
+        )
     }
 
     private fun assertPresentations(

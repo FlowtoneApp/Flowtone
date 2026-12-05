@@ -1,8 +1,11 @@
 package ink.tenqui.flowtone.ui.library
 
+import android.os.SystemClock
 import android.util.Log
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -173,6 +176,79 @@ internal fun ArtistOverviewGeometryDiagnostic(
 
 internal fun logItemMotionDiagnosticEvent(message: String) {
     if (BuildConfig.DEBUG) Log.d(ItemMotionDiagnosticTag, message)
+}
+
+@Composable
+internal fun ProviderCollectionTimingDiagnostic(
+    sessionKey: String,
+    listState: LazyListState,
+    transition: PageTransitionScope,
+    presentation: ProviderLibraryPresentation,
+    songCount: Int,
+    hasHeaderArtwork: Boolean,
+    hasKnownSongCount: Boolean
+) {
+    if (!BuildConfig.DEBUG) return
+
+    val sessionStartMs = remember(sessionKey) { SystemClock.elapsedRealtime() }
+    val headerLayout by remember(listState) {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val headerItem = info.visibleItemsInfo.firstOrNull { it.index == 0 }
+            if (headerItem == null) null
+            else Triple(info.viewportSize.height, headerItem.size, info.visibleItemsInfo.count { it.index >= 1 })
+        }
+    }
+    var loggedHeaderLayout by remember(sessionKey) { mutableStateOf(false) }
+    var loggedDataState by remember(sessionKey) { mutableStateOf<ProviderLibraryPresentation?>(null) }
+    var loggedSongViewport by remember(sessionKey) { mutableStateOf(false) }
+
+    LaunchedEffect(sessionKey) {
+        Log.d(
+            ItemMotionDiagnosticTag,
+            "page=ProviderCollection event=session_enter session=$sessionKey " +
+                "elapsedMs=0 phase=${transition.phase} progress=${transition.progress.fmt()} " +
+                "presentation=$presentation initialSongs=$songCount " +
+                "hasArtwork=$hasHeaderArtwork hasKnownSongCount=$hasKnownSongCount"
+        )
+    }
+    LaunchedEffect(sessionKey, headerLayout != null) {
+        val layout = headerLayout ?: return@LaunchedEffect
+        if (loggedHeaderLayout) return@LaunchedEffect
+        loggedHeaderLayout = true
+        val elapsedMs = SystemClock.elapsedRealtime() - sessionStartMs
+        Log.d(
+            ItemMotionDiagnosticTag,
+            "page=ProviderCollection event=header_first_layout session=$sessionKey " +
+                "elapsedMs=$elapsedMs phase=${transition.phase} progress=${transition.progress.fmt()} " +
+                "viewportHeight=${layout.first}px headerHeight=${layout.second}px " +
+                "visibleBodySlots=${layout.third}"
+        )
+    }
+    LaunchedEffect(sessionKey, presentation, songCount) {
+        if (presentation == ProviderLibraryPresentation.Loading) return@LaunchedEffect
+        if (loggedDataState == presentation) return@LaunchedEffect
+        loggedDataState = presentation
+        val elapsedMs = SystemClock.elapsedRealtime() - sessionStartMs
+        Log.d(
+            ItemMotionDiagnosticTag,
+            "page=ProviderCollection event=data_ready session=$sessionKey " +
+                "elapsedMs=$elapsedMs phase=${transition.phase} progress=${transition.progress.fmt()} " +
+                "presentation=$presentation songs=$songCount"
+        )
+    }
+    LaunchedEffect(sessionKey, songCount > 0, headerLayout?.third ?: 0) {
+        val visibleSlots = headerLayout?.third ?: 0
+        if (songCount <= 0 || visibleSlots <= 0 || loggedSongViewport) return@LaunchedEffect
+        loggedSongViewport = true
+        val elapsedMs = SystemClock.elapsedRealtime() - sessionStartMs
+        Log.d(
+            ItemMotionDiagnosticTag,
+            "page=ProviderCollection event=song_viewport_ready session=$sessionKey " +
+                "elapsedMs=$elapsedMs phase=${transition.phase} progress=${transition.progress.fmt()} " +
+                "visibleSongSlots=$visibleSlots songs=$songCount"
+        )
+    }
 }
 
 private data class ItemMotionDiagnosticPresentation(

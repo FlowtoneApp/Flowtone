@@ -39,6 +39,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import coil3.memory.MemoryCache
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import ink.tenqui.flowtone.core.model.LibraryPlaylistCard
@@ -46,6 +47,7 @@ import ink.tenqui.flowtone.core.model.LikedSongsPlaylistId
 import ink.tenqui.flowtone.core.model.Song
 import ink.tenqui.flowtone.core.online.ExtensionImage
 import ink.tenqui.flowtone.data.online.ExtensionManager
+import ink.tenqui.flowtone.data.online.image.ExtensionImageKeyer
 import ink.tenqui.flowtone.ui.player.DefaultFlowCloudSpeed
 
 internal val FlowtoneContentCardShape = RoundedCornerShape(8.dp)
@@ -316,12 +318,39 @@ internal fun FlowtoneArtwork(
                 .build()
         }
     }
-    val extensionImageRequest = remember(extensionArtwork, context, fadeInExtensionArtwork) {
+    val extensionImageLoader = remember(context) {
+        ExtensionManager.get(context).extensionImageLoader
+    }
+    val extensionArtworkCacheKey = remember(extensionArtwork) {
+        extensionArtwork?.let(ExtensionImageKeyer::cacheKey)
+    }
+    val cachedExtensionImage = remember(extensionArtworkCacheKey, extensionImageLoader) {
+        extensionArtworkCacheKey?.let { cacheKey ->
+            extensionImageLoader.memoryCache?.get(MemoryCache.Key(cacheKey))?.image
+        }
+    }
+    val extensionImageRequest = remember(
+        extensionArtwork,
+        extensionArtworkCacheKey,
+        cachedExtensionImage,
+        context,
+        fadeInExtensionArtwork
+    ) {
         extensionArtwork?.let { artwork ->
+            val cacheKey = requireNotNull(extensionArtworkCacheKey)
             ImageRequest.Builder(context)
                 .data(artwork)
+                .memoryCacheKey(cacheKey)
+                .placeholderMemoryCacheKey(cacheKey)
                 .apply {
-                    if (fadeInExtensionArtwork) crossfade(FlowtoneMotion.ShortDurationMillis)
+                    cachedExtensionImage?.let { cachedImage ->
+                        placeholder(cachedImage)
+                    }
+                    if (fadeInExtensionArtwork && cachedExtensionImage == null) {
+                        crossfade(FlowtoneMotion.ShortDurationMillis)
+                    } else {
+                        crossfade(false)
+                    }
                 }
                 .build()
         }
@@ -338,16 +367,18 @@ internal fun FlowtoneArtwork(
             .background(placeholderColor),
         contentAlignment = Alignment.Center
     ) {
-        Icon(
-            imageVector = Icons.Default.MusicNote,
-            contentDescription = null,
-            tint = iconColor,
-            modifier = Modifier.size(24.dp)
-        )
+        if (cachedExtensionImage == null) {
+            Icon(
+                imageVector = Icons.Default.MusicNote,
+                contentDescription = null,
+                tint = iconColor,
+                modifier = Modifier.size(24.dp)
+            )
+        }
         extensionImageRequest?.let { request ->
             AsyncImage(
                 model = request,
-                imageLoader = ExtensionManager.get(context).extensionImageLoader,
+                imageLoader = extensionImageLoader,
                 contentDescription = "封面",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
