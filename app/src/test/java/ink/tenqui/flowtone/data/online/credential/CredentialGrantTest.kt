@@ -4,8 +4,8 @@ import ink.tenqui.flowtone.data.online.packageformat.ExtensionManifestParser
 import ink.tenqui.flowtone.data.online.packageformat.InstalledExtension
 import java.nio.file.Files
 import java.util.UUID
-import javax.crypto.SecretKey
 import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -22,12 +22,17 @@ class CredentialGrantTest {
         val sourceStore = CredentialSourceStore(root.resolve("sources")) { ids.next() }
         val secrets = CredentialSecretStore(root.resolve("secrets"), TestKeyProvider())
         val sources = CredentialSourceRepository(sourceStore, secrets, grants)
-        val first = sourceStore.create(CredentialSourceInput(CredentialType.GenericAccount, "One", realm = "example.com"))
-        val second = sourceStore.create(CredentialSourceInput(CredentialType.GenericAccount, "Two", realm = "example.com"))
+        val first = sourceStore.create(CredentialSourceInput("One", realm = "example.com"))
+        val second = sourceStore.create(CredentialSourceInput("Two", realm = "example.com"))
         val field = NamedCredentialRequestField("cookie.sid", NamedSecretType.Cookie, true, CredentialInjection.Cookie, "sid")
         val optional = NamedCredentialRequestField("oauth.token", NamedSecretType.Token, false, CredentialInjection.Bearer)
-        val request = CredentialRequestDefinition("login", CredentialType.GenericAccount, "Login", description = "Use", realm = "example.com",
-            named = NamedCredentialRequestContract("https://example.com", setOf(field, optional)))
+        val request = CredentialRequestDefinition(
+            id = "login",
+            label = "Login",
+            description = "Use",
+            realm = "example.com",
+            named = NamedCredentialRequestContract("https://example.com", setOf(field, optional))
+        )
         val base = installed()
         val installed = base.copy(descriptor = base.descriptor.copy(credentialRequests = listOf(request)))
         val snapshot = CredentialRequestContractSnapshot.from(request)!!
@@ -46,7 +51,7 @@ class CredentialGrantTest {
         repo.createOrReplace(other, "login", first.id, snapshot, other.installationInstanceId!!) { other }
         assertEquals(2, listOf(repo.evaluate(installed, "login"), repo.evaluate(other, "login")).count { it.usable })
         assertFalse(root.resolve("grants/grants.json").readText().contains("fixture-private-value"))
-        val changed = request.copy(named = request.named!!.copy(origin = "https://other.example.com"))
+        val changed = request.copy(named = request.named.copy(origin = "https://other.example.com"))
         assertEquals(CredentialGrantInvalidReason.RequestContractChanged, repo.evaluate(installed.copy(descriptor = installed.descriptor.copy(credentialRequests = listOf(changed))), "login").invalidReason)
         assertEquals(CredentialGrantInvalidReason.ExtensionInstallationChanged, repo.evaluate(installed.copy(installationInstanceId = uuid()), "login").invalidReason)
         root.resolve("secrets/${first.id}/named-v1/${field.id}~Cookie.secret").writeText("damaged")
@@ -62,7 +67,7 @@ class CredentialGrantTest {
     fun versionOneMigratesAndMixedRecordsFailClosed() {
         val root = Files.createTempDirectory("grant-migration").toFile()
         val store = CredentialGrantStore(root)
-        val old = grant()
+        val old = legacyGrant()
         store.putOrReplace(old)
         val file = root.resolve("grants.json")
         val legacy = org.json.JSONObject(file.readText())
@@ -70,8 +75,11 @@ class CredentialGrantTest {
         legacy.getJSONArray("grants").getJSONObject(0).getJSONObject("requestContract").remove("named")
         file.writeText(legacy.toString())
         assertEquals(old, CredentialGrantStore(root).find(old.extensionId, old.credentialRequestId))
-        val named = NamedCredentialRequestContract("https://example.com", setOf(NamedCredentialRequestField("oauth.token", NamedSecretType.Token, true, CredentialInjection.Bearer)))
-        val snapshot = CredentialRequestContractSnapshot(CredentialType.GenericAccount, "example.com", emptySet(), emptySet(), named)
+        val named = NamedCredentialRequestContract(
+            "https://example.com",
+            setOf(NamedCredentialRequestField("oauth.token", NamedSecretType.Token, true, CredentialInjection.Bearer))
+        )
+        val snapshot = CredentialRequestContractSnapshot("example.com", named)
         val newer = old.copy(extensionId = "extension.two", requestContract = snapshot)
         store.putOrReplace(newer)
         assertEquals(old, CredentialGrantStore(root).find(old.extensionId, old.credentialRequestId))
@@ -81,19 +89,29 @@ class CredentialGrantTest {
         assertThrows(CredentialGrantStoreException::class.java) { store.revoke(old.extensionId, old.credentialRequestId) }
         assertEquals(corrupted, file.readText())
     }
+
     @Test
     fun namedContractCannotUseOrSilentlyRemoveLegacyGrant() {
-        val store = CredentialGrantStore(Files.createTempDirectory("grant-named").toFile())
-        val old = grant()
+        val root = Files.createTempDirectory("grant-named").toFile()
+        val store = CredentialGrantStore(root)
+        val old = legacyGrant()
         store.putOrReplace(old)
-        val request = CredentialRequestDefinition("login", CredentialType.GenericAccount, "Account",
-            realm = "example.com", description = "Test", named = NamedCredentialRequestContract("https://example.com", setOf(
-                NamedCredentialRequestField("oauth.token", NamedSecretType.Token, true, CredentialInjection.Bearer)
-            )))
+        val request = CredentialRequestDefinition(
+            id = "login",
+            label = "Account",
+            realm = "example.com",
+            description = "Test",
+            named = NamedCredentialRequestContract(
+                "https://example.com",
+                setOf(NamedCredentialRequestField("oauth.token", NamedSecretType.Token, true, CredentialInjection.Bearer))
+            )
+        )
+        assertFalse(old.requestContract.isUsableContract())
         assertTrue(CredentialRequestContractSnapshot.from(request) != old.requestContract)
         assertEquals(0, store.reconcileExtension(old.extensionId, old.extensionInstanceId, listOf(request)))
         assertEquals(old, store.find(old.extensionId, "login"))
     }
+
     @Test
     fun grantStorePersistsAcrossInstancesAndIsolatesExtensionAndRequest() {
         val root = Files.createTempDirectory("credential-grants").toFile()
@@ -160,71 +178,57 @@ class CredentialGrantTest {
         val store = CredentialGrantStore(Files.createTempDirectory("grant-update").toFile())
         val unchanged = grant()
         store.putOrReplace(unchanged)
-        assertEquals(0, store.reconcileExtension(
-            unchanged.extensionId,
-            unchanged.extensionInstanceId,
-            listOf(CredentialRequestDefinition("login", CredentialType.AccountPassword, "renamed", identifiers = listOf(CredentialIdentifierType.Email)))
-        ))
+        assertEquals(
+            0,
+            store.reconcileExtension(
+                unchanged.extensionId,
+                unchanged.extensionInstanceId,
+                listOf(namedRequest("login", label = "renamed", cookieName = "sid"))
+            )
+        )
         assertEquals(1, store.grantsForExtension(unchanged.extensionId).size)
 
-        assertEquals(1, store.reconcileExtension(
-            unchanged.extensionId,
-            unchanged.extensionInstanceId,
-            listOf(CredentialRequestDefinition("login", CredentialType.AccountPassword, "changed", identifiers = listOf(CredentialIdentifierType.Phone)))
-        ))
+        assertEquals(
+            1,
+            store.reconcileExtension(
+                unchanged.extensionId,
+                unchanged.extensionInstanceId,
+                listOf(namedRequest("login", label = "changed", cookieName = "other_sid"))
+            )
+        )
         assertTrue(store.grantsForExtension(unchanged.extensionId).isEmpty())
 
         store.putOrReplace(unchanged)
         assertEquals(1, store.reconcileExtension(unchanged.extensionId, unchanged.extensionInstanceId, emptyList()))
         store.putOrReplace(unchanged)
-        assertEquals(1, store.reconcileExtension(unchanged.extensionId, uuid(), listOf(
-            CredentialRequestDefinition("login", CredentialType.AccountPassword, "same", identifiers = listOf(CredentialIdentifierType.Email))
-        )))
+        assertEquals(
+            1,
+            store.reconcileExtension(
+                unchanged.extensionId,
+                uuid(),
+                listOf(namedRequest("login", label = "same", cookieName = "sid"))
+            )
+        )
     }
 
     @Test
-    fun normalizedContractCapturesTypeRealmFieldsAndIdentityConstraints() {
-        val account = CredentialRequestContractSnapshot.from(
-            CredentialRequestDefinition(
-                "login", CredentialType.AccountPassword, "Account", identifiers = listOf(CredentialIdentifierType.Email)
-            )
+    fun normalizedContractCapturesRealmOriginAndFieldMappings() {
+        val base = CredentialRequestContractSnapshot.from(
+            namedRequest("session", label = "Session", realm = "music.example.com", cookieName = "sid")
         )!!
-        val accountLabelChanged = CredentialRequestContractSnapshot.from(
-            CredentialRequestDefinition(
-                "login", CredentialType.AccountPassword, "Renamed", identifiers = listOf(CredentialIdentifierType.Email)
-            )
+        val labelChanged = CredentialRequestContractSnapshot.from(
+            namedRequest("session", label = "Renamed", realm = "music.example.com", cookieName = "sid")
         )!!
-        assertEquals(account, accountLabelChanged)
-        assertFalse(account == CredentialRequestContractSnapshot.from(
-            CredentialRequestDefinition(
-                "login", CredentialType.AccountPassword, "Account", identifiers = listOf(CredentialIdentifierType.Phone)
-            )
-        ))
+        assertEquals(base, labelChanged)
 
-        val genericCookie = CredentialRequestContractSnapshot.from(
-            CredentialRequestDefinition(
-                "session", CredentialType.GenericAccount, "Session",
-                realm = "music.example.com",
-                genericFieldIds = listOf(CredentialFieldId.Cookie)
-            )
+        val cookieChanged = CredentialRequestContractSnapshot.from(
+            namedRequest("session", label = "Session", realm = "music.example.com", cookieName = "other")
         )!!
-        val genericPassword = CredentialRequestContractSnapshot.from(
-            CredentialRequestDefinition(
-                "session", CredentialType.GenericAccount, "Session",
-                realm = "music.example.com",
-                genericFieldIds = listOf(CredentialFieldId.Password)
-            )
+        val realmChanged = CredentialRequestContractSnapshot.from(
+            namedRequest("session", label = "Session", realm = "other.example.com", cookieName = "sid")
         )!!
-        val otherRealm = CredentialRequestContractSnapshot.from(
-            CredentialRequestDefinition(
-                "session", CredentialType.GenericAccount, "Session",
-                realm = "other.example.com",
-                genericFieldIds = listOf(CredentialFieldId.Cookie)
-            )
-        )!!
-        assertFalse(genericCookie == genericPassword)
-        assertFalse(genericCookie == otherRealm)
-        assertFalse(genericCookie == account)
+        assertFalse(base == cookieChanged)
+        assertFalse(base == realmChanged)
     }
 
     @Test
@@ -234,13 +238,7 @@ class CredentialGrantTest {
         val sourceRoot = root.resolve("files/credential-sources")
         val secretRoot = root.resolve("noBackupFilesDir/credential-secrets")
         val sourceStore = CredentialSourceStore(sourceRoot, nextId = { "cs_account-source" })
-        val source = sourceStore.create(
-            CredentialSourceInput(
-                CredentialType.AccountPassword,
-                "Test account",
-                publicFields = mapOf(CredentialFieldId.Email to "fixture@example.test")
-            )
-        )
+        val source = sourceStore.create(CredentialSourceInput("Test account", realm = "example.com"))
         val sourceRepository = CredentialSourceRepository(
             sourceStore,
             CredentialSecretStore(secretRoot, TestKeyProvider()),
@@ -268,15 +266,13 @@ class CredentialGrantTest {
         assertFalse(evaluation.sourceReady)
         assertFalse(evaluation.usable)
         assertEquals("Test account", evaluation.sourceLabel)
-        secretRoot.resolve(source.id).mkdirs()
-        secretRoot.resolve(source.id).resolve("password.secret").writeText("damaged envelope")
+        secretRoot.resolve("${source.id}/named-v1").mkdirs()
+        secretRoot.resolve("${source.id}/named-v1/cookie.sid~Cookie.secret").writeText("damaged envelope")
         val unavailableSecret = repository.evaluate(installed, "login")
         assertTrue(unavailableSecret.authorizationValid)
         assertFalse(unavailableSecret.sourceReady)
         assertEquals(CredentialGrantInvalidReason.NotGranted, repository.evaluate(installed, "new-request").invalidReason)
-        val addedRequest = CredentialRequestDefinition(
-            "added", CredentialType.AccountPassword, "Added", identifiers = listOf(CredentialIdentifierType.UserId)
-        )
+        val addedRequest = namedRequest("added", label = "Added", cookieName = "extra")
         val updatedWithNewRequest = installed.copy(
             descriptor = installed.descriptor.copy(credentialRequests = installed.descriptor.credentialRequests + addedRequest)
         )
@@ -290,7 +286,7 @@ class CredentialGrantTest {
             repository.evaluate(installed.copy(installationInstanceId = uuid()), "login").invalidReason
         )
 
-        val changedContract = installed(requestIdentifier = "phone")
+        val changedContract = installed(cookieName = "other_sid")
         assertEquals(
             CredentialGrantInvalidReason.RequestContractChanged,
             repository.evaluate(changedContract.copy(installationInstanceId = installed.installationInstanceId), "login").invalidReason
@@ -310,13 +306,7 @@ class CredentialGrantTest {
         val keys = TestKeyProvider()
         val secretStore = CredentialSecretStore(root.resolve("credential-secrets"), keys)
         val sourceRepository = CredentialSourceRepository(sourceStore, secretStore, grants)
-        val source = sourceStore.create(
-            CredentialSourceInput(
-                CredentialType.AccountPassword,
-                "Ready fixture",
-                publicFields = mapOf(CredentialFieldId.Email to "fixture@example.test")
-            )
-        )
+        val source = sourceStore.create(CredentialSourceInput("Ready fixture", realm = "example.com"))
         val repo = CredentialGrantRepository(grants, sourceRepository) { 2000L }
         val installed = installed()
         val snapshot = CredentialRequestContractSnapshot.from(installed.descriptor.credentialRequests.single())!!
@@ -324,7 +314,7 @@ class CredentialGrantTest {
         assertThrows(IllegalArgumentException::class.java) {
             repo.createOrReplace(installed, "login", source.id, snapshot, installed.installationInstanceId!!) { installed }
         }
-        secretStore.put(source.id, CredentialFieldId.Password, "unit-only-fixture")
+        sourceRepository.putNamedSecret(source.id, NamedSecretField("cookie.sid", NamedSecretType.Cookie), "unit-only-fixture")
         assertThrows(IllegalArgumentException::class.java) {
             repo.createOrReplace(
                 installed, "login", source.id, snapshot, installed.installationInstanceId!!
@@ -337,7 +327,7 @@ class CredentialGrantTest {
         assertEquals(2000L, created.createdAtEpochMillis)
         assertFalse(root.resolve("credential-grants/grants.json").readText().contains("unit-only-fixture"))
         assertThrows(IllegalArgumentException::class.java) {
-            repo.createOrReplace(installed, "login", source.id, installed(requestIdentifier = "phone").let {
+            repo.createOrReplace(installed, "login", source.id, installed(cookieName = "other_sid").let {
                 CredentialRequestContractSnapshot.from(it.descriptor.credentialRequests.single())!!
             }, installed.installationInstanceId!!) { installed }
         }
@@ -353,7 +343,7 @@ class CredentialGrantTest {
             CredentialSecretStore(root.resolve("secrets"), TestKeyProvider()),
             grantStore
         )
-        val source = sourceStore.create(CredentialSourceInput(CredentialType.AccountPassword, "Account"))
+        val source = sourceStore.create(CredentialSourceInput("Account", realm = "example.com"))
         grantStore.putOrReplace(grant(sourceId = source.id))
 
         assertTrue(sources.delete(source.id))
@@ -368,7 +358,7 @@ class CredentialGrantTest {
         grantsDirectory.mkdirs()
         grantsDirectory.resolve("grants.json").writeText("damaged")
         val sourceStore = CredentialSourceStore(root.resolve("sources"), nextId = { "cs_keep-source" })
-        val source = sourceStore.create(CredentialSourceInput(CredentialType.AccountPassword, "Keep source"))
+        val source = sourceStore.create(CredentialSourceInput("Keep source", realm = "example.com"))
         val repository = CredentialSourceRepository(
             sourceStore,
             CredentialSecretStore(root.resolve("secrets"), TestKeyProvider()),
@@ -380,8 +370,19 @@ class CredentialGrantTest {
     }
 
     @Test
-    fun authorizationGateIsOneShotAndRejectsCanceledOrStaleCallback() {
+    fun authorizationGateIsOneShotAndRejectsCanceledStaleOrLegacyCallback() {
         val gate = CredentialGrantAuthorizationGate()
+        val legacyBinding = legacyGrant().let {
+            CredentialGrantAuthorizationBinding(
+                it.extensionId,
+                it.extensionInstanceId,
+                it.credentialRequestId,
+                it.credentialSourceId,
+                it.requestContract
+            )
+        }
+        assertNull(gate.begin(legacyBinding))
+
         val binding = grant().let {
             CredentialGrantAuthorizationBinding(
                 it.extensionId,
@@ -409,25 +410,128 @@ class CredentialGrantTest {
         gate.close()
     }
 
+    @Test
+    fun accountAuthorizationSummaryDeduplicatesByExtensionAndDistinguishesStates() {
+        val root = Files.createTempDirectory("account-grant-summary").toFile()
+        val grantStore = CredentialGrantStore(root.resolve("grants"))
+        val sourceStore = CredentialSourceStore(root.resolve("sources")) { "cs_shared-account" }
+        val secretStore = CredentialSecretStore(root.resolve("secrets"), TestKeyProvider())
+        val sources = CredentialSourceRepository(sourceStore, secretStore, grantStore)
+        val account = sourceStore.create(CredentialSourceInput("共享账户", realm = "example.com"))
+        sources.putNamedSecret(account.id, NamedSecretField("cookie.sid", NamedSecretType.Cookie), "sid-value")
+        sources.putNamedSecret(account.id, NamedSecretField("oauth.token", NamedSecretType.Token), "token-value")
+
+        val reqOne = namedRequest("login", "登录会话", cookieName = "sid")
+        val reqTwo = CredentialRequestDefinition(
+            id = "api",
+            label = "接口令牌",
+            description = "访问在线接口",
+            realm = "example.com",
+            named = NamedCredentialRequestContract(
+                origin = "https://example.com",
+                fields = setOf(
+                    NamedCredentialRequestField("oauth.token", NamedSecretType.Token, true, CredentialInjection.Bearer)
+                )
+            )
+        )
+        val extOneBase = installed("extension.one")
+        val extOne = extOneBase.copy(
+            descriptor = extOneBase.descriptor.copy(credentialRequests = listOf(reqOne, reqTwo)),
+            installationInstanceId = "00000000-0000-0000-0000-000000000011"
+        )
+        val extTwoBase = installed("extension.two")
+        val extTwo = extTwoBase.copy(
+            descriptor = extTwoBase.descriptor.copy(credentialRequests = listOf(reqOne)),
+            installationInstanceId = "00000000-0000-0000-0000-000000000022"
+        )
+
+        val repo = CredentialGrantRepository(grantStore, sources) { 5000L }
+        // extension.one 对同一账户拥有 2 条请求级 Grant，extension.two 拥有 1 条 Grant。
+        repo.createOrReplace(extOne, "login", account.id, CredentialRequestContractSnapshot.from(reqOne)!!, extOne.installationInstanceId!!) { extOne }
+        repo.createOrReplace(extOne, "api", account.id, CredentialRequestContractSnapshot.from(reqTwo)!!, extOne.installationInstanceId!!) { extOne }
+        repo.createOrReplace(extTwo, "login", account.id, CredentialRequestContractSnapshot.from(reqOne)!!, extTwo.installationInstanceId!!) { extTwo }
+
+        assertEquals(3, repo.grantsForCredentialSource(account.id).size)
+        val allAuthorized = repo.evaluateForCredentialSource(account.id, listOf(extOne, extTwo))
+        assertEquals(2, allAuthorized.extensions.size)
+        assertEquals(2, allAuthorized.authorizedExtensionCount)
+        assertEquals(0, allAuthorized.invalidExtensionCount)
+        assertTrue(allAuthorized.extensions.all { it.state == AccountExtensionAuthorizationState.Authorized })
+
+        // 删除其中一个必需具名字段：extension.one 变为 CredentialUnavailable，extension.two 仍为 Authorized。
+        sources.deleteNamedSecret(account.id, NamedSecretField("oauth.token", NamedSecretType.Token))
+        val partialUnavailable = repo.evaluateForCredentialSource(account.id, listOf(extOne, extTwo))
+        assertEquals(
+            AccountExtensionAuthorizationState.CredentialUnavailable,
+            partialUnavailable.extensions.single { it.extensionId == "extension.one" }.state
+        )
+        assertEquals(
+            AccountExtensionAuthorizationState.Authorized,
+            partialUnavailable.extensions.single { it.extensionId == "extension.two" }.state
+        )
+        assertEquals(2, partialUnavailable.authorizedExtensionCount)
+
+        // 重装导致 extension.two 实例 ID 变化：extension.two 变为 AuthorizationInvalid，有效扩展数降为 1。
+        val extTwoReinstalled = extTwo.copy(installationInstanceId = uuid())
+        val afterReinstall = repo.evaluateForCredentialSources(listOf(account), listOf(extOne, extTwoReinstalled))
+            .getValue(account.id)
+        assertEquals(
+            AccountExtensionAuthorizationState.AuthorizationInvalid,
+            afterReinstall.extensions.single { it.extensionId == "extension.two" }.state
+        )
+        assertEquals(1, afterReinstall.authorizedExtensionCount)
+        assertEquals(1, afterReinstall.invalidExtensionCount)
+    }
+
+    private fun namedRequest(
+        id: String = "login",
+        label: String = "Sign in",
+        realm: String = "example.com",
+        cookieName: String = "sid"
+    ) = CredentialRequestDefinition(
+        id = id,
+        label = label,
+        description = "Use account session",
+        realm = realm,
+        named = NamedCredentialRequestContract(
+            origin = "https://$realm",
+            fields = setOf(
+                NamedCredentialRequestField("cookie.sid", NamedSecretType.Cookie, true, CredentialInjection.Cookie, cookieName)
+            )
+        )
+    )
+
     private fun grant(
         extensionId: String = "extension.one",
         requestId: String = "login",
         sourceId: String = "cs_source-one",
-        contract: CredentialRequestContractSnapshot = CredentialRequestContractSnapshot(
-            credentialType = CredentialType.AccountPassword,
-            realm = null,
-            requestedFieldIds = setOf(CredentialFieldId.Email, CredentialFieldId.Password),
-            identityConstraints = setOf(CredentialIdentifierType.Email)
-        ),
+        contract: CredentialRequestContractSnapshot = CredentialRequestContractSnapshot.from(namedRequest())!!,
         instanceId: String = InstallInstance
     ) = CredentialGrant(extensionId, instanceId, requestId, sourceId, contract, 1234L)
 
+    private fun legacyGrant() = CredentialGrant(
+        extensionId = "extension.one",
+        extensionInstanceId = InstallInstance,
+        credentialRequestId = "login",
+        credentialSourceId = "cs_source-one",
+        requestContract = CredentialRequestContractSnapshot(
+            realm = null,
+            named = null,
+            legacyFixed = LegacyFixedGrantContract(
+                credentialType = "account_password",
+                requestedFieldIds = setOf("email", "password"),
+                identityConstraints = setOf("email")
+            )
+        ),
+        createdAtEpochMillis = 1234L
+    )
+
     private fun installed(
         extensionId: String = "extension.one",
-        requestIdentifier: String = "email"
+        cookieName: String = "sid"
     ): InstalledExtension {
         val descriptor = ExtensionManifestParser.parseNormalized(
-            """{"formatVersion":2,"id":"$extensionId","name":"Test extension","version":"1","author":"Test","entry":"main.js","capabilities":["artist.avatar.lookup"],"credentialRequests":[{"id":"login","type":"account_password","label":"Sign in","identifiers":["$requestIdentifier"]}]}"""
+            """{"formatVersion":2,"id":"$extensionId","name":"Test extension","version":"1","author":"Test","entry":"main.js","capabilities":["artist.avatar.lookup"],"credentialRequests":[{"id":"login","type":"generic_account","label":"Sign in","realm":"example.com","description":"Use account session","origin":"https://example.com","namedFields":[{"id":"cookie.sid","type":"cookie","required":true,"injection":"cookie","cookieName":"$cookieName"}]}]}"""
         )
         return InstalledExtension(descriptor, Files.createTempDirectory("installed-extension").toFile(), false, InstallInstance)
     }

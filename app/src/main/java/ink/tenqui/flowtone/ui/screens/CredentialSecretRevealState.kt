@@ -3,14 +3,13 @@ package ink.tenqui.flowtone.ui.screens
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import ink.tenqui.flowtone.data.online.credential.CredentialFieldId
 import ink.tenqui.flowtone.data.online.credential.CredentialSecretFailure
 import ink.tenqui.flowtone.data.online.credential.CredentialSecretReadResult
 import kotlinx.coroutines.CancellationException
 
 /** 仅在当前编辑页存活的主动查看状态；隐藏时使未完成的读取结果失效。 */
 internal class CredentialSecretRevealState {
-    var field by mutableStateOf<CredentialFieldId?>(null)
+    var field by mutableStateOf<String?>(null)
         private set
     var result by mutableStateOf<CredentialSecretReadResult?>(null)
         private set
@@ -21,8 +20,8 @@ internal class CredentialSecretRevealState {
     private var closed = false
 
     suspend fun reveal(
-        fieldId: CredentialFieldId,
-        read: suspend (CredentialFieldId) -> CredentialSecretReadResult
+        fieldId: String,
+        read: suspend (String) -> CredentialSecretReadResult
     ) {
         if (closed) return
         val request = ++generation

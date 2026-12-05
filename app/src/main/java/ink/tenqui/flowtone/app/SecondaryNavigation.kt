@@ -165,6 +165,26 @@ internal sealed interface SecondaryDestination {
         override val page: SecondaryPage = SecondaryPage.CredentialSources
     }
 
+    class CredentialPlatformLogin(
+        val realm: String,
+        val fallbackPlatformName: String
+    ) : SecondaryDestination {
+        override val page: SecondaryPage = SecondaryPage.CredentialPlatformLogin
+
+        override fun equals(other: Any?): Boolean =
+            other is CredentialPlatformLogin && realm == other.realm
+
+        override fun hashCode(): Int = realm.hashCode()
+
+        override fun toString(): String = "CredentialPlatformLogin(realm=$realm)"
+    }
+
+    data class CredentialAccountDetail(
+        val sourceId: String
+    ) : SecondaryDestination {
+        override val page: SecondaryPage = SecondaryPage.CredentialAccountDetail
+    }
+
     data class CredentialSourceEdit(
         val sourceId: String?
     ) : SecondaryDestination {
@@ -400,10 +420,10 @@ internal fun secondaryDestinationBreadcrumbs(
         is SecondaryDestination.ProviderLikedSongsDetail -> listOf(ProviderLikedSongs.Title)
         is SecondaryDestination.Standard -> nestedSegments
         SecondaryDestination.ExtensionInstall -> emptyList()
-        SecondaryDestination.CredentialSources -> listOf("凭据")
-        is SecondaryDestination.CredentialSourceEdit -> listOf(
-            if (current.sourceId == null) "添加凭据" else "编辑凭据"
-        )
+        SecondaryDestination.CredentialSources -> listOf(SecondaryPage.CredentialSources.title)
+        is SecondaryDestination.CredentialPlatformLogin -> listOf(current.fallbackPlatformName)
+        is SecondaryDestination.CredentialAccountDetail -> listOf(SecondaryPage.CredentialAccountDetail.title)
+        is SecondaryDestination.CredentialSourceEdit -> listOf(SecondaryPage.CredentialSourceEdit.title)
         is SecondaryDestination.ExtensionSettings -> listOf(current.installed.manifest.name)
         is SecondaryDestination.ExtensionConfiguration ->
             listOf(current.installed.manifest.name, SecondaryPage.ExtensionConfiguration.title)
@@ -421,8 +441,9 @@ internal fun secondaryDestinationBreadcrumbs(
 internal fun secondaryStackBreadcrumbs(
     entries: List<SecondaryStackEntry>,
     settingsPathSegments: List<String>
-): List<String> =
-    entries.flatMap { entry ->
+): List<String> {
+    val hasExtensionSettings = entries.any { it.destination is SecondaryDestination.ExtensionSettings }
+    return entries.flatMap { entry ->
         when (val destination = entry.destination) {
             is SecondaryDestination.Standard -> when (destination.page) {
                 SecondaryPage.Settings -> listOf(destination.page.title) + settingsPathSegments
@@ -430,18 +451,21 @@ internal fun secondaryStackBreadcrumbs(
                 else -> emptyList()
             }
             is SecondaryDestination.CredentialSources -> listOf(destination.page.title)
-            is SecondaryDestination.CredentialSourceEdit -> listOf(
-                if (destination.sourceId == null) "添加凭据" else "编辑凭据"
-            )
+            is SecondaryDestination.CredentialPlatformLogin -> listOf(destination.fallbackPlatformName)
+            is SecondaryDestination.CredentialAccountDetail -> listOf(destination.page.title)
+            is SecondaryDestination.CredentialSourceEdit -> listOf(destination.page.title)
             is SecondaryDestination.ExtensionSettings -> listOf(destination.installed.manifest.name)
             is SecondaryDestination.ExtensionConfiguration ->
                 listOf(SecondaryPage.ExtensionConfiguration.title)
             is SecondaryDestination.ExtensionNetworkAccess -> listOf("网络详情")
-            is SecondaryDestination.ExtensionCredentialGrants -> listOf("凭据授权")
+            is SecondaryDestination.ExtensionCredentialGrants ->
+                if (hasExtensionSettings) listOf("凭据授权")
+                else listOf(destination.installed.manifest.name, "凭据授权")
             is SecondaryDestination.ExtensionCredentialSourcePicker -> listOf("选择凭据")
             else -> emptyList()
         }
     }
+}
 
 /** Online settings and their detail pages keep their full secondary-stack ancestry. */
 internal fun List<SecondaryStackEntry>.usesOnlineSettingsBreadcrumbs(): Boolean {
@@ -452,16 +476,21 @@ internal fun List<SecondaryStackEntry>.usesOnlineSettingsBreadcrumbs(): Boolean 
     val hasExtensionSettings = any { entry ->
         entry.destination is SecondaryDestination.ExtensionSettings
     }
+    val hasCredentialSources = any { entry ->
+        entry.destination == SecondaryDestination.CredentialSources
+    }
     return when (current) {
         SecondaryDestination.CredentialSources -> hasSettingsEntry || hasExtensionSettings
+        is SecondaryDestination.CredentialPlatformLogin,
+        is SecondaryDestination.CredentialAccountDetail,
         is SecondaryDestination.CredentialSourceEdit ->
-            (hasSettingsEntry || hasExtensionSettings) &&
-                any { it.destination == SecondaryDestination.CredentialSources }
+            (hasSettingsEntry || hasExtensionSettings) && hasCredentialSources
         is SecondaryDestination.ExtensionSettings,
         is SecondaryDestination.ExtensionConfiguration,
-        is SecondaryDestination.ExtensionNetworkAccess,
+        is SecondaryDestination.ExtensionNetworkAccess -> hasExtensionSettings
         is SecondaryDestination.ExtensionCredentialGrants,
-        is SecondaryDestination.ExtensionCredentialSourcePicker -> hasExtensionSettings
+        is SecondaryDestination.ExtensionCredentialSourcePicker ->
+            hasExtensionSettings || ((hasSettingsEntry || hasExtensionSettings) && hasCredentialSources)
         else -> false
     }
 }

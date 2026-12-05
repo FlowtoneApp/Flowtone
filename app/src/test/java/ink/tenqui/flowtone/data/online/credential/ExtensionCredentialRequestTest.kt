@@ -1,148 +1,115 @@
 package ink.tenqui.flowtone.data.online.credential
 
+import ink.tenqui.flowtone.data.online.ExtensionRequirementLevel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ExtensionCredentialRequestTest {
     @Test
-    fun v1CredentialTypesAndWebDavContractAreHostDefined() {
-        assertEquals(
-            listOf(
-                CredentialType.WebDav,
-                CredentialType.AccountPassword,
-                CredentialType.GenericAccount
-            ),
-            CredentialType.entries
+    fun namedGenericAccountContractNormalizesRealmAndValidatesMappings() {
+        val request = request(
+            id = "session",
+            realm = "music.163.com",
+            required = true
         )
-        assertEquals("webdav", CredentialType.WebDav.value)
-        val contract = CredentialRequestDefinition("webdav", CredentialType.WebDav, "WebDAV").contract
-        assertEquals(
-            listOf(CredentialFieldId.Endpoint, CredentialFieldId.Username, CredentialFieldId.Password),
-            contract.fields.map { it.id }
-        )
-        assertEquals(contract.fields.map { it.id }.toSet(), contract.requiredFieldIds)
-        assertEquals(0, contract.minimumIdentifierCount)
-        assertTrue(CredentialFieldDefinitions.Password.isSensitive)
+
+        assertTrue(CredentialRequestValidator.validate(listOf(request)).isEmpty())
+        assertEquals("music.163.com", request.contract.realm)
+        assertEquals(ExtensionRequirementLevel.RuntimeRequired, request.effectiveRequirement)
+        assertEquals(CredentialRequestIdentity("session"), request.identity)
     }
 
     @Test
     fun duplicateRequestIdsAreRejected() {
         val requests = listOf(
-            CredentialRequestDefinition("account", CredentialType.WebDav, "主账号"),
-            CredentialRequestDefinition("account", CredentialType.WebDav, "备用账号")
+            request(id = "account", label = "主账号"),
+            request(id = "account", label = "备用账号")
         )
 
         assertTrue(CredentialRequestValidator.validate(requests).any { it.reason.contains("重复") })
     }
 
     @Test
-    fun accountPasswordAcceptsHostDefinedIdentifierCombinations() {
-        val requests = listOf(
-            CredentialRequestDefinition(
-                "username", CredentialType.AccountPassword, "Account",
-                identifiers = listOf(CredentialIdentifierType.Username)
-            ),
-            CredentialRequestDefinition(
-                "email", CredentialType.AccountPassword, "Account",
-                identifiers = listOf(CredentialIdentifierType.Username, CredentialIdentifierType.Email)
-            ),
-            CredentialRequestDefinition(
-                "phone", CredentialType.AccountPassword, "Account",
-                identifiers = listOf(CredentialIdentifierType.Phone, CredentialIdentifierType.UserId)
+    fun rejectsBlankDescriptionInvalidRealmInvalidOriginAndBrokenFieldMappings() {
+        val blankDescription = request(id = "blankDesc", description = "  ")
+        val invalidRealm = request(id = "badRealm", realm = "music.163.com/path")
+        val invalidOrigin = request(
+            id = "badOrigin",
+            named = NamedCredentialRequestContract(
+                origin = "http://music.163.com",
+                fields = defaultFields()
+            )
+        )
+        val duplicateBearer = request(
+            id = "dupBearer",
+            named = NamedCredentialRequestContract(
+                origin = "https://music.163.com",
+                fields = setOf(
+                    NamedCredentialRequestField("oauth.one", NamedSecretType.Token, true, CredentialInjection.Bearer),
+                    NamedCredentialRequestField("oauth.two", NamedSecretType.Token, false, CredentialInjection.Bearer)
+                )
+            )
+        )
+        val invalidCookie = request(
+            id = "badCookie",
+            named = NamedCredentialRequestContract(
+                origin = "https://music.163.com",
+                fields = setOf(
+                    NamedCredentialRequestField("cookie.sid", NamedSecretType.Token, true, CredentialInjection.Cookie, "sid")
+                )
             )
         )
 
-        assertTrue(CredentialRequestValidator.validate(requests).isEmpty())
-        assertEquals(1, requests.first().contract.minimumIdentifierCount)
-    }
-
-    @Test
-    fun accountPasswordRequiresNonRepeatedIdentifiers() {
-        val empty = CredentialRequestDefinition("empty", CredentialType.AccountPassword, "Account")
-        val duplicate = CredentialRequestDefinition(
-            "duplicate", CredentialType.AccountPassword, "Account",
-            identifiers = listOf(CredentialIdentifierType.Email, CredentialIdentifierType.Email)
+        val violations = CredentialRequestValidator.validate(
+            listOf(blankDescription, invalidRealm, invalidOrigin, duplicateBearer, invalidCookie)
         )
 
-        val violations = CredentialRequestValidator.validate(listOf(empty, duplicate))
-
-        assertTrue(violations.any { it.path == "credentialRequests[0].identifiers" })
-        assertTrue(violations.any { it.path == "credentialRequests[1].identifiers" })
-    }
-
-    @Test
-    fun hostFieldsHaveStableUniqueIdsAndGenericAccountSensitivity() {
-        val fields = CredentialFieldDefinitions.all
-
-        assertEquals(fields.size, fields.map { it.id.value }.toSet().size)
-        assertTrue(fields.all { it.label.isNotBlank() })
-        assertTrue(!CredentialFieldDefinitions.Account.isSensitive)
-        assertTrue(CredentialFieldDefinitions.Password.isSensitive)
-        assertTrue(CredentialFieldDefinitions.Cookie.isSensitive)
-        assertTrue(
-            fields.filterNot {
-                it.id == CredentialFieldId.Password || it.id == CredentialFieldId.Cookie
-            }.none { it.isSensitive }
-        )
-    }
-
-    @Test
-    fun genericAccountUsesOnlyItsHostDefinedFields() {
-        val request = CredentialRequestDefinition(
-            id = "account",
-            credentialType = CredentialType.GenericAccount,
-            label = "Account",
-            realm = "music.163.com",
-            genericFieldIds = listOf(
-                CredentialFieldId.Cookie,
-                CredentialFieldId.Account,
-                CredentialFieldId.Password
-            )
-        )
-
-        assertTrue(CredentialRequestValidator.validate(listOf(request)).isEmpty())
-        assertEquals("通用账户凭证", CredentialType.GenericAccount.label)
-        assertEquals(
-            listOf(CredentialFieldId.Account, CredentialFieldId.Password, CredentialFieldId.Cookie),
-            request.contract.fields.map { it.id }
-        )
-    }
-
-    @Test
-    fun genericAccountRejectsInvalidRealmAndFields() {
-        val invalidRequests = listOf(
-            CredentialRequestDefinition(
-                "missingRealm", CredentialType.GenericAccount, "Account",
-                genericFieldIds = listOf(CredentialFieldId.Account)
-            ),
-            CredentialRequestDefinition(
-                "pathRealm", CredentialType.GenericAccount, "Account",
-                realm = "music.163.com/path",
-                genericFieldIds = listOf(CredentialFieldId.Account)
-            ),
-            CredentialRequestDefinition(
-                "emptyFields", CredentialType.GenericAccount, "Account",
-                realm = "music.163.com"
-            ),
-            CredentialRequestDefinition(
-                "duplicateFields", CredentialType.GenericAccount, "Account",
-                realm = "music.163.com",
-                genericFieldIds = listOf(CredentialFieldId.Account, CredentialFieldId.Account)
-            ),
-            CredentialRequestDefinition(
-                "foreignField", CredentialType.GenericAccount, "Account",
-                realm = "music.163.com",
-                genericFieldIds = listOf(CredentialFieldId.Username)
-            )
-        )
-
-        val violations = CredentialRequestValidator.validate(invalidRequests)
-
-        assertTrue(violations.any { it.path == "credentialRequests[0].realm" })
+        assertTrue(violations.any { it.path == "credentialRequests[0].description" })
         assertTrue(violations.any { it.path == "credentialRequests[1].realm" })
-        assertTrue(violations.any { it.path == "credentialRequests[2].fields" })
-        assertTrue(violations.any { it.path == "credentialRequests[3].fields" })
-        assertTrue(violations.any { it.path == "credentialRequests[4].fields" })
+        assertTrue(violations.any { it.path == "credentialRequests[2].origin" })
+        assertTrue(violations.any { it.path == "credentialRequests[3].namedFields" })
+        assertTrue(violations.any { it.path == "credentialRequests[4].namedFields" })
     }
+
+    @Test
+    fun credentialAtLeastOneGroupsValidateReferencesAndUniqueness() {
+        val requests = listOf(request(id = "one"), request(id = "two"))
+        assertTrue(
+            CredentialRequestValidator.validate(
+                requests,
+                listOf(CredentialAtLeastOneGroup(listOf("one", "two")))
+            ).isEmpty()
+        )
+        assertTrue(
+            CredentialRequestValidator.validate(
+                requests,
+                listOf(CredentialAtLeastOneGroup(listOf("one", "missing")))
+            ).any { it.path == "credentialAtLeastOne[0].requests[1]" }
+        )
+    }
+
+    private fun defaultFields() = setOf(
+        NamedCredentialRequestField("cookie.music_u", NamedSecretType.Cookie, true, CredentialInjection.Cookie, "MUSIC_U"),
+        NamedCredentialRequestField("oauth.access_token", NamedSecretType.Token, false, CredentialInjection.Bearer)
+    )
+
+    private fun request(
+        id: String,
+        label: String = "Account",
+        realm: String = "music.163.com",
+        description: String = "访问用户歌单与喜欢状态",
+        required: Boolean = false,
+        named: NamedCredentialRequestContract = NamedCredentialRequestContract(
+            origin = "https://music.163.com",
+            fields = defaultFields()
+        )
+    ) = CredentialRequestDefinition(
+        id = id,
+        label = label,
+        required = required,
+        description = description,
+        realm = realm,
+        named = named
+    )
 }

@@ -127,6 +127,8 @@ internal fun FlowtoneTopBar(
         }
         SecondaryPage.Artist -> listOf(SecondaryPage.Artist.title) + additionalPathSegments
         SecondaryPage.CredentialSources,
+        SecondaryPage.CredentialPlatformLogin,
+        SecondaryPage.CredentialAccountDetail,
         SecondaryPage.CredentialSourceEdit -> additionalPathSegments
         SecondaryPage.ExtensionSettings,
         SecondaryPage.ExtensionConfiguration -> additionalPathSegments

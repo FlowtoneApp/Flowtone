@@ -13,8 +13,13 @@ import org.json.JSONObject
 class CredentialGrantStore(private val directory: File) {
     private val lock = lockFor(directory)
 
+    fun allGrants(): List<CredentialGrant> = synchronized(lock) { readRecords() }
+
     fun grantsForExtension(extensionId: String): List<CredentialGrant> =
         synchronized(lock) { readRecords().filter { it.extensionId == extensionId } }
+
+    fun grantsForCredentialSource(sourceId: String): List<CredentialGrant> =
+        synchronized(lock) { readRecords().filter { it.credentialSourceId == sourceId } }
 
     fun find(extensionId: String, requestId: String): CredentialGrant? =
         synchronized(lock) {
@@ -110,35 +115,44 @@ class CredentialGrantStore(private val directory: File) {
         require(json.keys().asSequence().toSet() == GrantKeys)
         val contractJson = json.getJSONObject("requestContract")
         require(contractJson.keys().asSequence().toSet() == if (version == 1) ContractKeys else ContractKeys + "named")
+        val credentialType = contractJson.getString("credentialType")
+        require(credentialType in KnownCredentialTypes)
         val fieldsJson = contractJson.getJSONArray("requestedFieldIds")
         val fields = buildSet {
             repeat(fieldsJson.length()) { index ->
-                val field = CredentialFieldId.fromValue(fieldsJson.getString(index))
-                    ?: throw IllegalArgumentException()
-                require(add(field))
+                val field = fieldsJson.getString(index)
+                require(field in LegacyFieldNames && add(field))
             }
         }
         val identitiesJson = contractJson.getJSONArray("identityConstraints")
         val identities = buildSet {
             repeat(identitiesJson.length()) { index ->
-                val identity = CredentialIdentifierType.fromValue(identitiesJson.getString(index))
-                    ?: throw IllegalArgumentException()
-                require(add(identity))
+                val identity = identitiesJson.getString(index)
+                require(identity in LegacyIdentityNames && add(identity))
             }
+        }
+        val realm = if (contractJson.isNull("realm")) null else contractJson.getString("realm")
+        val named = if (version == 1 || contractJson.isNull("named")) null else parseNamed(contractJson.getJSONObject("named"))
+        val snapshot = if (named != null) {
+            require(credentialType == GenericAccountType && fields.isEmpty() && identities.isEmpty())
+            CredentialRequestContractSnapshot(realm = realm, named = named)
+        } else {
+            CredentialRequestContractSnapshot(
+                realm = realm,
+                named = null,
+                legacyFixed = LegacyFixedGrantContract(
+                    credentialType = credentialType,
+                    requestedFieldIds = fields,
+                    identityConstraints = identities
+                )
+            )
         }
         return CredentialGrant(
             extensionId = json.getString("extensionId"),
             extensionInstanceId = json.getString("extensionInstanceId"),
             credentialRequestId = json.getString("credentialRequestId"),
             credentialSourceId = json.getString("credentialSourceId"),
-            requestContract = CredentialRequestContractSnapshot(
-                credentialType = CredentialType.fromValue(contractJson.getString("credentialType"))
-                    ?: throw IllegalArgumentException(),
-                realm = if (contractJson.isNull("realm")) null else contractJson.getString("realm"),
-                requestedFieldIds = fields,
-                identityConstraints = identities,
-                named = if (version == 1 || contractJson.isNull("named")) null else parseNamed(contractJson.getJSONObject("named"))
-            ),
+            requestContract = snapshot,
             createdAtEpochMillis = json.getLong("createdAtEpochMillis")
         )
     }
@@ -187,14 +201,15 @@ class CredentialGrantStore(private val directory: File) {
     private fun serialize(records: List<CredentialGrant>): String {
         val grants = JSONArray()
         records.forEach { grant ->
+            val legacy = grant.requestContract.legacyFixed
             val fields = JSONArray().also { array ->
-                grant.requestContract.requestedFieldIds.sortedBy { it.value }.forEach { array.put(it.value) }
+                legacy?.requestedFieldIds?.sorted()?.forEach(array::put)
             }
             val identities = JSONArray().also { array ->
-                grant.requestContract.identityConstraints.sortedBy { it.value }.forEach { array.put(it.value) }
+                legacy?.identityConstraints?.sorted()?.forEach(array::put)
             }
             val contract = JSONObject()
-                .put("credentialType", grant.requestContract.credentialType.value)
+                .put("credentialType", legacy?.credentialType ?: GenericAccountType)
                 .put("realm", grant.requestContract.realm ?: JSONObject.NULL)
                 .put("requestedFieldIds", fields)
                 .put("identityConstraints", identities)
@@ -234,6 +249,12 @@ class CredentialGrantStore(private val directory: File) {
 
     companion object {
         private const val FormatVersion = 2
+        private const val GenericAccountType = "generic_account"
+        private val KnownCredentialTypes = setOf(GenericAccountType, "webdav", "account_password")
+        private val LegacyFieldNames = setOf(
+            "endpoint", "account", "username", "userId", "email", "phone", "password", "cookie"
+        )
+        private val LegacyIdentityNames = setOf("username", "user_id", "email", "phone")
         private val ExtensionId = Regex("[a-zA-Z0-9._-]{1,128}")
         private val RequestId = Regex("[a-zA-Z][a-zA-Z0-9._-]{0,63}")
         private val SourceId = Regex("cs_[a-zA-Z0-9-]{8,128}")

@@ -6,15 +6,15 @@ import ink.tenqui.flowtone.data.online.capability.SummaryCapabilityId
 import ink.tenqui.flowtone.data.online.capability.SummaryCapabilityStatus
 import ink.tenqui.flowtone.data.online.configuration.ConfigurationFieldType
 import ink.tenqui.flowtone.data.online.configuration.ConfigurationValue
-import ink.tenqui.flowtone.data.online.credential.CredentialFieldId
-import ink.tenqui.flowtone.data.online.credential.CredentialIdentifierType
-import ink.tenqui.flowtone.data.online.credential.CredentialType
+import ink.tenqui.flowtone.data.online.credential.CredentialInjection
+import ink.tenqui.flowtone.data.online.credential.NamedSecretType
 import ink.tenqui.flowtone.data.online.permission.NetworkHostScope
 import ink.tenqui.flowtone.data.online.permission.NetworkSecurity
+import java.nio.file.Files
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
-import org.junit.Assert.assertNull
 import org.junit.Test
 
 class ExtensionManifestV2ParserTest {
@@ -74,7 +74,8 @@ class ExtensionManifestV2ParserTest {
             descriptor.configurationSchema.fields[3].defaultValue
         )
         assertEquals(1, descriptor.configurationSchema.actions.size)
-        assertEquals(CredentialType.WebDav, descriptor.credentialRequests.single().credentialType)
+        assertEquals("music.example.com", descriptor.credentialRequests.single().contract.realm)
+        assertEquals("https://api.example.com", descriptor.credentialRequests.single().named.origin)
         assertEquals(3, descriptor.networkPermissions.size)
         assertTrue(descriptor.networkPermissions.any { it.security == NetworkSecurity.Insecure })
         assertTrue(descriptor.networkPermissions.any { it.hostScope == NetworkHostScope.SubdomainsOnly })
@@ -168,47 +169,14 @@ class ExtensionManifestV2ParserTest {
     }
 
     @Test
-    fun unknownCredentialTypeIsRejectedInsteadOfSilentlyIgnored() {
-        assertThrows(IllegalArgumentException::class.java) {
-            ExtensionManifestParser.parseNormalized(
-                v2Manifest(
-                    credentialRequests = """
-                        [{"id":"future","type":"oauth2","label":"未来凭证","required":true}]
-                    """.trimIndent()
-                )
-            )
-        }
-    }
-
-    @Test
-    fun accountPasswordParsesOnlyHostDefinedIdentifiers() {
-        val descriptor = ExtensionManifestParser.parseNormalized(
-            v2Manifest(
-                credentialRequests = """
-                    [{"id":"account","type":"account_password","label":"Account",
-                      "identifiers":["username","email"]}]
-                """.trimIndent()
-            )
-        )
-        val request = descriptor.credentialRequests.single()
-
-        assertEquals(CredentialType.AccountPassword, request.credentialType)
-        assertEquals(
-            listOf(CredentialIdentifierType.Username, CredentialIdentifierType.Email),
-            request.identifiers
-        )
-        assertEquals(
-            listOf(CredentialFieldId.Username, CredentialFieldId.Email, CredentialFieldId.Password),
-            request.contract.fields.map { it.id }
-        )
-    }
-
-    @Test
-    fun accountPasswordRejectsMissingDuplicateAndUnknownIdentifiers() {
+    fun legacyFixedAndUnknownCredentialDeclarationsAreRejectedInsteadOfAccepted() {
         listOf(
-            """[{"id":"account","type":"account_password","label":"Account","identifiers":[]}]""",
-            """[{"id":"account","type":"account_password","label":"Account","identifiers":["email","email"]}]""",
-            """[{"id":"account","type":"account_password","label":"Account","identifiers":["login_name"]}]"""
+            """[{"id":"future","type":"oauth2","label":"未来凭证","required":true}]""",
+            """[{"id":"webdav","type":"webdav","label":"WebDAV","required":false}]""",
+            """[{"id":"account","type":"account_password","label":"Account","identifiers":["username","email"]}]""",
+            """[{"id":"generic","type":"generic_account","realm":"music.163.com","label":"网易云账户","fields":["account","cookie"]}]""",
+            """[{"id":"hybrid","type":"generic_account","realm":"music.163.com","label":"混合","description":"desc","origin":"https://music.163.com","fields":["cookie"],"namedFields":[{"id":"cookie.sid","type":"cookie","required":true,"injection":"cookie","cookieName":"sid"}]}]""",
+            """[{"id":"ident","type":"generic_account","realm":"music.163.com","label":"标识","description":"desc","origin":"https://music.163.com","identifiers":["email"],"namedFields":[{"id":"cookie.sid","type":"cookie","required":true,"injection":"cookie","cookieName":"sid"}]}]"""
         ).forEach { credentialRequests ->
             assertThrows(IllegalArgumentException::class.java) {
                 ExtensionManifestParser.parseNormalized(v2Manifest(credentialRequests = credentialRequests))
@@ -217,61 +185,45 @@ class ExtensionManifestV2ParserTest {
     }
 
     @Test
-    fun webDavRejectsManifestIdentifiers() {
-        assertThrows(IllegalArgumentException::class.java) {
-            ExtensionManifestParser.parseNormalized(
-                v2Manifest(
-                    credentialRequests = """
-                        [{"id":"webdav","type":"webdav","label":"WebDAV",
-                          "identifiers":["username"]}]
-                    """.trimIndent()
-                )
-            )
-        }
-    }
-
-    @Test
-    fun genericAccountParsesCanonicalRealmAndHostOrderedFields() {
+    fun namedGenericAccountParsesCanonicalRealmOriginAndFields() {
         val descriptor = ExtensionManifestParser.parseNormalized(
             v2Manifest(
                 credentialRequests = """
                     [
-                      {"id":"account","type":"generic_account","realm":" MUSIC.163.COM ",
-                       "label":"网易云账户","fields":["cookie","account"]},
-                      {"id":"cookie","type":"generic_account","realm":"soundcloud.com",
-                       "label":"SoundCloud","fields":["cookie"]},
-                      {"id":"all","type":"generic_account","realm":"example.com",
-                       "label":"Example","fields":["account","password","cookie"]}
+                      {
+                        "id":"account",
+                        "type":"generic_account",
+                        "realm":" MUSIC.163.COM ",
+                        "label":"网易云账户",
+                        "description":"读取用户收藏与歌单",
+                        "origin":"https://MUSIC.163.COM:443",
+                        "namedFields":[
+                          {"id":"cookie.music_u","type":"cookie","required":true,"injection":"cookie","cookieName":"MUSIC_U"},
+                          {"id":"oauth.access_token","type":"token","required":false,"injection":"bearer"}
+                        ]
+                      }
                     ]
                 """.trimIndent()
             )
         )
 
-        val account = descriptor.credentialRequests.first()
-        assertEquals(CredentialType.GenericAccount, account.credentialType)
+        val account = descriptor.credentialRequests.single()
         assertEquals("music.163.com", account.realm)
-        assertEquals(
-            listOf(CredentialFieldId.Account, CredentialFieldId.Cookie),
-            account.genericFieldIds
-        )
-        assertEquals(
-            listOf(CredentialFieldId.Account, CredentialFieldId.Password, CredentialFieldId.Cookie),
-            descriptor.credentialRequests.last().genericFieldIds
-        )
+        assertEquals("https://music.163.com", account.named.origin)
+        assertEquals(2, account.named.fields.size)
+        assertTrue(account.named.fields.any { it.id == "cookie.music_u" && it.type == NamedSecretType.Cookie && it.injection == CredentialInjection.Cookie })
+        assertTrue(account.named.fields.any { it.id == "oauth.access_token" && it.type == NamedSecretType.Token && it.injection == CredentialInjection.Bearer })
     }
 
     @Test
-    fun genericAccountRejectsMissingInvalidAndUnsupportedContractInputs() {
+    fun namedGenericAccountRejectsMissingInvalidAndUnsupportedContractInputs() {
         listOf(
-            """[{"id":"account","type":"generic_account","label":"Account","fields":["account"]}]""",
-            """[{"id":"account","type":"generic_account","realm":" ","label":"Account","fields":["account"]}]""",
-            """[{"id":"account","type":"generic_account","realm":"https://music.163.com","label":"Account","fields":["account"]}]""",
-            """[{"id":"account","type":"generic_account","realm":"music.163.com/path","label":"Account","fields":["account"]}]""",
-            """[{"id":"account","type":"generic_account","realm":"music.163.com","label":"Account"}]""",
-            """[{"id":"account","type":"generic_account","realm":"music.163.com","label":"Account","fields":[]}]""",
-            """[{"id":"account","type":"generic_account","realm":"music.163.com","label":"Account","fields":["account","account"]}]""",
-            """[{"id":"account","type":"generic_account","realm":"music.163.com","label":"Account","fields":["login_name"]}]""",
-            """[{"id":"account","type":"generic_account","realm":"music.163.com","label":"Account","fields":["username"]}]"""
+            """[{"id":"account","type":"generic_account","label":"Account","description":"desc","origin":"https://music.163.com","namedFields":[{"id":"cookie.sid","type":"cookie","required":true,"injection":"cookie","cookieName":"sid"}]}]""",
+            """[{"id":"account","type":"generic_account","realm":" ","label":"Account","description":"desc","origin":"https://music.163.com","namedFields":[{"id":"cookie.sid","type":"cookie","required":true,"injection":"cookie","cookieName":"sid"}]}]""",
+            """[{"id":"account","type":"generic_account","realm":"https://music.163.com","label":"Account","description":"desc","origin":"https://music.163.com","namedFields":[{"id":"cookie.sid","type":"cookie","required":true,"injection":"cookie","cookieName":"sid"}]}]""",
+            """[{"id":"account","type":"generic_account","realm":"music.163.com/path","label":"Account","description":"desc","origin":"https://music.163.com","namedFields":[{"id":"cookie.sid","type":"cookie","required":true,"injection":"cookie","cookieName":"sid"}]}]""",
+            """[{"id":"account","type":"generic_account","realm":"music.163.com","label":"Account","description":"","origin":"https://music.163.com","namedFields":[{"id":"cookie.sid","type":"cookie","required":true,"injection":"cookie","cookieName":"sid"}]}]""",
+            """[{"id":"account","type":"generic_account","realm":"music.163.com","label":"Account","description":"desc","origin":"https://music.163.com","namedFields":[]}]"""
         ).forEach { credentialRequests ->
             assertThrows(IllegalArgumentException::class.java) {
                 ExtensionManifestParser.parseNormalized(v2Manifest(credentialRequests = credentialRequests))
@@ -280,16 +232,25 @@ class ExtensionManifestV2ParserTest {
     }
 
     @Test
-    fun fixedCredentialTypesRejectGenericAccountProperties() {
-        listOf(
-            """[{"id":"webdav","type":"webdav","realm":"music.163.com","label":"WebDAV"}]""",
-            """[{"id":"webdav","type":"webdav","label":"WebDAV","fields":["account"]}]""",
-            """[{"id":"account","type":"account_password","realm":"music.163.com","label":"Account","identifiers":["username"]}]""",
-            """[{"id":"account","type":"account_password","label":"Account","identifiers":["username"],"fields":["account"]}]"""
-        ).forEach { credentialRequests ->
-            assertThrows(IllegalArgumentException::class.java) {
-                ExtensionManifestParser.parseNormalized(v2Manifest(credentialRequests = credentialRequests))
-            }
+    fun legacyInstalledManifestOnDiskIsSkippedWithoutBreakingExtensionScan() {
+        val extensionsRoot = Files.createTempDirectory("installed-extensions-scan").toFile()
+        try {
+            val legacyDir = extensionsRoot.resolve("legacy.webdav").apply { mkdirs() }
+            legacyDir.resolve("main.js").writeText("globalThis.flowtoneExtension={};")
+            legacyDir.resolve("manifest.json").writeText(
+                v2Manifest(
+                    credentialRequests = """[{"id":"webdav","type":"webdav","label":"WebDAV"}]"""
+                ).replace("\"example.v2\"", "\"legacy.webdav\"")
+            )
+
+            val validDir = extensionsRoot.resolve("example.v2").apply { mkdirs() }
+            validDir.resolve("main.js").writeText("globalThis.flowtoneExtension={};")
+            validDir.resolve("manifest.json").writeText(v2Manifest())
+
+            val scanned = ExtensionPackageInstaller(extensionsRoot).scan()
+            assertEquals(listOf("example.v2"), scanned.map { it.manifest.id })
+        } finally {
+            extensionsRoot.deleteRecursively()
         }
     }
 
@@ -316,8 +277,10 @@ class ExtensionManifestV2ParserTest {
             preview.summaryCapabilities.single { it.id == SummaryCapabilityId.Playback }.status
         )
         assertTrue(preview.requiresConfiguration)
-        assertEquals(listOf("WebDAV 地址", "用户名", "密码"),
-            preview.configurationSummary.requiredFields.map { it.label })
+        assertEquals(
+            listOf("WebDAV 地址", "用户名", "密码"),
+            preview.configurationSummary.requiredFields.map { it.label }
+        )
     }
 
     @Test
@@ -391,7 +354,16 @@ class ExtensionManifestV2ParserTest {
             ]
         """.trimIndent(),
         credentialRequests: String = """
-            [{"id":"webdav","type":"webdav","label":"WebDAV 凭证","required":false}]
+            [{
+              "id":"session",
+              "type":"generic_account",
+              "realm":"music.example.com",
+              "label":"服务账户",
+              "description":"读取在线歌单与播放权限",
+              "origin":"https://api.example.com",
+              "namedFields":[{"id":"cookie.sid","type":"cookie","required":true,"injection":"cookie","cookieName":"sid"}],
+              "required":false
+            }]
         """.trimIndent()
     ): String {
         val capabilityJson = capabilities.joinToString(",") { "\"$it\"" }

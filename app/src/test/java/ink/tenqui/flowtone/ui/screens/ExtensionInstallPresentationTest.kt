@@ -126,14 +126,14 @@ class ExtensionInstallPresentationTest {
             version = "1",
             capabilities = listOf("search.song.page", "playback.resource.resolve"),
             origins = listOf("https://old.example.com", "https://example.com"),
-            credentialRequests = webDavCredential("legacyCredential", "旧 WebDAV 凭证"),
+            credentialRequests = namedCredential("legacyCredential", "旧账户凭据", realm = "old.example.com", origin = "https://old.example.com"),
             fields = requiredField("legacyServer", "旧服务器地址")
         )
         val incoming = descriptor(
             version = "2",
             capabilities = listOf("search.album.page", "playback.resource.resolve"),
             origins = listOf("https://new.example.com", "http://example.com"),
-            credentialRequests = webDavCredential("newCredential", "新 WebDAV 凭证"),
+            credentialRequests = namedCredential("newCredential", "新账户凭据", realm = "new.example.com", origin = "https://new.example.com"),
             fields = requiredField("newServer", "新服务器地址")
         )
         val presentation = extensionInstallOverlayPresentation(
@@ -144,14 +144,8 @@ class ExtensionInstallPresentationTest {
         assertEquals(listOf("搜索歌曲"), presentation.removed.capabilities)
         assertEquals(listOf("https://new.example.com"), presentation.added.networkPermissions)
         assertEquals(listOf("https://old.example.com"), presentation.removed.networkPermissions)
-        assertEquals(
-            listOf("新 WebDAV 凭证 · WebDAV 凭证 · 字段：服务器地址、用户名、密码"),
-            presentation.added.credentialRequests
-        )
-        assertEquals(
-            listOf("旧 WebDAV 凭证 · WebDAV 凭证 · 字段：服务器地址、用户名、密码"),
-            presentation.removed.credentialRequests
-        )
+        assertTrue(presentation.added.credentialRequests.single().startsWith("新账户凭据 · 服务：new.example.com"))
+        assertTrue(presentation.removed.credentialRequests.single().startsWith("旧账户凭据 · 服务：old.example.com"))
         assertEquals(listOf("运行必须：新服务器地址"), presentation.added.configurationFields)
         assertEquals(listOf("旧服务器地址"), presentation.removed.configurationFields)
         assertEquals(1, presentation.securityDowngrades.size)
@@ -204,17 +198,31 @@ class ExtensionInstallPresentationTest {
         val preview = ExtensionInstallPreviewBuilder.fromDescriptor(
             incoming = descriptor(
                 version = "1",
-                credentialRequests = """[{"id":"login","type":"account_password","label":"登录账户","identifiers":["email","username"]},{"id":"cookie","type":"generic_account","label":"站点 Cookie","realm":"example.com","fields":["account","cookie"]}]"""
+                credentialRequests = """
+                    [{
+                      "id":"cookie",
+                      "type":"generic_account",
+                      "label":"站点会话",
+                      "realm":"example.com",
+                      "description":"访问个人歌单",
+                      "origin":"https://api.example.com",
+                      "namedFields":[
+                        {"id":"cookie.sid","type":"cookie","required":true,"injection":"cookie","cookieName":"sid"},
+                        {"id":"oauth.token","type":"token","required":false,"injection":"bearer"}
+                      ]
+                    }]
+                """.trimIndent()
             ),
             snapshotHandle = handle("credentials")
         )
-        val views = preview.credentialRequests.map(::extensionCredentialRequestPresentation)
+        val view = preview.credentialRequests.map(::extensionCredentialRequestPresentation).single()
 
-        assertEquals(2, views.size)
-        assertEquals(listOf("用户名", "邮箱", "密码"), views[0].fields)
-        assertTrue(views[0].identityConstraint.orEmpty().contains("至少填写一项"))
-        assertEquals("example.com", views[1].realm)
-        assertEquals(listOf("账号", "Cookie"), views[1].fields)
+        assertEquals("站点会话", view.label)
+        assertEquals("example.com", view.realm)
+        assertEquals("访问个人歌单", view.description)
+        assertTrue(view.fields.any { it.contains("https://api.example.com") })
+        assertTrue(view.fields.any { it.contains("cookie.sid") && it.contains("Cookie (sid)") })
+        assertTrue(view.fields.any { it.contains("oauth.token") && it.contains("Bearer") })
         assertFalse(extensionInstallOverlayPresentation(preview).hasUpdateChanges)
     }
 
@@ -227,11 +235,11 @@ class ExtensionInstallPresentationTest {
     fun changedCredentialContractShowsBothActualScopes() {
         val old = descriptor(
             version = "1",
-            credentialRequests = """[{"id":"session","type":"generic_account","label":"账户","realm":"example.com","fields":["account"]}]"""
+            credentialRequests = """[{"id":"session","type":"generic_account","label":"账户","realm":"example.com","description":"用途","origin":"https://api.example.com","namedFields":[{"id":"cookie.sid","type":"cookie","required":true,"injection":"cookie","cookieName":"sid"}]}]"""
         )
         val incoming = descriptor(
             version = "2",
-            credentialRequests = """[{"id":"session","type":"generic_account","label":"账户","realm":"service.example.com","fields":["account","cookie"]}]"""
+            credentialRequests = """[{"id":"session","type":"generic_account","label":"账户","realm":"service.example.com","description":"用途","origin":"https://service.example.com","namedFields":[{"id":"cookie.sid","type":"cookie","required":true,"injection":"cookie","cookieName":"sid"},{"id":"oauth.token","type":"token","required":false,"injection":"bearer"}]}]"""
         )
         val presentation = extensionInstallOverlayPresentation(
             ExtensionInstallPreviewBuilder.fromDescriptor(incoming, old, handle("changed"))
@@ -239,29 +247,9 @@ class ExtensionInstallPresentationTest {
 
         assertTrue(presentation.hasUpdateChanges)
         assertEquals(1, presentation.changedCredentialRequests.size)
-        assertTrue(presentation.changedCredentialRequests.single().previous.contains("字段：账号"))
-        assertTrue(presentation.changedCredentialRequests.single().incoming.contains("字段：账号、Cookie"))
         assertTrue(presentation.changedCredentialRequests.single().previous.contains("服务：example.com"))
         assertTrue(presentation.changedCredentialRequests.single().incoming.contains("服务：service.example.com"))
-    }
-
-    @Test
-    fun credentialTypeChangeAppearsAsRemovalAndAddition() {
-        val old = descriptor(
-            version = "1",
-            credentialRequests = webDavCredential("session", "账户")
-        )
-        val incoming = descriptor(
-            version = "2",
-            credentialRequests = """[{"id":"session","type":"generic_account","label":"账户","realm":"example.com","fields":["cookie"]}]"""
-        )
-        val presentation = extensionInstallOverlayPresentation(
-            ExtensionInstallPreviewBuilder.fromDescriptor(incoming, old, handle("type"))
-        )
-
-        assertTrue(presentation.changedCredentialRequests.isEmpty())
-        assertTrue(presentation.removed.credentialRequests.single().contains("WebDAV 凭证"))
-        assertTrue(presentation.added.credentialRequests.single().contains("通用账户凭证"))
+        assertTrue(presentation.changedCredentialRequests.single().incoming.contains("oauth.token"))
     }
 
     @Test
@@ -326,8 +314,8 @@ class ExtensionInstallPresentationTest {
     private fun requiredField(id: String, label: String) =
         "[{\"id\":\"$id\",\"type\":\"url\",\"label\":\"$label\",\"required\":true}]"
 
-    private fun webDavCredential(id: String, label: String) =
-        "[{\"id\":\"$id\",\"type\":\"webdav\",\"label\":\"$label\",\"required\":false}]"
+    private fun namedCredential(id: String, label: String, realm: String, origin: String) =
+        "[{\"id\":\"$id\",\"type\":\"generic_account\",\"realm\":\"$realm\",\"label\":\"$label\",\"description\":\"用途\",\"origin\":\"$origin\",\"namedFields\":[{\"id\":\"cookie.sid\",\"type\":\"cookie\",\"required\":true,\"injection\":\"cookie\",\"cookieName\":\"sid\"}],\"required\":false}]"
 
     private fun handle(seed: String) = ExtensionPackageSnapshotHandle(
         token = "00000000-0000-0000-0000-${seed.hashCode().toUInt().toString(16).padStart(12, '0').takeLast(12)}",

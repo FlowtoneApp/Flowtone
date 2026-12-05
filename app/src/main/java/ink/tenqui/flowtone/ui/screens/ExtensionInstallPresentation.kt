@@ -15,11 +15,13 @@ internal data class ExtensionInstallChangeItems(
     val capabilities: List<String> = emptyList(),
     val networkPermissions: List<String> = emptyList(),
     val credentialRequests: List<String> = emptyList(),
-    val configurationFields: List<String> = emptyList()
+    val configurationFields: List<String> = emptyList(),
+    val loginMethods: List<String> = emptyList()
 ) {
     val isEmpty: Boolean
         get() = capabilities.isEmpty() && networkPermissions.isEmpty() &&
-            credentialRequests.isEmpty() && configurationFields.isEmpty()
+            credentialRequests.isEmpty() && configurationFields.isEmpty() &&
+            loginMethods.isEmpty()
 }
 
 internal data class ExtensionSecurityDowngradePresentation(
@@ -29,12 +31,10 @@ internal data class ExtensionSecurityDowngradePresentation(
 
 internal data class ExtensionCredentialRequestPresentation(
     val label: String,
-    val typeLabel: String,
-    val realm: String?,
+    val realm: String,
     val fields: List<String>,
-    val identityConstraint: String?,
     val requirement: ExtensionRequirementLevel,
-    val description: String?
+    val description: String
 )
 
 internal data class ExtensionConfigurationFieldPresentation(
@@ -83,21 +83,14 @@ internal fun extensionCredentialRequestPresentation(
     request: CredentialRequestDefinition
 ): ExtensionCredentialRequestPresentation {
     val contract = request.contract
+    val named = contract.named
     return ExtensionCredentialRequestPresentation(
         label = request.label,
-        typeLabel = request.credentialType.label,
         realm = contract.realm,
-        fields = contract.fields.map { it.label } + contract.named?.let { named ->
-            listOf("目标：${named.origin}") + named.fields.sortedBy { it.id }.map { field ->
-                val mapping = if (field.cookieName != null) "Cookie (${field.cookieName})" else "Bearer"
-                "${field.id} · ${field.type.name} · $mapping · ${if (field.required) "必需" else "可选"}"
-            }
-        }.orEmpty(),
-        identityConstraint = contract.identifiers
-            .takeIf { it.isNotEmpty() }
-            ?.map { it.field.label }
-            ?.sorted()
-            ?.joinToString("、", prefix = "身份标识至少填写一项："),
+        fields = listOf("目标：${named.origin}") + named.fields.sortedBy { it.id }.map { field ->
+            val mapping = if (field.cookieName != null) "Cookie (${field.cookieName})" else "Bearer"
+            "${field.id} · ${field.type.name} · $mapping · ${if (field.required) "必需" else "可选"}"
+        },
         requirement = request.effectiveRequirement,
         description = request.description
     )
@@ -132,12 +125,7 @@ internal fun extensionInstallConfigurationFields(
 
 internal fun extensionCredentialContractDescription(request: CredentialRequestDefinition): String {
     val view = extensionCredentialRequestPresentation(request)
-    return buildList {
-        add(view.typeLabel)
-        view.realm?.let { add("服务：$it") }
-        add("字段：${view.fields.joinToString("、")}")
-        view.identityConstraint?.let(::add)
-    }.joinToString(" · ")
+    return "服务：${view.realm} · 字段：${view.fields.joinToString("、")}"
 }
 
 internal data class ExtensionInstallOverlayPresentation(
@@ -233,6 +221,9 @@ internal fun extensionInstallOverlayPresentation(
             configurationFields = buildList {
                 diff?.addedRequiredFields.orEmpty().forEach { add("运行必须：${it.label}") }
                 diff?.addedRecommendedFields.orEmpty().forEach { add("推荐配置：${it.label}") }
+            },
+            loginMethods = diff?.addedLoginMethods.orEmpty().map {
+                "${it.platformName} · ${it.label}"
             }
         ),
         removed = ExtensionInstallChangeItems(
@@ -246,7 +237,10 @@ internal fun extensionInstallOverlayPresentation(
             credentialRequests = diff?.removedCredentialRequests.orEmpty().map {
                 "${it.label} · ${extensionCredentialContractDescription(it)}"
             },
-            configurationFields = diff?.removedFields.orEmpty().map { it.label }
+            configurationFields = diff?.removedFields.orEmpty().map { it.label },
+            loginMethods = diff?.removedLoginMethods.orEmpty().map {
+                "${it.platformName} · ${it.label}"
+            }
         ),
         changedCredentialRequests = buildList {
             diff?.changedCredentialRequests.orEmpty().forEach { change ->

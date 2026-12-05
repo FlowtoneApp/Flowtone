@@ -55,6 +55,20 @@ class ExtensionSettingsPresentationTest {
             listOf("设置", SettingsSection.Online.title, "SoundCloud", "网络详情"),
             breadcrumbs
         )
+
+        val credentialBreadcrumbs = secondaryStackBreadcrumbs(
+            entries = listOf(
+                SecondaryStackEntry(0, SecondaryDestination.Standard(SecondaryPage.Settings)),
+                SecondaryStackEntry(1, SecondaryDestination.CredentialSources),
+                SecondaryStackEntry(2, SecondaryDestination.CredentialAccountDetail("cs_account")),
+                SecondaryStackEntry(3, SecondaryDestination.ExtensionCredentialGrants(installed))
+            ),
+            settingsPathSegments = listOf(SettingsSection.Online.title)
+        )
+        assertEquals(
+            listOf("设置", SettingsSection.Online.title, "凭据与登录", "账户详情", "SoundCloud", "凭据授权"),
+            credentialBreadcrumbs
+        )
     }
 
     @Test
@@ -76,13 +90,13 @@ class ExtensionSettingsPresentationTest {
     fun configurationAndCredentialStatusReflectSavedMetadata() {
         val installed = installed(
             configuration = "{\"fields\":[{\"id\":\"url\",\"type\":\"text\",\"label\":\"服务器\",\"required\":true}],\"actions\":[]}",
-            credentials = "[{\"id\":\"webdav\",\"type\":\"webdav\",\"label\":\"WebDAV 凭证\"}]"
+            credentials = "[{\"id\":\"session\",\"type\":\"generic_account\",\"realm\":\"soundcloud.com\",\"label\":\"SoundCloud 账户\",\"description\":\"读取账户歌单\",\"origin\":\"https://api-v2.soundcloud.com\",\"namedFields\":[{\"id\":\"oauth.access_token\",\"type\":\"token\",\"required\":true,\"injection\":\"bearer\"}]}]"
         )
 
         val presentation = extensionSettingsPresentation(installed)
 
         assertEquals("运行必须待完成", presentation.configurationStatus)
-        assertEquals(listOf("WebDAV 凭证"), presentation.credentialLabels)
+        assertEquals(listOf("SoundCloud 账户"), presentation.credentialLabels)
         assertFalse(presentation.configurationStatus == "已配置")
     }
 

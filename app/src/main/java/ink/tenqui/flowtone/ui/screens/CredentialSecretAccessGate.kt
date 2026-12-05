@@ -3,12 +3,11 @@ package ink.tenqui.flowtone.ui.screens
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import ink.tenqui.flowtone.data.online.credential.CredentialFieldId
 
 internal data class CredentialSecretAccessRequest(
     val token: Long,
     val sourceId: String,
-    val fieldId: CredentialFieldId
+    val fieldId: String
 )
 
 /** Keeps one system-auth request scoped to its source and field. */
@@ -30,7 +29,7 @@ internal class CredentialSecretAccessGate {
     val activeRequest: CredentialSecretAccessRequest?
         get() = active?.request
 
-    fun begin(sourceId: String, fieldId: CredentialFieldId): CredentialSecretAccessRequest? {
+    fun begin(sourceId: String, fieldId: String): CredentialSecretAccessRequest? {
         if (closed || active != null) return null
         return CredentialSecretAccessRequest(++nextToken, sourceId, fieldId).also { request ->
             active = ActiveRequest(request, Phase.Authenticating)

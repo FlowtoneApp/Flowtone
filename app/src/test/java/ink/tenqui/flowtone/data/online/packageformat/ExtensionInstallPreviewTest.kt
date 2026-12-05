@@ -7,10 +7,11 @@ import ink.tenqui.flowtone.data.online.capability.SummaryCapabilityStatus
 import ink.tenqui.flowtone.data.online.configuration.ConfigurationFieldDefinition
 import ink.tenqui.flowtone.data.online.configuration.ConfigurationFieldType
 import ink.tenqui.flowtone.data.online.configuration.ConfigurationSchema
-import ink.tenqui.flowtone.data.online.credential.CredentialFieldId
+import ink.tenqui.flowtone.data.online.credential.CredentialInjection
 import ink.tenqui.flowtone.data.online.credential.CredentialRequestDefinition
-import ink.tenqui.flowtone.data.online.credential.CredentialIdentifierType
-import ink.tenqui.flowtone.data.online.credential.CredentialType
+import ink.tenqui.flowtone.data.online.credential.NamedCredentialRequestContract
+import ink.tenqui.flowtone.data.online.credential.NamedCredentialRequestField
+import ink.tenqui.flowtone.data.online.credential.NamedSecretType
 import ink.tenqui.flowtone.data.online.credential.identity
 import ink.tenqui.flowtone.data.online.permission.NetworkOrigin
 import ink.tenqui.flowtone.data.online.permission.NetworkOriginPermission
@@ -22,22 +23,34 @@ import org.junit.Test
 class ExtensionInstallPreviewTest {
     @Test
     fun namedCredentialTargetAndMappingChangesAreReported() {
-        val field = ink.tenqui.flowtone.data.online.credential.NamedCredentialRequestField(
-            "oauth.access_token", ink.tenqui.flowtone.data.online.credential.NamedSecretType.Token, true,
-            ink.tenqui.flowtone.data.online.credential.CredentialInjection.Bearer
+        val field = NamedCredentialRequestField(
+            "oauth.access_token",
+            NamedSecretType.Token,
+            true,
+            CredentialInjection.Bearer
         )
-        val old = genericAccount(fields = emptyList()).copy(named =
-            ink.tenqui.flowtone.data.online.credential.NamedCredentialRequestContract("https://api.example.com", setOf(field)))
-        val changedOrigin = old.copy(named = old.named!!.copy(origin = "https://api.example.com:8443"))
-        val changedMapping = old.copy(named = old.named!!.copy(fields = setOf(field.copy(
-            type = ink.tenqui.flowtone.data.online.credential.NamedSecretType.Cookie,
-            injection = ink.tenqui.flowtone.data.online.credential.CredentialInjection.Cookie, cookieName = "sid"
-        ))))
+        val old = genericAccount(fields = setOf(field))
+        val changedOrigin = old.copy(named = old.named.copy(origin = "https://api.example.com:8443"))
+        val changedMapping = old.copy(
+            named = old.named.copy(
+                fields = setOf(
+                    field.copy(
+                        type = NamedSecretType.Cookie,
+                        injection = CredentialInjection.Cookie,
+                        cookieName = "sid"
+                    )
+                )
+            )
+        )
         for (incoming in listOf(changedOrigin, changedMapping)) {
-            val diff = ExtensionUpdateDiff.between(snapshot(credentialRequests = listOf(old)), snapshot(credentialRequests = listOf(incoming)))
+            val diff = ExtensionUpdateDiff.between(
+                snapshot(credentialRequests = listOf(old)),
+                snapshot(credentialRequests = listOf(incoming))
+            )
             assertEquals(listOf(CredentialRequestChange(old, incoming)), diff.changedCredentialRequests)
         }
     }
+
     @Test
     fun previewUsesCanonicalDescriptorWithoutRuntimeWork() {
         val config = ConfigurationSchema(
@@ -143,36 +156,19 @@ class ExtensionInstallPreviewTest {
 
         assertTrue(diff.addedCredentialRequests.isEmpty())
         assertTrue(diff.removedCredentialRequests.isEmpty())
+        assertTrue(diff.changedCredentialRequests.isEmpty())
     }
 
     @Test
-    fun accountPasswordIdentifierChangeIsReportedAsContractChange() {
-        val previous = CredentialRequestDefinition(
-            id = "account",
-            credentialType = CredentialType.AccountPassword,
-            label = "Account",
-            identifiers = listOf(CredentialIdentifierType.Username, CredentialIdentifierType.Email)
-        )
-        val incoming = previous.copy(identifiers = listOf(CredentialIdentifierType.Phone))
-
-        val diff = ExtensionUpdateDiff.between(
-            snapshot(credentialRequests = listOf(previous)),
-            snapshot(credentialRequests = listOf(incoming))
-        )
-
-        assertTrue(diff.addedCredentialRequests.isEmpty())
-        assertTrue(diff.removedCredentialRequests.isEmpty())
-        assertEquals(listOf(CredentialRequestChange(previous, incoming)), diff.changedCredentialRequests)
-    }
-
-    @Test
-    fun genericAccountRealmAndFieldsChangesAreReportedAsContractChanges() {
+    fun realmAndNamedFieldsChangesAreReportedAsContractChanges() {
+        val cookieField = NamedCredentialRequestField("cookie.sid", NamedSecretType.Cookie, true, CredentialInjection.Cookie, "sid")
+        val tokenField = NamedCredentialRequestField("oauth.token", NamedSecretType.Token, false, CredentialInjection.Bearer)
         val previous = genericAccount(
             realm = "music.163.com",
-            fields = listOf(CredentialFieldId.Account, CredentialFieldId.Cookie)
+            fields = setOf(cookieField, tokenField)
         )
         val realmChanged = previous.copy(realm = "music.example.com")
-        val fieldsChanged = previous.copy(genericFieldIds = listOf(CredentialFieldId.Cookie))
+        val fieldsChanged = previous.copy(named = previous.named.copy(fields = setOf(cookieField)))
 
         val realmDiff = ExtensionUpdateDiff.between(
             snapshot(credentialRequests = listOf(previous)),
@@ -194,13 +190,11 @@ class ExtensionInstallPreviewTest {
     }
 
     @Test
-    fun genericAccountFieldOrderDoesNotChangeItsContract() {
-        val previous = genericAccount(
-            fields = listOf(CredentialFieldId.Account, CredentialFieldId.Cookie)
-        )
-        val reordered = previous.copy(
-            genericFieldIds = listOf(CredentialFieldId.Cookie, CredentialFieldId.Account)
-        )
+    fun namedFieldOrderDoesNotChangeItsContract() {
+        val cookieField = NamedCredentialRequestField("cookie.sid", NamedSecretType.Cookie, true, CredentialInjection.Cookie, "sid")
+        val tokenField = NamedCredentialRequestField("oauth.token", NamedSecretType.Token, false, CredentialInjection.Bearer)
+        val previous = genericAccount(fields = linkedSetOf(cookieField, tokenField))
+        val reordered = genericAccount(fields = linkedSetOf(tokenField, cookieField))
 
         val diff = ExtensionUpdateDiff.between(
             snapshot(credentialRequests = listOf(previous)),
@@ -318,19 +312,29 @@ class ExtensionInstallPreviewTest {
 
     private fun credential(id: String, label: String) = CredentialRequestDefinition(
         id = id,
-        credentialType = CredentialType.WebDav,
-        label = label
+        label = label,
+        description = "同步账户数据",
+        realm = "example.com",
+        named = NamedCredentialRequestContract(
+            origin = "https://api.example.com",
+            fields = setOf(
+                NamedCredentialRequestField("cookie.sid", NamedSecretType.Cookie, true, CredentialInjection.Cookie, "sid")
+            )
+        )
     )
 
     private fun genericAccount(
         realm: String = "music.163.com",
-        fields: List<CredentialFieldId>
+        fields: Set<NamedCredentialRequestField>
     ) = CredentialRequestDefinition(
         id = "account",
-        credentialType = CredentialType.GenericAccount,
         label = "Account",
+        description = "同步账户数据",
         realm = realm,
-        genericFieldIds = fields
+        named = NamedCredentialRequestContract(
+            origin = "https://api.example.com",
+            fields = fields
+        )
     )
 
     private fun field(id: String, required: Boolean) = ConfigurationFieldDefinition(
@@ -339,5 +343,4 @@ class ExtensionInstallPreviewTest {
         label = id,
         required = required
     )
-
 }

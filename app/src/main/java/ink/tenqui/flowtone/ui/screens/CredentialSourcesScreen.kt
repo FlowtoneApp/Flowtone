@@ -1,104 +1,170 @@
 package ink.tenqui.flowtone.ui.screens
 
-import android.app.Activity
-import android.app.KeyguardManager
-import android.content.Context
-import android.content.ContextWrapper
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.text.input.TextFieldState
-import androidx.compose.foundation.text.input.TextObfuscationMode
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Key
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.fragment.app.FragmentActivity
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.input.OffsetMapping
-import androidx.compose.ui.text.input.TransformedText
-import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.Lifecycle.State
 import ink.tenqui.flowtone.app.ExtensionDiscardChangesConfirmation
-import ink.tenqui.flowtone.data.online.credential.CredentialFieldDefinitions
-import ink.tenqui.flowtone.data.online.credential.CredentialFieldId
+import ink.tenqui.flowtone.data.online.ExtensionManager
+import ink.tenqui.flowtone.data.online.credential.AccountAuthorizationSummary
+import ink.tenqui.flowtone.data.online.credential.AccountExtensionAuthorization
+import ink.tenqui.flowtone.data.online.credential.AccountExtensionAuthorizationState
+import ink.tenqui.flowtone.data.online.credential.AggregatedLoginMethod
+import ink.tenqui.flowtone.data.online.credential.AggregatedLoginPlatform
+import ink.tenqui.flowtone.data.online.credential.CredentialGrantRepository
+import ink.tenqui.flowtone.data.online.credential.CredentialRealm
 import ink.tenqui.flowtone.data.online.credential.CredentialSource
-import ink.tenqui.flowtone.data.online.credential.CredentialSourceContracts
-import ink.tenqui.flowtone.data.online.credential.CredentialSecretDraft
-import ink.tenqui.flowtone.data.online.credential.CredentialSecretMutation
-import ink.tenqui.flowtone.data.online.credential.CredentialSecretReadResult
-import ink.tenqui.flowtone.data.online.credential.CredentialSecretState
 import ink.tenqui.flowtone.data.online.credential.CredentialSourceInput
 import ink.tenqui.flowtone.data.online.credential.CredentialSourceRepository
-import ink.tenqui.flowtone.data.online.credential.CredentialSourceSaveException
 import ink.tenqui.flowtone.data.online.credential.CredentialSourceValidator
-import ink.tenqui.flowtone.data.online.credential.CredentialType
-import ink.tenqui.flowtone.data.online.ExtensionManager
+import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodCatalog
+import ink.tenqui.flowtone.data.online.packageformat.InstalledExtension
+import ink.tenqui.flowtone.ui.components.FlowtoneModalOverlayShell
+import ink.tenqui.flowtone.ui.components.FlowtoneModalPanel
+import ink.tenqui.flowtone.ui.components.OptionGroup
+import ink.tenqui.flowtone.ui.components.PageTransitionPhase
 import ink.tenqui.flowtone.ui.components.PageTransitionScope
+import ink.tenqui.flowtone.ui.components.SettingsOptionSurface
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+internal data class CredentialHomeAccountItem(
+    val source: CredentialSource,
+    val platformName: String,
+    val authorizationSummary: AccountAuthorizationSummary
+)
+
+internal fun credentialAccountExtensionCountLabel(summary: AccountAuthorizationSummary): String = when {
+    summary.authorizedExtensionCount > 0 -> "已授权 ${summary.authorizedExtensionCount} 个扩展"
+    summary.invalidExtensionCount > 0 -> "${summary.invalidExtensionCount} 个扩展授权已失效"
+    else -> "尚未授权扩展"
+}
+
+internal fun credentialAccountHomeSubtitle(item: CredentialHomeAccountItem): String =
+    if (item.source.isLegacyUnsupported) {
+        "${ExtensionLoginMethodCatalog.LegacyRetiredPlatformLabel} · 可打开后移除"
+    } else {
+        "${item.platformName} · 已保存账户 · ${credentialAccountExtensionCountLabel(item.authorizationSummary)}"
+    }
+
+internal fun accountExtensionAuthStateLabel(state: AccountExtensionAuthorizationState): String = when (state) {
+    AccountExtensionAuthorizationState.Authorized -> "已授权"
+    AccountExtensionAuthorizationState.CredentialUnavailable -> "当前凭据不可用"
+    AccountExtensionAuthorizationState.AuthorizationInvalid -> "授权已失效"
+}
+
+internal fun credentialSourceStatus(source: CredentialSource): String =
+    if (source.isLegacyUnsupported) "旧版固定凭据已停用，可打开后移除" else "已保存账户"
+
+internal fun credentialSourceSummary(source: CredentialSource): String =
+    if (source.isLegacyUnsupported) {
+        ExtensionLoginMethodCatalog.LegacyRetiredPlatformLabel
+    } else {
+        source.realm.orEmpty()
+    }
 
 @Composable
 internal fun CredentialSourcesScreen(
     pageScope: PageTransitionScope,
-    onOpenSource: (String?) -> Unit,
+    onOpenAccountDetail: (String) -> Unit,
+    onOpenPlatformLogin: (String, String) -> Unit,
+    onOpenAdvanced: (String?) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val repository = remember(context) { CredentialSourceRepository.from(context) }
-    var sources by remember { mutableStateOf(emptyList<CredentialSource>()) }
+    val sourceRepository = remember(context) { CredentialSourceRepository.from(context) }
+    val grantRepository = remember(context) { CredentialGrantRepository.from(context) }
+    val extensionManager = remember(context) { ExtensionManager.get(context) }
+    val runtimeState by extensionManager.runtimeState.collectAsState()
+    var accounts by remember { mutableStateOf<List<CredentialHomeAccountItem>>(emptyList()) }
+    var platforms by remember { mutableStateOf<List<AggregatedLoginPlatform>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf(false) }
-    var refreshGeneration by remember { mutableStateOf(0) }
+    var refreshGeneration by remember { mutableIntStateOf(0) }
     var hasBeenCurrent by remember { mutableStateOf(false) }
-    LaunchedEffect(refreshGeneration) {
-        val result = runCatching { withContext(Dispatchers.IO) { repository.list() } }
-        result.onSuccess { sources = it; error = false }.onFailure { error = true }
+
+    LaunchedEffect(refreshGeneration, runtimeState.generation, runtimeState.accountContextGeneration) {
+        val result = runCatching {
+            withContext(Dispatchers.IO) {
+                val installed = extensionManager.installedExtensionsSnapshot()
+                val aggregatedPlatforms = extensionManager.loginPlatforms()
+                val platformsByRealm = aggregatedPlatforms.associateBy { it.realm }
+                val savedSources = sourceRepository.list()
+                val summaries = grantRepository.evaluateForCredentialSources(savedSources, installed)
+                val items = savedSources.map { source ->
+                    CredentialHomeAccountItem(
+                        source = source,
+                        platformName = ExtensionLoginMethodCatalog.platformDisplayNameForAccount(
+                            source = source,
+                            platformsByRealm = platformsByRealm
+                        ),
+                        authorizationSummary = summaries[source.id]
+                            ?: AccountAuthorizationSummary(source.id, emptyList())
+                    )
+                }
+                items to aggregatedPlatforms
+            }
+        }
+        result.onSuccess { (loadedAccounts, loadedPlatforms) ->
+            accounts = loadedAccounts
+            platforms = loadedPlatforms
+            error = false
+        }.onFailure {
+            error = true
+        }
         loading = false
     }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME && !loading) refreshGeneration++
@@ -106,8 +172,9 @@ internal fun CredentialSourcesScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
+
     LaunchedEffect(pageScope.phase) {
-        if (pageScope.phase == ink.tenqui.flowtone.ui.components.PageTransitionPhase.Current) {
+        if (pageScope.phase == PageTransitionPhase.Current) {
             if (hasBeenCurrent && !loading) refreshGeneration++
             hasBeenCurrent = true
         }
@@ -115,763 +182,879 @@ internal fun CredentialSourcesScreen(
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        contentPadding = PaddingValues(start = 20.dp, top = 16.dp, end = 20.dp, bottom = 32.dp),
+        verticalArrangement = Arrangement.spacedBy(24.dp)
     ) {
-        item(key = "your-credentials") {
-            OnlineSectionHeading(
-                title = "你的凭据",
-                subtitle = "独立保存，由你决定授权给哪个扩展",
-                modifier = pageScope.elementModifier(0, sources.size + 3)
-            )
+        item(key = "my-accounts") {
+            OptionGroup(
+                title = "我的账户",
+                modifier = pageScope.elementModifier(0, 3)
+            ) {
+                if (loading && accounts.isEmpty()) {
+                    Text(
+                        "正在读取账户…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 8.dp)
+                    )
+                } else if (error && accounts.isEmpty()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "账户状态暂时无法读取",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { refreshGeneration++ }) { Text("重试") }
+                    }
+                } else if (accounts.isEmpty()) {
+                    Text(
+                        "还没有已保存的账户。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 8.dp)
+                    )
+                } else {
+                    if (error) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "刷新失败，显示内容可能不是最新状态",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = { refreshGeneration++ }) { Text("重试") }
+                        }
+                    }
+                    accounts.forEachIndexed { index, item ->
+                        key(item.source.id) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onOpenAccountDetail(item.source.id) }
+                                    .padding(vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        item.source.label,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        credentialAccountHomeSubtitle(item),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (item.source.isLegacyUnsupported) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(top = 3.dp)
+                                    )
+                                }
+                                Icon(
+                                    Icons.Rounded.ChevronRight,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        if (index != accounts.lastIndex) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .45f))
+                        }
+                    }
+                }
+            }
         }
-        item(key = "create") {
-            OnlinePrimaryAction(
-                title = "创建凭据",
-                subtitle = "为在线服务保存账户信息",
-                icon = Icons.Rounded.Key,
-                onClick = { onOpenSource(null) },
-                modifier = pageScope.elementModifier(1, sources.size + 3)
-            )
+
+        item(key = "login-platforms") {
+            OptionGroup(
+                title = "登录",
+                modifier = pageScope.elementModifier(1, 3)
+            ) {
+                if (loading && platforms.isEmpty()) {
+                    Text(
+                        "正在检查可用音乐平台…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 8.dp)
+                    )
+                } else if (platforms.isEmpty()) {
+                    Text(
+                        "暂无可用登录方式。安装提供登录能力的扩展后，对应音乐平台会显示在这里。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 8.dp)
+                    )
+                } else {
+                    Text(
+                        "选择音乐平台查看已注册的登录方式",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
+                    platforms.forEachIndexed { index, platform ->
+                        key(platform.realm) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onOpenPlatformLogin(platform.realm, platform.platformName) }
+                                    .padding(vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        platform.platformName,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        "${platform.methods.size} 种登录方式",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(top = 3.dp)
+                                    )
+                                }
+                                Icon(
+                                    Icons.Rounded.ChevronRight,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        if (index != platforms.lastIndex) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .45f))
+                        }
+                    }
+                }
+            }
         }
-        if (loading && sources.isEmpty()) {
-            item(key = "loading") { Text("正在读取凭据…", color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        } else if (error && sources.isEmpty()) {
-            item(key = "error") {
-                Column {
-                    Text("凭据暂时无法读取", color = MaterialTheme.colorScheme.error)
-                    TextButton(onClick = { refreshGeneration++ }) { Text("重试") }
-                }
-            }
-        } else if (sources.isEmpty()) {
-            item {
-                Column(pageScope.elementModifier(2).padding(vertical = 16.dp)) {
-                    Text("还没有凭据", style = MaterialTheme.typography.titleSmall)
-                    Text("创建后可在扩展的凭据授权页选择。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
-                }
-            }
-        } else {
-            item(key = "heading") {
-                OnlineSectionHeading("已保存的凭据", "${sources.size} 份凭据", pageScope.elementModifier(2, sources.size + 3).padding(top = 18.dp))
-            }
-            if (error) item(key = "refresh_error") {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("刷新失败，列表可能不是最新状态", color = MaterialTheme.colorScheme.error,
-                        style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                    TextButton(onClick = { refreshGeneration++ }) { Text("重试") }
-                }
-            }
-            itemsIndexed(sources, key = { _, source -> source.id }) { index, source ->
-                CredentialSourceLine(source, { onOpenSource(source.id) }, pageScope.elementModifier(3 + index, sources.size + 3))
-                if (index != sources.lastIndex) androidx.compose.material3.HorizontalDivider(
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .45f)
-                )
-            }
+
+        item(key = "advanced-entry") {
+            SettingsSectionRow(
+                title = "高级管理",
+                subtitle = "手动创建测试账户",
+                icon = Icons.Rounded.Tune,
+                onClick = { onOpenAdvanced(null) },
+                modifier = pageScope.elementModifier(2, 3)
+            )
         }
     }
 }
 
 @Composable
-private fun CredentialSourceLine(source: CredentialSource, onClick: () -> Unit, modifier: Modifier = Modifier) {
-    Row(modifier = modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 4.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Icon(Icons.Rounded.Key, contentDescription = null, tint = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(end = 14.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(source.label, style = MaterialTheme.typography.bodyLarge)
-            Text("${source.credentialType.label} · ${credentialSourceSummary(source)}",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-            Text(credentialSourceStatus(source), style = MaterialTheme.typography.labelMedium,
-                color = if (source.secretFieldStates.values.any { it == CredentialSecretState.Unavailable })
-                    MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 3.dp))
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun CredentialSourceEditScreen(
-    sourceId: String?,
+internal fun CredentialPlatformLoginScreen(
+    realm: String,
+    fallbackPlatformName: String,
     pageScope: PageTransitionScope,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val extensionManager = remember(context) { ExtensionManager.get(context) }
+    val runtimeState by extensionManager.runtimeState.collectAsState()
+    var platform by remember(realm) { mutableStateOf<AggregatedLoginPlatform?>(null) }
+    var loading by remember(realm) { mutableStateOf(true) }
+    var selectedMethod by remember(realm) { mutableStateOf<AggregatedLoginMethod?>(null) }
+
+    LaunchedEffect(realm, runtimeState.generation) {
+        val normalizedRealm = CredentialRealm.normalize(realm)
+        platform = withContext(Dispatchers.IO) {
+            extensionManager.loginPlatforms().firstOrNull { it.realm == normalizedRealm }
+        }
+        loading = false
+    }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 20.dp, top = 16.dp, end = 20.dp, bottom = 32.dp)
+    ) {
+        item(key = "methods") {
+            OptionGroup(
+                title = platform?.platformName ?: fallbackPlatformName,
+                modifier = pageScope.elementModifier(0, 1)
+            ) {
+                val currentPlatform = platform
+                if (loading && currentPlatform == null) {
+                    Text(
+                        "正在读取登录方式…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 8.dp)
+                    )
+                } else if (currentPlatform == null || currentPlatform.methods.isEmpty()) {
+                    Text(
+                        "提供此平台登录能力的扩展已卸载或不可用。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 8.dp)
+                    )
+                } else {
+                    Text(
+                        "当前版本仅开放登录能力发现与聚合，暂未开放登录流程执行。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
+                    currentPlatform.methods.forEachIndexed { index, method ->
+                        key("${method.identity.extensionId}:${method.identity.loginMethodId}") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { selectedMethod = method }
+                                    .padding(vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        method.displayTitle,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        "${method.providerSubtitle} · 暂不可执行",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(top = 3.dp)
+                                    )
+                                }
+                            }
+                        }
+                        if (index != currentPlatform.methods.lastIndex) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .45f))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    selectedMethod?.let { method ->
+        FlowtoneModalOverlayShell(
+            visible = true,
+            shadowSafePadding = 12.dp,
+            onDismissRequest = { selectedMethod = null }
+        ) {
+            FlowtoneModalPanel {
+                Text(
+                    "暂不支持执行登录",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    "“${method.displayTitle}”（${method.providerSubtitle}，来源扩展：${method.extensionName}）已注册发现，但当前版本尚未开放扩展登录执行能力，不会创建账户或写入任何凭据。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 10.dp)
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = { selectedMethod = null }) { Text("知道了") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun CredentialAccountDetailScreen(
+    sourceId: String,
+    pageScope: PageTransitionScope,
+    onOpenExtensionCredentialGrants: (InstalledExtension) -> Unit,
+    onOpenAdvanced: () -> Unit,
     onBack: () -> Unit,
-    onBackActionChange: ((() -> Unit)?) -> Unit,
     onDiscardChangesConfirmationChange: (ExtensionDiscardChangesConfirmation?) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
-    val repository = remember(context) { CredentialSourceRepository.from(context) }
+    val sourceRepository = remember(context) { CredentialSourceRepository.from(context) }
+    val grantRepository = remember(context) { CredentialGrantRepository.from(context) }
     val extensionManager = remember(context) { ExtensionManager.get(context) }
-    val revealedSecret = remember(sourceId) { CredentialSecretRevealState() }
-    val accessGate = remember(sourceId) { CredentialSecretAccessGate() }
-    val hostActivity = remember(context) { context.findFragmentActivity() }
-    val systemAuthenticator = remember(hostActivity) { hostActivity?.let(::CredentialSecretAuthenticator) }
-    val windowFlag = remember(hostActivity) { CredentialSecretWindowFlag() }
-    val passwordInput = remember(sourceId) { TextFieldState() }
-    var existing by remember(sourceId) { mutableStateOf<CredentialSource?>(null) }
-    var sourceLoading by remember(sourceId) { mutableStateOf(sourceId != null) }
-    var sourceLoadError by remember(sourceId) { mutableStateOf(false) }
-    var type by remember(sourceId) { mutableStateOf<CredentialType?>(null) }
-    var label by remember(sourceId) { mutableStateOf("") }
-    var realm by remember(sourceId) { mutableStateOf("") }
-    var publicFields by remember(sourceId) { mutableStateOf<Map<CredentialFieldId, String>>(emptyMap()) }
-    var passwordClearPending by remember(sourceId) { mutableStateOf(false) }
-    var cookieDraft by remember(sourceId) { mutableStateOf(CredentialSecretDraft()) }
-    var passwordInputVisible by remember(sourceId) { mutableStateOf(false) }
-    var cookieInputVisible by remember(sourceId) { mutableStateOf(false) }
-    var revealJob by remember(sourceId) { mutableStateOf<Job?>(null) }
-    var pendingKeyguardRequest by remember(sourceId) { mutableStateOf<CredentialSecretAccessRequest?>(null) }
-    var deferredAuthentication by remember(sourceId) { mutableStateOf<CredentialSecretAccessRequest?>(null) }
-    var errors by remember(sourceId) { mutableStateOf(emptyMap<String, String>()) }
+    val runtimeState by extensionManager.runtimeState.collectAsState()
+    var source by remember(sourceId) { mutableStateOf<CredentialSource?>(null) }
+    var platformName by remember(sourceId) { mutableStateOf("") }
+    var summary by remember(sourceId) { mutableStateOf(AccountAuthorizationSummary(sourceId, emptyList())) }
+    var loading by remember(sourceId) { mutableStateOf(true) }
+    var loadError by remember(sourceId) { mutableStateOf(false) }
+    var renaming by remember(sourceId) { mutableStateOf(false) }
+    var renameDraft by remember(sourceId) { mutableStateOf("") }
+    var renameError by remember(sourceId) { mutableStateOf<String?>(null) }
+    var savingRename by remember(sourceId) { mutableStateOf(false) }
+    var deleting by remember(sourceId) { mutableStateOf(false) }
     var operationError by remember(sourceId) { mutableStateOf<String?>(null) }
-    var authenticationError by remember(sourceId) { mutableStateOf<String?>(null) }
-    var authenticationErrorField by remember(sourceId) { mutableStateOf<CredentialFieldId?>(null) }
-    var saving by remember(sourceId) { mutableStateOf(false) }
-    var deletingSource by remember(sourceId) { mutableStateOf(false) }
+    var refreshGeneration by remember(sourceId) { mutableIntStateOf(0) }
+    var hasBeenCurrent by remember(sourceId) { mutableStateOf(false) }
 
-    fun hideSavedSecret() {
-        accessGate.activeRequest?.let(accessGate::cancelRead)
-        revealJob?.cancel()
-        revealJob = null
-        revealedSecret.hide()
-    }
-    fun hideSecretDisplays() {
-        hideSavedSecret()
-        passwordInputVisible = false
-        cookieInputVisible = false
-    }
-    fun cancelAuthentication() {
-        pendingKeyguardRequest?.let(accessGate::cancel)
-        pendingKeyguardRequest = null
-        deferredAuthentication = null
-        accessGate.cancelAll()
-        systemAuthenticator?.cancel()
-    }
-    fun leavePage() {
-        hideSecretDisplays()
-        cancelAuthentication()
-        accessGate.close()
-        onBack()
-    }
-
-    fun startReadAfterAuthentication(request: CredentialSecretAccessRequest) {
-        if (!accessGate.authorizeRead(request, sourceId.orEmpty())) return
-        deferredAuthentication = null
-        authenticationError = null
-        authenticationErrorField = null
-        revealJob?.cancel()
-        revealJob = scope.launch {
-            try {
-                revealedSecret.reveal(request.fieldId) { field ->
-                    withContext(Dispatchers.IO) {
-                        repository.readSecret(request.sourceId, field)
-                    }
-                }
-            } finally {
-                accessGate.finishRead(request)
+    LaunchedEffect(sourceId, refreshGeneration, runtimeState.generation, runtimeState.accountContextGeneration) {
+        val result = runCatching {
+            withContext(Dispatchers.IO) {
+                val loadedSource = sourceRepository.get(sourceId) ?: return@withContext null
+                val installed = extensionManager.installedExtensionsSnapshot()
+                val platformsByRealm = extensionManager.loginPlatforms().associateBy { it.realm }
+                val resolvedPlatform = ExtensionLoginMethodCatalog.platformDisplayNameForAccount(
+                    source = loadedSource,
+                    platformsByRealm = platformsByRealm
+                )
+                val authSummary = grantRepository.evaluateForCredentialSource(sourceId, installed)
+                Triple(loadedSource, resolvedPlatform, authSummary)
             }
         }
+        val triple = result.getOrNull()
+        source = triple?.first
+        platformName = triple?.second.orEmpty()
+        summary = triple?.third ?: AccountAuthorizationSummary(sourceId, emptyList())
+        loadError = triple == null
+        loading = false
     }
 
-    fun receiveAuthenticationSuccess(request: CredentialSecretAccessRequest, allowDeferred: Boolean = false) {
-        if (!accessGate.canCompleteAuthentication(request, sourceId.orEmpty())) return
-        if (!lifecycleOwner.lifecycle.currentState.isAtLeast(State.STARTED)) {
-            // Only the system Keyguard return may be deferred across an Activity stop.
-            if (allowDeferred) deferredAuthentication = request else accessGate.cancel(request)
-            return
-        }
-        startReadAfterAuthentication(request)
-    }
-
-    fun failAuthentication(request: CredentialSecretAccessRequest, message: String) {
-        if (!accessGate.canCompleteAuthentication(request, sourceId.orEmpty())) return
-        accessGate.cancel(request)
-        if (pendingKeyguardRequest == request) pendingKeyguardRequest = null
-        deferredAuthentication = null
-        authenticationErrorField = request.fieldId
-        authenticationError = message
-    }
-
-    val keyguardLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        val request = pendingKeyguardRequest
-        pendingKeyguardRequest = null
-        if (request != null) {
-            if (result.resultCode == Activity.RESULT_OK) {
-                receiveAuthenticationSuccess(request, allowDeferred = true)
-            } else {
-                failAuthentication(request, "身份认证未完成，请重试。")
-            }
-        }
-    }
-
-    fun startKeyguardConfirmation(request: CredentialSecretAccessRequest) {
-        val activity = hostActivity
-        val keyguard = activity?.getSystemService(KeyguardManager::class.java)
-        if (activity == null || keyguard?.isDeviceSecure != true) {
-            failAuthentication(request, "请先设置设备锁屏保护，再查看已保存的凭证。")
-            return
-        }
-        val intent = keyguard.createConfirmDeviceCredentialIntent(
-            "验证身份",
-            "查看已保存的凭证"
-        )
-        if (intent == null) {
-            failAuthentication(request, "系统设备认证暂不可用，请确认设备已设置安全锁屏。")
-            return
-        }
-        pendingKeyguardRequest = request
-        try {
-            keyguardLauncher.launch(intent)
-        } catch (_: Exception) {
-            pendingKeyguardRequest = null
-            failAuthentication(request, "无法启动系统设备认证，请重试。")
-        }
-    }
-
-    fun requestSavedSecret(field: CredentialFieldId) {
-        val id = sourceId ?: return
-        if (existing == null || accessGate.isBusy) return
-        hideSavedSecret()
-        authenticationError = null
-        authenticationErrorField = field
-        val request = accessGate.begin(id, field) ?: return
-        when (
-            val result = systemAuthenticator?.authenticate(
-                onAuthenticated = { receiveAuthenticationSuccess(request) },
-                onUseDeviceCredential = { startKeyguardConfirmation(request) },
-                onFailure = { failAuthentication(request, "身份认证未完成，请重试。") }
-            ) ?: CredentialSecretAuthenticationLaunch.Unavailable
-        ) {
-            CredentialSecretAuthenticationLaunch.PromptStarted -> Unit
-            CredentialSecretAuthenticationLaunch.UseDeviceCredential -> startKeyguardConfirmation(request)
-            CredentialSecretAuthenticationLaunch.MissingDeviceSecurity ->
-                failAuthentication(request, "请先设置设备锁屏保护，再查看已保存的凭证。")
-            CredentialSecretAuthenticationLaunch.Unavailable ->
-                failAuthentication(request, "系统身份认证暂不可用，请检查设备锁屏设置后重试。")
-            }
-    }
-
-    val showsSavedSecret = revealedSecret.result is CredentialSecretReadResult.Available
-    val showsPlaintext = showsSavedSecret ||
-        passwordInput.text.isNotEmpty() ||
-        (cookieInputVisible && cookieDraft.input.isNotEmpty())
-    val currentShowsPlaintext by rememberUpdatedState(showsPlaintext)
-    DisposableEffect(lifecycleOwner, revealedSecret, accessGate, sourceId) {
+    DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_STOP -> {
-                    if (currentShowsPlaintext) windowFlag.retainUntilForeground(lifecycleOwner.lifecycle)
-                    hideSecretDisplays()
-                    if (pendingKeyguardRequest == null && deferredAuthentication == null) cancelAuthentication()
-                }
-                Lifecycle.Event.ON_START -> deferredAuthentication?.let { receiveAuthenticationSuccess(it) }
-                else -> Unit
-            }
+            if (event == Lifecycle.Event.ON_RESUME && !loading) refreshGeneration++
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            revealJob?.cancel()
-            revealedSecret.close()
-            accessGate.close()
-            systemAuthenticator?.cancel()
-            pendingKeyguardRequest = null
-            deferredAuthentication = null
-            windowFlag.hide()
+            onDiscardChangesConfirmationChange(null)
         }
     }
 
-    DisposableEffect(hostActivity?.window, showsPlaintext, windowFlag) {
-        val window = hostActivity?.window
-        if (window != null && showsPlaintext) windowFlag.show(window) else windowFlag.hide()
-        onDispose { windowFlag.hide() }
-    }
-    LaunchedEffect(sourceId) {
-        val result = runCatching { withContext(Dispatchers.IO) { sourceId?.let(repository::get) } }
-        existing = result.getOrNull()
-        sourceLoadError = sourceId != null && existing == null
-        sourceLoading = false
-        existing?.let { source ->
-            type = source.credentialType
-            label = source.label
-            realm = source.realm.orEmpty()
-            publicFields = source.publicFields
+    LaunchedEffect(pageScope.phase) {
+        if (pageScope.phase == PageTransitionPhase.Current) {
+            if (hasBeenCurrent && !loading) refreshGeneration++
+            hasBeenCurrent = true
         }
     }
-    val draft = type?.let {
-        CredentialSourceInput(it, label, realm.takeIf(String::isNotBlank), publicFields)
-    }
-    val baseline = existing?.let {
-        CredentialSourceInput(it.credentialType, it.label, it.realm, it.publicFields)
-    }
-    val hasSecretChanges = credentialSecretDraftHasChanges(passwordInput.text, passwordClearPending, cookieDraft)
-    LaunchedEffect(passwordInput.text.length) {
-        if (passwordInput.text.isNotEmpty() && revealedSecret.field == CredentialFieldId.Password) hideSavedSecret()
-    }
-    LaunchedEffect(revealedSecret.result) {
-        if (revealedSecret.result is CredentialSecretReadResult.Available) {
-            kotlinx.coroutines.delay(30_000)
-            hideSavedSecret()
-        }
-    }
-    val dirty = draft != null && (
-        baseline == null || draft != baseline ||
-            hasSecretChanges
-        )
-    fun requestBack() {
-        if (saving || deletingSource) return
-        if (!dirty) leavePage() else onDiscardChangesConfirmationChange(
+
+    fun requestDelete(target: CredentialSource) {
+        if (deleting || savingRename) return
+        onDiscardChangesConfirmationChange(
             ExtensionDiscardChangesConfirmation(
-                title = "放弃未保存的更改？",
-                message = "未保存的凭据信息和 Secret 更改将会丢失。",
+                title = "移除账户？",
+                message = "确定移除“${target.label}”？已保存的凭据字段及相关扩展授权都会被撤销并删除。",
+                keepLabel = "取消",
+                discardLabel = "移除",
                 onKeepEditing = { onDiscardChangesConfirmationChange(null) },
-                onDiscard = { onDiscardChangesConfirmationChange(null); leavePage() }
+                onDiscard = {
+                    onDiscardChangesConfirmationChange(null)
+                    deleting = true
+                    operationError = null
+                    scope.launch {
+                        val result = runCatching {
+                            withContext(Dispatchers.IO) { sourceRepository.delete(target.id) }
+                        }
+                        deleting = false
+                        result.onSuccess { deleted ->
+                            if (deleted) {
+                                extensionManager.invalidateCredentialContext()
+                                onBack()
+                            } else {
+                                operationError = "账户已不存在。"
+                            }
+                        }.onFailure {
+                            operationError = "移除账户失败，请稍后重试。"
+                        }
+                    }
+                }
             )
         )
     }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 20.dp, top = 16.dp, end = 20.dp, bottom = 32.dp),
+        verticalArrangement = Arrangement.spacedBy(24.dp)
+    ) {
+        if (loading && source == null) {
+            item { Text("正在读取账户详情…", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        } else if (loadError || source == null) {
+            item { Text("账户不存在或暂时无法读取。", color = MaterialTheme.colorScheme.error) }
+        } else {
+            val currentSource = source!!
+            if (currentSource.isLegacyUnsupported) {
+                item(key = "legacy-info") {
+                    OptionGroup(
+                        title = currentSource.label,
+                        modifier = pageScope.elementModifier(0, 2)
+                    ) {
+                        Text(
+                            ExtensionLoginMethodCatalog.LegacyRetiredPlatformLabel,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                        Text(
+                            "此记录来自旧版固定凭据模型，不再用于扩展授权。你可以直接移除此记录。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 6.dp)
+                        )
+                    }
+                }
+                item(key = "legacy-delete") {
+                    RemoveAccountActionSurface(
+                        deleting = deleting,
+                        errorMessage = operationError,
+                        onClick = { requestDelete(currentSource) },
+                        modifier = pageScope.elementModifier(1, 2)
+                    )
+                }
+            } else {
+                item(key = "account-info") {
+                    OptionGroup(
+                        title = "账户信息",
+                        modifier = pageScope.elementModifier(0, 4)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    currentSource.label,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    "所属平台：$platformName · 已保存账户",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(top = 4.dp)
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    renameDraft = currentSource.label
+                                    renameError = null
+                                    renaming = true
+                                },
+                                enabled = !deleting && !savingRename
+                            ) {
+                                Text("修改名称")
+                            }
+                        }
+                    }
+                }
+
+                item(key = "authorized-extensions") {
+                    OptionGroup(
+                        title = "扩展授权",
+                        modifier = pageScope.elementModifier(1, 4)
+                    ) {
+                        if (summary.extensions.isEmpty()) {
+                            Text(
+                                "尚未向任何扩展授权此账户。可在扩展详情页的“凭据授权”中选择此账户。",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 6.dp)
+                            )
+                        } else {
+                            summary.extensions.forEachIndexed { index, item ->
+                                key(item.extensionId) {
+                                    AuthorizedExtensionLine(
+                                        item = item,
+                                        onClick = {
+                                            item.installed?.let(onOpenExtensionCredentialGrants)
+                                        }
+                                    )
+                                }
+                                if (index != summary.extensions.lastIndex) {
+                                    HorizontalDivider(
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .45f)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                item(key = "advanced") {
+                    SettingsSectionRow(
+                        title = "高级管理",
+                        subtitle = "管理具名凭据字段与查看服务标识",
+                        icon = Icons.Rounded.Tune,
+                        onClick = onOpenAdvanced,
+                        modifier = pageScope.elementModifier(2, 4)
+                    )
+                }
+
+                item(key = "remove") {
+                    RemoveAccountActionSurface(
+                        deleting = deleting,
+                        errorMessage = operationError,
+                        onClick = { requestDelete(currentSource) },
+                        modifier = pageScope.elementModifier(3, 4)
+                    )
+                }
+            }
+        }
+    }
+
+    if (renaming && source != null) {
+        val currentSource = source!!
+        AlertDialog(
+            onDismissRequest = { if (!savingRename) renaming = false },
+            title = { Text("修改账户名称") },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = renameDraft,
+                        onValueChange = { renameDraft = it; renameError = null },
+                        label = { Text("账户名称") },
+                        isError = renameError != null,
+                        supportingText = { renameError?.let { Text(it) } },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !savingRename,
+                    onClick = {
+                        val realm = currentSource.realm ?: return@TextButton
+                        val input = CredentialSourceInput(renameDraft, realm)
+                        val violations = CredentialSourceValidator.validateInput(input)
+                        if (violations.isNotEmpty()) {
+                            renameError = violations.first().reason
+                            return@TextButton
+                        }
+                        savingRename = true
+                        scope.launch {
+                            val result = runCatching {
+                                withContext(Dispatchers.IO) {
+                                    sourceRepository.save(currentSource.id, input)
+                                }
+                            }
+                            savingRename = false
+                            result.onSuccess { updated ->
+                                source = updated
+                                renaming = false
+                                extensionManager.invalidateCredentialContext()
+                            }.onFailure {
+                                renameError = "保存失败，请重试。"
+                            }
+                        }
+                    }
+                ) { Text(if (savingRename) "正在保存…" else "保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renaming = false }, enabled = !savingRename) { Text("取消") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun AuthorizedExtensionLine(
+    item: AccountExtensionAuthorization,
+    onClick: () -> Unit
+) {
+    val clickable = item.installed != null
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (clickable) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            modifier = Modifier.size(44.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                if (item.installed != null) {
+                    ExtensionInstalledIcon(item.installed, Modifier.size(26.dp))
+                } else {
+                    Icon(
+                        Icons.Rounded.Extension,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                item.extensionName,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                accountExtensionAuthStateLabel(item.state),
+                style = MaterialTheme.typography.bodySmall,
+                color = when (item.state) {
+                    AccountExtensionAuthorizationState.Authorized -> MaterialTheme.colorScheme.primary
+                    AccountExtensionAuthorizationState.CredentialUnavailable -> MaterialTheme.colorScheme.onSurfaceVariant
+                    AccountExtensionAuthorizationState.AuthorizationInvalid -> MaterialTheme.colorScheme.error
+                },
+                modifier = Modifier.padding(top = 3.dp)
+            )
+        }
+        if (clickable) {
+            Icon(
+                Icons.Rounded.ChevronRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun RemoveAccountActionSurface(
+    deleting: Boolean,
+    errorMessage: String?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    SettingsOptionSurface(modifier = modifier) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = !deleting, onClick = onClick)
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+        ) {
+            Box(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = if (deleting) "正在移除…" else "移除账户",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+            errorMessage?.let { message ->
+                Text(
+                    message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+        }
+    }
+}
+
+/** 高级管理页面：已有账户提供具名字段与服务标识管理；无 sourceId 时提供手动创建测试账户入口。 */
+@Composable
+internal fun CredentialSourceEditScreen(
+    sourceId: String?,
+    pageScope: PageTransitionScope,
+    onBack: () -> Unit,
+    onCreatedAccount: (String) -> Unit,
+    onBackActionChange: ((() -> Unit)?) -> Unit,
+    onDiscardChangesConfirmationChange: (ExtensionDiscardChangesConfirmation?) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val repository = remember(context) { CredentialSourceRepository.from(context) }
+    val extensionManager = remember(context) { ExtensionManager.get(context) }
+    var existing by remember(sourceId) { mutableStateOf<CredentialSource?>(null) }
+    var sourceLoading by remember(sourceId) { mutableStateOf(sourceId != null) }
+    var sourceLoadError by remember(sourceId) { mutableStateOf(false) }
+    var label by remember(sourceId) { mutableStateOf("") }
+    var realm by remember(sourceId) { mutableStateOf("") }
+    var errors by remember(sourceId) { mutableStateOf(emptyMap<String, String>()) }
+    var operationError by remember(sourceId) { mutableStateOf<String?>(null) }
+    var saving by remember(sourceId) { mutableStateOf(false) }
+
+    LaunchedEffect(sourceId) {
+        if (sourceId == null) {
+            sourceLoading = false
+            return@LaunchedEffect
+        }
+        val result = runCatching { withContext(Dispatchers.IO) { repository.get(sourceId) } }
+        existing = result.getOrNull()
+        sourceLoadError = existing == null
+        sourceLoading = false
+    }
+
+    val isManualCreate = sourceId == null
+    val hasUnsavedChanges = isManualCreate && (label.isNotBlank() || realm.isNotBlank())
+
+    fun requestBack() {
+        if (saving) return
+        if (!hasUnsavedChanges) onBack() else onDiscardChangesConfirmationChange(
+            ExtensionDiscardChangesConfirmation(
+                title = "放弃未保存的输入？",
+                message = "未创建的测试账户信息将会丢失。",
+                onKeepEditing = { onDiscardChangesConfirmationChange(null) },
+                onDiscard = { onDiscardChangesConfirmationChange(null); onBack() }
+            )
+        )
+    }
+
     val currentBackActionChange by rememberUpdatedState(onBackActionChange)
     val currentConfirmationChange by rememberUpdatedState(onDiscardChangesConfirmationChange)
-    DisposableEffect(dirty, draft, baseline, saving, deletingSource) {
+    DisposableEffect(hasUnsavedChanges, saving) {
         currentBackActionChange(::requestBack)
-        onDispose { currentBackActionChange(null); currentConfirmationChange(null) }
+        onDispose {
+            currentBackActionChange(null)
+            currentConfirmationChange(null)
+        }
     }
     BackHandler(onBack = ::requestBack)
 
-    fun chooseType(candidate: CredentialType) {
-        if (type == candidate || saving || deletingSource) return
-        val resetDraft = {
-            type = candidate
-            label = ""
-            realm = ""
-            publicFields = emptyMap()
-            passwordInput.edit { replace(0, length, "") }
-            cookieDraft = CredentialSecretDraft()
-            passwordClearPending = false
-            hideSecretDisplays()
-            cancelAuthentication()
-            errors = emptyMap()
-            operationError = null
-        }
-        if (type != null && (label.isNotBlank() || realm.isNotBlank() || publicFields.isNotEmpty() || hasSecretChanges)) {
-            onDiscardChangesConfirmationChange(
-                ExtensionDiscardChangesConfirmation(
-                    title = "切换凭据类型？",
-                    message = "切换后将清空当前填写但尚未保存的信息。",
-                    onKeepEditing = { onDiscardChangesConfirmationChange(null) },
-                    onDiscard = { onDiscardChangesConfirmationChange(null); resetDraft() }
-                )
-            )
-        } else resetDraft()
-    }
-
-    fun saveSource() {
-        if (saving || deletingSource) return
-        val input = draft ?: return
-        val secretMutations = CredentialSourceContracts.secretFields(input.credentialType).associateWith { field ->
-            if (field == CredentialFieldId.Password) credentialSecretInputMutation(passwordInput.text, passwordClearPending)
-            else cookieDraft.mutation
-        }
-        val validation = CredentialSourceValidator.validateInput(input) +
-            CredentialSourceRepository.validateSecretMutations(input.credentialType, secretMutations)
+    fun createManualAccount() {
+        if (saving || !isManualCreate) return
+        val draft = CredentialSourceInput(label = label, realm = realm)
+        val validation = CredentialSourceValidator.validateInput(draft)
         errors = validation.associate { it.field to it.reason }
         operationError = null
         if (validation.isNotEmpty()) return
         saving = true
         scope.launch {
             val result = runCatching {
-                withContext(Dispatchers.IO) { repository.save(existing?.id ?: sourceId, input, secretMutations) }
+                withContext(Dispatchers.IO) { repository.save(null, draft) }
             }
             saving = false
-            result.onSuccess { saved ->
+            result.onSuccess { created ->
                 extensionManager.invalidateCredentialContext()
-                existing = saved
-                leavePage()
-            }.onFailure { failure ->
-                if (failure is CredentialSourceSaveException) {
-                    extensionManager.invalidateCredentialContext()
-                    existing = withContext(Dispatchers.IO) {
-                        repository.get(failure.persistedMetadata.id)
-                    } ?: failure.persistedMetadata
-                    operationError = "凭据信息已保存，但敏感字段保存失败。草稿已保留，请重试。"
-                } else {
-                    operationError = "凭据保存失败，草稿已保留，请重试。"
-                }
+                onCreatedAccount(created.id)
+            }.onFailure {
+                operationError = "账户创建失败，请检查输入后重试。"
             }
         }
     }
 
     Column(modifier = modifier.fillMaxSize().imePadding()) {
-    LazyColumn(
-        modifier = Modifier.weight(1f),
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(20.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
-    ) {
-        if (sourceLoading) {
-            item { Text("正在读取凭据…", color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        } else if (sourceLoadError) {
-            item { Text("凭据已不存在或暂时无法读取。", color = MaterialTheme.colorScheme.error) }
-        } else {
-        if (existing == null) {
-            item {
-                Text("凭据类型", style = MaterialTheme.typography.titleMedium, modifier = pageScope.elementModifier(0))
-                CredentialType.entries.forEach { candidate ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth().clickable { chooseType(candidate) }
-                            .padding(vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically
+        LazyColumn(
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(start = 20.dp, top = 16.dp, end = 20.dp, bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(24.dp)
+        ) {
+            if (sourceLoading) {
+                item { Text("正在读取高级管理信息…", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            } else if (sourceLoadError) {
+                item { Text("账户不存在或暂时无法读取。", color = MaterialTheme.colorScheme.error) }
+            } else if (isManualCreate) {
+                item(key = "manual-create") {
+                    OptionGroup(
+                        title = "手动创建测试账户",
+                        modifier = pageScope.elementModifier(0, 1)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(candidate.label, style = MaterialTheme.typography.bodyLarge)
-                            Text(credentialTypeDescription(candidate), style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        RadioButton(selected = type == candidate, onClick = { chooseType(candidate) })
-                    }
-                }
-            }
-        }
-        if (type != null) {
-            item {
-                CredentialSourceGroup(pageScope.elementModifier(1)) {
-                    Text("基本信息", style = MaterialTheme.typography.titleMedium)
-                    Text(type!!.label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    OutlinedTextField(value = label, onValueChange = { label = it; errors = errors - "label" }, label = { Text("凭证名称") }, isError = "label" in errors, supportingText = { errors["label"]?.let { Text(it) } }, modifier = Modifier.fillMaxWidth().padding(top = 12.dp), singleLine = true)
-                    if (type == CredentialType.GenericAccount) {
-                        OutlinedTextField(value = realm, onValueChange = { if (existing == null) { realm = it; errors = errors - "realm" } }, label = { Text("服务标识（realm）") }, enabled = existing == null, isError = "realm" in errors, supportingText = { Text(if ("realm" in errors) "请输入有效的服务域名，例如 music.example.com" else if (existing == null) "用于限定凭据所属服务，例如 music.example.com" else "创建后不可修改") }, modifier = Modifier.fillMaxWidth().padding(top = 12.dp), singleLine = true)
-                    }
-                    Text("账户与服务", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 20.dp))
-                    CredentialSourcePublicFields(type!!, publicFields, errors) { field, value ->
-                        publicFields = publicFields.toMutableMap().apply { if (value.isBlank()) remove(field) else put(field, value) }
-                        errors = errors - credentialSourcePublicFieldErrorKey(field)
-                    }
-                }
-            }
-            item {
-                CredentialSourceGroup(pageScope.elementModifier(1)) {
-                    Text("敏感信息", style = MaterialTheme.typography.titleMedium)
-                    Text("可稍后补齐。查看已保存内容需要通过系统身份认证。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    type!!.let { currentType ->
-                        val secrets = CredentialSourceContracts.secretFields(currentType)
-                            .sortedBy { CredentialFieldDefinitions.get(it).order }
-                        secrets.forEach { field ->
-                            val definition = CredentialFieldDefinitions.get(field)
-                            val storedState = existing?.secretFieldStates?.get(field)
-                                ?: CredentialSecretState.NotConfigured
-                            val isPassword = field == CredentialFieldId.Password
-                            val replacing = if (isPassword) passwordInput.text.isNotEmpty()
-                                else cookieDraft.mutation is CredentialSecretMutation.Replace
-                            val deleting = if (isPassword) !replacing && passwordClearPending
-                                else cookieDraft.mutation == CredentialSecretMutation.Delete
-                            val status = when {
-                                replacing -> "保存后替换"
-                                deleting -> "保存后清除"
-                                storedState == CredentialSecretState.NotConfigured -> "未设置"
-                                storedState == CredentialSecretState.Configured -> "已保存"
-                                else -> "已保存，但无法解密；请重新设置"
-                            }
-                            val fieldAuthenticationPending = accessGate.activeRequest?.fieldId == field
-                            CredentialSavedSecretRow(
-                                label = definition.label,
-                                state = storedState,
-                                status = if (fieldAuthenticationPending) "等待系统身份认证…" else status,
-                                result = if (revealedSecret.field == field) revealedSecret.result else null,
-                                revealing = revealedSecret.field == field,
-                                authenticationError = if (authenticationErrorField == field) authenticationError else null,
-                                onReveal = {
-                                    if (revealedSecret.field == field) hideSavedSecret()
-                                    else requestSavedSecret(field)
-                                },
-                                enabled = !accessGate.isBusy && !saving && !deletingSource,
-                                isPassword = isPassword
-                            )
-                            if (isPassword) {
-                                OutlinedSecureTextField(
-                                    state = passwordInput,
-                                    label = { Text("输入新密码") },
-                                    textObfuscationMode = credentialPasswordObfuscationMode(passwordInputVisible),
-                                    trailingIcon = {
-                                        IconButton(onClick = { passwordInputVisible = !passwordInputVisible }) {
-                                            Icon(
-                                                if (passwordInputVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                                contentDescription = if (passwordInputVisible) "隐藏新密码" else "显示新密码"
-                                            )
-                                        }
-                                    },
-                                    isError = "secrets.${field.value}" in errors,
-                                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
-                                        .onFocusChanged { focus ->
-                                            if (focus.isFocused && accessGate.isBusy) cancelAuthentication()
-                                        }
-                                )
-                                errors["secrets.${field.value}"]?.let {
-                                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                                }
-                            } else {
-                                OutlinedTextField(
-                                    value = cookieDraft.input,
-                                    onValueChange = { value ->
-                                        cookieDraft = cookieDraft.edit(value)
-                                        if (value.isNotEmpty() && revealedSecret.field == field) hideSavedSecret()
-                                        errors = errors - "secrets.${field.value}"
-                                        operationError = null
-                                    },
-                                    label = { Text("输入新 Cookie") },
-                                    visualTransformation = credentialCookieVisualTransformation(cookieInputVisible),
-                                    trailingIcon = {
-                                        IconButton(onClick = { cookieInputVisible = !cookieInputVisible }) {
-                                            Icon(
-                                                if (cookieInputVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                                contentDescription = if (cookieInputVisible) "隐藏新 Cookie" else "显示新 Cookie"
-                                            )
-                                        }
-                                    },
-                                    isError = "secrets.${field.value}" in errors,
-                                    supportingText = { errors["secrets.${field.value}"]?.let { Text(it, color = MaterialTheme.colorScheme.error) } },
-                                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp).heightIn(max = 220.dp)
-                                        .onFocusChanged { focus ->
-                                            if (focus.isFocused && accessGate.isBusy) cancelAuthentication()
-                                        },
-                                    singleLine = false,
-                                    minLines = 4,
-                                    maxLines = 6
-                                )
-                            }
-                            if (deleting) {
-                                TextButton(onClick = {
-                                    if (isPassword) passwordClearPending = false else cookieDraft = CredentialSecretDraft()
-                                }) { Text("撤销清除") }
-                            } else if (storedState != CredentialSecretState.NotConfigured || replacing) {
-                                TextButton(onClick = {
-                                    if (isPassword) {
-                                        passwordInput.edit { replace(0, length, "") }
-                                        passwordClearPending = true
-                                    } else cookieDraft = cookieDraft.clear()
-                                    cancelAuthentication()
-                                    hideSavedSecret()
-                                    errors = errors - "secrets.${field.value}"
-                                    operationError = null
-                                }) { Text("清除${definition.label}", color = MaterialTheme.colorScheme.error) }
-                            }
-                        }
-                    }
-                }
-            }
-            item {
-                existing?.takeIf { it.credentialType == CredentialType.GenericAccount }?.let { source ->
-                    CredentialSourceGroup(pageScope.elementModifier(1)) {
-                        NamedCredentialFields(source = source)
-                    }
-                }
-            }
-            item {
-                if (existing != null) {
-                    TextButton(
-                        onClick = {
-                            if (saving || deletingSource) return@TextButton
-                            onDiscardChangesConfirmationChange(
-                                ExtensionDiscardChangesConfirmation(
-                                    title = "删除凭据？",
-                                    message = "将删除凭据信息、已保存的敏感字段及相关授权。",
-                                    keepLabel = "取消",
-                                    discardLabel = "删除",
-                                    onKeepEditing = { onDiscardChangesConfirmationChange(null) },
-                                    onDiscard = {
-                                        val id = existing!!.id
-                                        onDiscardChangesConfirmationChange(null)
-                                        deletingSource = true
-                                        scope.launch {
-                                            val result = runCatching { withContext(Dispatchers.IO) { repository.delete(id) } }
-                                            deletingSource = false
-                                            result.onSuccess { deleted ->
-                                                if (deleted) {
-                                                    extensionManager.invalidateCredentialContext()
-                                                    leavePage()
-                                                } else operationError = "凭据不存在，未完成删除。"
-                                            }.onFailure { operationError = "无法完整删除凭据及敏感信息，请重试。" }
-                                        }
+                        Text(
+                            "仅供开发调试或在缺少平台登录扩展时手动准备账户；创建后可继续添加具名凭据字段。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedTextField(
+                            value = label,
+                            onValueChange = { label = it; errors = errors - "label" },
+                            label = { Text("账户名称") },
+                            isError = "label" in errors,
+                            supportingText = { errors["label"]?.let { Text(it) } },
+                            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                            singleLine = true
+                        )
+                        OutlinedTextField(
+                            value = realm,
+                            onValueChange = { realm = it; errors = errors - "realm" },
+                            label = { Text("服务标识（realm）") },
+                            isError = "realm" in errors,
+                            supportingText = {
+                                Text(
+                                    if ("realm" in errors) {
+                                        "请输入有效的服务域名，例如 music.example.com"
+                                    } else {
+                                        "用于限定账户所属服务范围，创建后不可修改"
                                     }
                                 )
+                            },
+                            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                            singleLine = true
+                        )
+                    }
+                }
+            } else {
+                val currentSource = existing!!
+                if (currentSource.isLegacyUnsupported) {
+                    item(key = "legacy-advanced") {
+                        OptionGroup(
+                            title = "旧版已停用凭据",
+                            modifier = pageScope.elementModifier(0, 1)
+                        ) {
+                            Text(
+                                "此记录不支持具名字段管理，请返回账户详情页面移除。",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                        },
-                        enabled = !saving && !deletingSource,
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text(if (deletingSource) "正在删除…" else "删除凭据", color = MaterialTheme.colorScheme.error) }
+                        }
+                    }
+                } else {
+                    item(key = "service-meta") {
+                        OptionGroup(
+                            title = "服务信息",
+                            modifier = pageScope.elementModifier(0, 2)
+                        ) {
+                            Text(
+                                currentSource.label,
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                "服务标识（realm）：${currentSource.realm.orEmpty()}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 4.dp)
+                            )
+                        }
+                    }
+                    item(key = "named-fields") {
+                        OptionGroup(
+                            title = "具名凭据字段",
+                            modifier = pageScope.elementModifier(1, 2)
+                        ) {
+                            NamedCredentialFields(source = currentSource)
+                        }
+                    }
                 }
             }
         }
-        }
-    }
-    if (!sourceLoading && !sourceLoadError && type != null) {
-        Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
-            Column(modifier = Modifier.fillMaxWidth().navigationBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 12.dp)) {
-                operationError?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(bottom = 8.dp))
-                }
-                Button(
-                    onClick = ::saveSource,
-                    enabled = dirty && !saving && !deletingSource,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
-                ) { Text(if (saving) "正在保存…" else "保存凭据") }
-            }
-        }
-    }
-    }
-}
 
-@Composable
-private fun CredentialSourcePublicFields(
-    type: CredentialType,
-    values: Map<CredentialFieldId, String>,
-    errors: Map<String, String>,
-    onChange: (CredentialFieldId, String) -> Unit
-) {
-    CredentialSourceContracts.publicFields(type).sortedBy { CredentialFieldDefinitions.get(it).order }.forEach { field ->
-        val definition = CredentialFieldDefinitions.get(field)
-        val error = errors[credentialSourcePublicFieldErrorKey(field)]
-        OutlinedTextField(
-            value = values[field].orEmpty(),
-            onValueChange = { onChange(field, it) },
-            label = { Text(definition.label) },
-            isError = error != null,
-            supportingText = {
-                when {
-                    error != null -> Text(error)
-                    type == CredentialType.WebDav && field == CredentialFieldId.Username -> Text("授权 WebDAV 扩展时需要")
-                    type == CredentialType.AccountPassword -> Text("至少填写一种扩展请求接受的账户标识")
-                }
-            },
-            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
-            singleLine = true
-        )
-    }
-}
-
-@Composable
-private fun CredentialSavedSecretRow(
-    label: String,
-    state: CredentialSecretState,
-    status: String,
-    result: CredentialSecretReadResult?,
-    revealing: Boolean,
-    authenticationError: String?,
-    onReveal: () -> Unit,
-    enabled: Boolean,
-    isPassword: Boolean
-) {
-    Column(modifier = Modifier.fillMaxWidth().padding(top = 16.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(label, style = MaterialTheme.typography.titleSmall)
-                Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            if (state == CredentialSecretState.Configured) {
-                IconButton(onClick = onReveal, enabled = enabled) {
-                    Icon(
-                        if (revealing) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                        contentDescription = if (revealing) "隐藏已保存的$label" else "认证后查看已保存的$label"
-                    )
+        if (isManualCreate && !sourceLoading) {
+            Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 20.dp, vertical = 12.dp)
+                ) {
+                    operationError?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(bottom = 8.dp)
+                        )
+                    }
+                    Button(
+                        onClick = ::createManualAccount,
+                        enabled = !saving,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                    ) { Text(if (saving) "正在创建…" else "创建并进入高级管理") }
                 }
             }
         }
-        if (revealing) when (result) {
-            is CredentialSecretReadResult.Available -> OutlinedTextField(
-                value = result.plaintext,
-                onValueChange = {},
-                readOnly = true,
-                label = { Text("已保存的$label（只读）") },
-                singleLine = isPassword,
-                minLines = if (isPassword) 1 else 3,
-                maxLines = if (isPassword) 1 else 6,
-                modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp)
-            )
-            is CredentialSecretReadResult.Unavailable -> Text("已保存的${label}不可用，请输入新值重新设置。", color = MaterialTheme.colorScheme.error)
-            CredentialSecretReadResult.NotConfigured -> Text("已保存的${label}已不存在，请输入新值重新设置。", color = MaterialTheme.colorScheme.error)
-            null -> Text("正在读取已保存的$label…", style = MaterialTheme.typography.bodySmall)
-        }
-        authenticationError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
     }
-}
-
-internal fun credentialSourceStatus(source: CredentialSource): String {
-    val requiredPublic = when (source.credentialType) {
-        CredentialType.WebDav -> listOf(CredentialFieldId.Endpoint, CredentialFieldId.Username)
-        CredentialType.AccountPassword -> emptyList()
-        CredentialType.GenericAccount -> emptyList()
-    }
-    val missingPublic = requiredPublic.any { source.publicFields[it].isNullOrBlank() } ||
-        (source.credentialType == CredentialType.AccountPassword && listOf(
-            CredentialFieldId.Username, CredentialFieldId.UserId, CredentialFieldId.Email, CredentialFieldId.Phone
-        ).all { source.publicFields[it].isNullOrBlank() })
-    val states = CredentialSourceContracts.secretFields(source.credentialType).map {
-        source.secretFieldStates[it] ?: CredentialSecretState.NotConfigured
-    }
-    return when {
-        missingPublic -> "需要补齐公开信息"
-        CredentialSecretState.Unavailable in states -> "敏感信息不可用，需重新设置"
-        states.all { it == CredentialSecretState.NotConfigured } -> "敏感信息尚未设置"
-        CredentialSecretState.NotConfigured in states -> "已保存部分敏感信息"
-        else -> "敏感信息已保存"
-    }
-}
-
-internal fun credentialTypeDescription(type: CredentialType): String = when (type) {
-    CredentialType.WebDav -> "用于 WebDAV 服务，填写服务器地址与用户名。"
-    CredentialType.AccountPassword -> "用于以用户名、邮箱、手机号或用户 ID 识别的账户。"
-    CredentialType.GenericAccount -> "用于指定服务的账户，可按扩展请求保存密码或 Cookie。"
-}
-
-internal fun credentialSourcePublicFieldErrorKey(field: CredentialFieldId): String =
-    "publicFields.${field.value}"
-
-internal fun credentialSecretInputMutation(input: CharSequence, deleteRequested: Boolean): CredentialSecretMutation = when {
-    input.isNotEmpty() -> CredentialSecretMutation.Replace(input.toString())
-    deleteRequested -> CredentialSecretMutation.Delete
-    else -> CredentialSecretMutation.Keep
-}
-
-internal fun credentialSecretDraftHasChanges(
-    passwordInput: CharSequence,
-    passwordDeleteRequested: Boolean,
-    cookieDraft: CredentialSecretDraft
-): Boolean = passwordInput.isNotEmpty() || passwordDeleteRequested ||
-    cookieDraft.mutation != CredentialSecretMutation.Keep
-
-internal fun credentialPasswordObfuscationMode(visible: Boolean): TextObfuscationMode =
-    if (visible) TextObfuscationMode.Visible else TextObfuscationMode.RevealLastTyped
-
-internal fun credentialCookieVisualTransformation(visible: Boolean): VisualTransformation =
-    if (visible) VisualTransformation.None else CookieMaskVisualTransformation
-
-internal object CookieMaskVisualTransformation : VisualTransformation {
-    override fun filter(text: AnnotatedString): TransformedText = TransformedText(
-        AnnotatedString(buildString(text.length) {
-            text.text.forEach { append(if (it == '\n' || it == '\r') it else '•') }
-        }),
-        OffsetMapping.Identity
-    )
-}
-
-@Composable
-private fun CredentialSourceGroup(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
-    Column(modifier = modifier.fillMaxWidth(), content = { content() })
-}
-
-internal fun credentialSourceSummary(source: CredentialSource): String = when (source.credentialType) {
-    CredentialType.WebDav -> listOfNotNull(source.publicFields[CredentialFieldId.Endpoint], source.publicFields[CredentialFieldId.Username]).joinToString(" · ").ifBlank { "未填写服务器和用户名" }
-    CredentialType.AccountPassword -> listOfNotNull(source.publicFields[CredentialFieldId.Username], source.publicFields[CredentialFieldId.Email], source.publicFields[CredentialFieldId.Phone], source.publicFields[CredentialFieldId.UserId]).firstOrNull() ?: "未填写身份标识"
-    CredentialType.GenericAccount -> listOfNotNull(source.realm, source.publicFields[CredentialFieldId.Account]).joinToString(" · ")
-}
-
-private tailrec fun Context.findFragmentActivity(): FragmentActivity? = when (this) {
-    is FragmentActivity -> this
-    is ContextWrapper -> baseContext.findFragmentActivity()
-    else -> null
 }

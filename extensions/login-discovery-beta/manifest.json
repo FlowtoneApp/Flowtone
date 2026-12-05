@@ -1,0 +1,42 @@
+{
+  "formatVersion": 2,
+  "id": "flowtone.test.login.beta",
+  "name": "示例音乐扩展 B",
+  "version": "0.1.0",
+  "author": "开发者 B",
+  "description": "用于验证同平台多扩展同名登录方法消歧及账户授权详情展示的最小测试扩展，不包含真实凭据或伪造登录结果。",
+  "entry": "main.js",
+  "capabilities": ["artist.avatar.lookup"],
+  "credentialRequests": [
+    {
+      "id": "session",
+      "type": "generic_account",
+      "realm": "music.example.com",
+      "label": "平台会话凭据",
+      "description": "用于验证账户详情页与扩展凭据授权关联展示",
+      "origin": "https://api.example.com",
+      "namedFields": [
+        {
+          "id": "cookie.session_id",
+          "type": "cookie",
+          "required": true,
+          "injection": "cookie",
+          "cookieName": "sid"
+        }
+      ]
+    }
+  ],
+  "loginMethods": [
+    {
+      "id": "oauth",
+      "realm": "music.example.com",
+      "platformName": "示例音乐平台 A",
+      "label": "OAuth 登录"
+    }
+  ],
+  "permissions": {
+    "network": {
+      "origins": ["https://api.example.com"]
+    }
+  }
+}

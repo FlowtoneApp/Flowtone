@@ -1,62 +1,91 @@
 package ink.tenqui.flowtone.data.online.credential
 
+/** 仅用于在重写 grants.json 时兼容保留旧版本 v1/v2 固定字段授权记录；不可用于新授权或运行时解析。 */
+internal data class LegacyFixedGrantContract(
+    val credentialType: String,
+    val requestedFieldIds: Set<String>,
+    val identityConstraints: Set<String>
+)
+
 /** Canonical permission scope saved at the time a user approves a request. */
-data class CredentialRequestContractSnapshot(
-    val credentialType: CredentialType,
+class CredentialRequestContractSnapshot internal constructor(
     val realm: String?,
-    val requestedFieldIds: Set<CredentialFieldId>,
-    val identityConstraints: Set<CredentialIdentifierType>,
-    val named: NamedCredentialRequestContract? = null
+    val named: NamedCredentialRequestContract? = null,
+    internal val legacyFixed: LegacyFixedGrantContract? = null
 ) {
+    constructor(
+        realm: String?,
+        named: NamedCredentialRequestContract? = null
+    ) : this(realm = realm, named = named, legacyFixed = null)
+
+    override fun equals(other: Any?): Boolean =
+        this === other || (other is CredentialRequestContractSnapshot &&
+            realm == other.realm &&
+            named == other.named &&
+            legacyFixed == other.legacyFixed)
+
+    override fun hashCode(): Int = java.util.Objects.hash(realm, named, legacyFixed)
+
+    override fun toString(): String =
+        "CredentialRequestContractSnapshot(realm=$realm, named=$named, legacyFixed=${legacyFixed != null})"
+    fun isUsableContract(): Boolean {
+        if (legacyFixed != null || named == null || realm == null) return false
+        val request = CredentialRequestDefinition(
+            id = "snapshot",
+            label = "snapshot",
+            description = "snapshot",
+            realm = realm,
+            named = named
+        )
+        return CredentialRequestValidator.validate(listOf(request)).isEmpty()
+    }
+
     fun isWellFormed(): Boolean {
-        if (named != null) {
-            if (credentialType != CredentialType.GenericAccount || requestedFieldIds.isNotEmpty() || identityConstraints.isNotEmpty()) return false
-            val request = CredentialRequestDefinition("snapshot", credentialType, "snapshot", description = "snapshot", realm = realm, named = named)
-            return CredentialRequestValidator.validate(listOf(request)).isEmpty()
-        }
+        if (legacyFixed == null) return isUsableContract()
+        if (named != null) return false
         val canonicalRealm = realm?.let(CredentialRealm::normalize)
         if (realm != canonicalRealm) return false
-        val expectedFields = when (credentialType) {
-            CredentialType.WebDav -> {
-                if (realm != null || identityConstraints.isNotEmpty()) return false
-                setOf(
-                    CredentialFieldId.Endpoint,
-                    CredentialFieldId.Username,
-                    CredentialFieldId.Password
-                )
+        val expectedFields = when (legacyFixed.credentialType) {
+            "webdav" -> {
+                if (realm != null || legacyFixed.identityConstraints.isNotEmpty()) return false
+                setOf("endpoint", "username", "password")
             }
 
-            CredentialType.AccountPassword -> {
-                if (realm != null || identityConstraints.isEmpty()) return false
-                identityConstraints.mapTo(mutableSetOf()) { it.fieldId } + CredentialFieldId.Password
+            "account_password" -> {
+                if (realm != null || legacyFixed.identityConstraints.isEmpty()) return false
+                if (!LegacyIdentityFields.keys.containsAll(legacyFixed.identityConstraints)) return false
+                legacyFixed.identityConstraints.mapTo(mutableSetOf()) { LegacyIdentityFields.getValue(it) } + "password"
             }
 
-            CredentialType.GenericAccount -> {
-                if (realm == null || !CredentialRealm.isValid(realm) || identityConstraints.isNotEmpty()) {
+            "generic_account" -> {
+                if (realm == null || !CredentialRealm.isValid(realm) || legacyFixed.identityConstraints.isNotEmpty()) {
                     return false
                 }
-                if (requestedFieldIds.isEmpty()) return false
-                if (requestedFieldIds.any {
-                        it !in setOf(CredentialFieldId.Account, CredentialFieldId.Password, CredentialFieldId.Cookie)
-                    }
-                ) return false
-                requestedFieldIds
+                if (legacyFixed.requestedFieldIds.isEmpty()) return false
+                if (legacyFixed.requestedFieldIds.any { it !in setOf("account", "password", "cookie") }) return false
+                legacyFixed.requestedFieldIds
             }
+
+            else -> return false
         }
-        return requestedFieldIds == expectedFields
+        return legacyFixed.requestedFieldIds == expectedFields
     }
 
     companion object {
+        private val LegacyIdentityFields = mapOf(
+            "username" to "username",
+            "user_id" to "userId",
+            "email" to "email",
+            "phone" to "phone"
+        )
+
         fun from(request: CredentialRequestDefinition): CredentialRequestContractSnapshot? {
             if (CredentialRequestValidator.validate(listOf(request)).isNotEmpty()) return null
             val contract = request.contract
             return CredentialRequestContractSnapshot(
-                credentialType = contract.credentialType,
-                realm = contract.realm?.let(CredentialRealm::normalize),
-                requestedFieldIds = contract.fields.mapTo(mutableSetOf()) { it.id },
-                identityConstraints = contract.identifiers.toSet(),
+                realm = CredentialRealm.normalize(contract.realm),
                 named = contract.named
-            ).takeIf(CredentialRequestContractSnapshot::isWellFormed)
+            ).takeIf(CredentialRequestContractSnapshot::isUsableContract)
         }
     }
 }
@@ -92,7 +121,7 @@ class CredentialGrantAuthorizationGate {
 
     @Synchronized
     fun begin(binding: CredentialGrantAuthorizationBinding): CredentialGrantAuthorizationToken? {
-        if (active != null || !binding.requestContract.isWellFormed()) return null
+        if (active != null || !binding.requestContract.isUsableContract()) return null
         keyguardConfirmationPending = false
         return CredentialGrantAuthorizationToken(nextNonce++, binding).also { active = it }
     }
@@ -158,4 +187,28 @@ data class CredentialGrantEvaluation(
 ) {
     val sourceReady: Boolean get() = sourceMatch?.fullyReady == true
     val usable: Boolean get() = authorizationValid && sourceReady
+}
+
+enum class AccountExtensionAuthorizationState {
+    Authorized,
+    CredentialUnavailable,
+    AuthorizationInvalid
+}
+
+data class AccountExtensionAuthorization(
+    val extensionId: String,
+    val extensionName: String,
+    val installed: ink.tenqui.flowtone.data.online.packageformat.InstalledExtension?,
+    val state: AccountExtensionAuthorizationState
+)
+
+data class AccountAuthorizationSummary(
+    val credentialSourceId: String,
+    val extensions: List<AccountExtensionAuthorization>
+) {
+    val authorizedExtensionCount: Int
+        get() = extensions.count { it.state != AccountExtensionAuthorizationState.AuthorizationInvalid }
+
+    val invalidExtensionCount: Int
+        get() = extensions.count { it.state == AccountExtensionAuthorizationState.AuthorizationInvalid }
 }

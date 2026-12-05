@@ -13,8 +13,8 @@ class NamedCredentialDeclarationTest {
 
     @Test fun parsesNormalizesAndSummarizesMultipleFields() {
         val request = parse()
-        assertEquals("https://api.example.com", request.named!!.origin)
-        assertEquals(2, request.named!!.fields.size)
+        assertEquals("https://api.example.com", request.named.origin)
+        assertEquals(2, request.named.fields.size)
         assertEquals(request.named, CredentialRequestContractSnapshot.from(request)!!.named)
         val summary = extensionCredentialContractDescription(request)
         assertTrue(summary.contains("cookie.session_key"))

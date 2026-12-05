@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import coil3.imageLoader
 import ink.tenqui.flowtone.data.online.configuration.ConfigurationRequirementLevel
+import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodDeclaration
 import ink.tenqui.flowtone.data.online.packageformat.ExtensionInstallPreview
 import ink.tenqui.flowtone.data.online.permission.NetworkSecurity
 import ink.tenqui.flowtone.ui.components.OptionGroup
@@ -72,8 +73,9 @@ internal fun ExtensionInstallScreen(
     val configurationViews = remember(preview) { extensionInstallConfigurationFields(preview) }
     val hasNetwork = preview.networkPermissions.isNotEmpty()
     val hasCredentials = credentialViews.isNotEmpty()
+    val hasLoginMethods = preview.loginMethods.isNotEmpty()
     val hasConfiguration = configurationViews.isNotEmpty()
-    val orderCount = 3 + listOf(preview.isUpdate, hasNetwork, hasCredentials, hasConfiguration).count { it }
+    val orderCount = 3 + listOf(preview.isUpdate, hasNetwork, hasCredentials, hasLoginMethods, hasConfiguration).count { it }
     var order = 0
 
     Column(modifier = modifier.fillMaxSize()) {
@@ -111,6 +113,12 @@ internal fun ExtensionInstallScreen(
                             preview.credentialRequests
                         )
                     },
+                    modifier = pageScope.elementModifier(order++, orderCount).padding(top = 26.dp)
+                )
+            }
+            if (hasLoginMethods) {
+                ExtensionPreviewLoginMethodsSection(
+                    methods = preview.loginMethods,
                     modifier = pageScope.elementModifier(order++, orderCount).padding(top = 26.dp)
                 )
             }
@@ -320,6 +328,7 @@ private fun ExtensionChangeGroup(title: String, items: ExtensionInstallChangeIte
         "功能" to items.capabilities,
         "网络" to items.networkPermissions,
         "凭据" to items.credentialRequests,
+        "登录方式" to items.loginMethods,
         "配置" to items.configurationFields
     ).forEach { (category, values) ->
         values.forEach { value ->
@@ -376,19 +385,14 @@ private fun ExtensionPreviewCredentialsSection(
                 Column {
                     Text(request.label, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
                     Text(
-                        "${request.typeLabel} · ${extensionRequirementLabel(request.requirement)}",
+                        extensionRequirementLabel(request.requirement),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 4.dp)
                     )
-                    request.realm?.let { realm ->
-                        Text("服务：$realm", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
-                    }
+                    Text("服务：${request.realm}", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
                     Text("请求字段：${request.fields.joinToString("、")}", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
-                    request.identityConstraint?.let { constraint ->
-                        Text(constraint, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
-                    }
-                    request.description?.takeIf(String::isNotBlank)?.let { description ->
+                    request.description.takeIf(String::isNotBlank)?.let { description ->
                         Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 5.dp))
                     }
                 }
@@ -405,6 +409,35 @@ private fun ExtensionPreviewCredentialsSection(
         }
         Text(
             "安装扩展不等于授权使用账户凭据。安装后仍需在凭据授权页面由你明确选择并确认。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 9.dp)
+        )
+    }
+}
+
+@Composable
+private fun ExtensionPreviewLoginMethodsSection(
+    methods: List<ExtensionLoginMethodDeclaration>,
+    modifier: Modifier = Modifier
+) {
+    OptionGroup(title = "登录方式声明 · ${methods.size} 项", modifier = modifier) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            methods.forEachIndexed { index, method ->
+                Column {
+                    Text(method.label, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                    Text(
+                        "平台：${method.platformName}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 3.dp)
+                    )
+                }
+                if (index != methods.lastIndex) HorizontalDivider(Modifier.padding(vertical = 10.dp))
+            }
+        }
+        Text(
+            "安装扩展不会自动访问任何账户凭据；当前版本仅登记登录方式入口。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 9.dp)

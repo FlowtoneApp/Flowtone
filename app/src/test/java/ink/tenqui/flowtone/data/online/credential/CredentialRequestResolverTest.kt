@@ -26,7 +26,7 @@ class CredentialRequestResolverTest {
         val sourceStore = CredentialSourceStore(root.resolve("sources")) { "cs_test-account" }
         val secrets = CredentialSecretStore(root.resolve("secrets"), Keys())
         val sources = CredentialSourceRepository(sourceStore, secrets, grantStore)
-        val account = sourceStore.create(CredentialSourceInput(CredentialType.GenericAccount, "Test", realm = "example.com"))
+        val account = sourceStore.create(CredentialSourceInput("Test", realm = "example.com"))
         val descriptor = ExtensionManifestParser.parseNormalized("""{"formatVersion":2,"id":"test.extension","name":"Test","version":"1","author":"Test","entry":"main.js","capabilities":["artist.avatar.lookup"],"credentialRequests":[{"id":"session","type":"generic_account","label":"Session","realm":"example.com","description":"Test","origin":"https://api.example.com","namedFields":$fields}],"permissions":{"network":{"origins":["https://api.example.com","https://other.example.com"]}}}""")
         var installed = InstalledExtension(descriptor, root, true, UUID.randomUUID().toString())
         val repository = CredentialGrantRepository(grantStore, sources)
@@ -142,7 +142,11 @@ class CredentialRequestResolverTest {
         f.admission().use { a ->
             f.installed = f.installed.copy(descriptor = f.installed.descriptor.copy(networkPermissions = emptySet()))
             assertError(CredentialResolutionError.CREDENTIAL_ORIGIN_DENIED) { f.commit(a) }
-            val legacy = CredentialRequestContractSnapshot(CredentialType.GenericAccount, "example.com", setOf(CredentialFieldId.Cookie), emptySet())
+            val legacy = CredentialRequestContractSnapshot(
+                realm = "example.com",
+                named = null,
+                legacyFixed = LegacyFixedGrantContract("generic_account", setOf("cookie"), emptySet())
+            )
             val previous = f.grantStore.find("test.extension", "session")!!
             f.grantStore.putOrReplace(previous.copy(requestContract = legacy))
             assertError(CredentialResolutionError.CREDENTIAL_NOT_AUTHORIZED) { f.commit(a) }

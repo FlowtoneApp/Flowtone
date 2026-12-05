@@ -45,26 +45,27 @@ internal class CredentialRequestResolver(
                 val request = installed.descriptor.credentialRequests.firstOrNull { it.id == requestId }
                     ?: fail(CredentialResolutionError.CREDENTIAL_NOT_AUTHORIZED)
                 val snapshot = CredentialRequestContractSnapshot.from(request)
-                if (snapshot == null || snapshot != grant.requestContract || snapshot.named == null) {
+                if (snapshot == null || snapshot != grant.requestContract || !snapshot.isUsableContract()) {
                     fail(CredentialResolutionError.CREDENTIAL_NOT_AUTHORIZED)
                 }
+                val named = requireNotNull(snapshot.named)
                 val uri = runCatching { URI(targetUrl) }.getOrNull()
                     ?: fail(CredentialResolutionError.CREDENTIAL_ORIGIN_DENIED)
                 if (!uri.scheme.equals("https", true) || uri.host == null || uri.rawUserInfo != null || uri.rawFragment != null) {
                     fail(CredentialResolutionError.CREDENTIAL_ORIGIN_DENIED)
                 }
                 val origin = runCatching { CredentialTargetOrigin.normalize(uri.scheme + "://" + uri.rawAuthority) }.getOrNull()
-                if (origin != snapshot.named.origin) fail(CredentialResolutionError.CREDENTIAL_ORIGIN_DENIED)
+                if (origin != named.origin) fail(CredentialResolutionError.CREDENTIAL_ORIGIN_DENIED)
                 try { ExtensionNetworkAccessPolicy(installed.descriptor.networkPermissions).requireAllowed(targetUrl) }
                 catch (_: Exception) { fail(CredentialResolutionError.CREDENTIAL_ORIGIN_DENIED) }
                 val source = sources.get(grant.credentialSourceId) ?: fail(CredentialResolutionError.CREDENTIAL_NOT_AUTHORIZED)
-                if (source.credentialType != CredentialType.GenericAccount || source.realm != snapshot.realm) {
+                if (source.isLegacyUnsupported || source.realm != snapshot.realm) {
                     fail(CredentialResolutionError.CREDENTIAL_NOT_AUTHORIZED)
                 }
                 val available = sources.namedSecretFields(source.id).associateBy { it.field.id }
                 val cookies = mutableListOf<String>()
                 var bearer: String? = null
-                for (field in snapshot.named.fields.sortedBy { it.id }) {
+                for (field in named.fields.sortedBy { it.id }) {
                     val stored = available[field.id]
                     if (stored?.oauthRestricted == true) {
                         if (field.required) fail(CredentialResolutionError.CREDENTIAL_SCHEME_UNSUPPORTED)

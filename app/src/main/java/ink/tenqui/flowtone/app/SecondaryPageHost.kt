@@ -67,6 +67,8 @@ import ink.tenqui.flowtone.ui.screens.ExtensionSettingsScreen
 import ink.tenqui.flowtone.ui.screens.ExtensionConfigurationScreen
 import ink.tenqui.flowtone.ui.screens.ExtensionCredentialGrantsScreen
 import ink.tenqui.flowtone.ui.screens.ExtensionCredentialSourcePickerScreen
+import ink.tenqui.flowtone.ui.screens.CredentialAccountDetailScreen
+import ink.tenqui.flowtone.ui.screens.CredentialPlatformLoginScreen
 import ink.tenqui.flowtone.ui.screens.CredentialSourcesScreen
 import ink.tenqui.flowtone.ui.screens.CredentialSourceEditScreen
 import ink.tenqui.flowtone.data.online.packageformat.ExtensionInstallPreview
@@ -195,7 +197,10 @@ internal fun SecondaryPageHost(
     onFullTitleRequest: (String) -> Unit = {},
     onCloseSecondaryPage: () -> Unit,
     onOpenCredentialSources: () -> Unit,
+    onOpenCredentialPlatformLogin: (String, String) -> Unit,
+    onOpenCredentialAccountDetail: (String) -> Unit,
     onOpenCredentialSourceEdit: (String?) -> Unit,
+    onCreatedCredentialAccount: (String) -> Unit,
     pendingExtensionPreview: ExtensionInstallPreview?,
     onOpenExtensionInstall: (ExtensionInstallPreview) -> Unit,
     onOpenExtensionSettings: (InstalledExtension) -> Unit,
@@ -308,15 +313,39 @@ internal fun SecondaryPageHost(
             )
             SecondaryPage.CredentialSources -> CredentialSourcesScreen(
                 pageScope = pageScope,
-                onOpenSource = onOpenCredentialSourceEdit,
+                onOpenAccountDetail = onOpenCredentialAccountDetail,
+                onOpenPlatformLogin = onOpenCredentialPlatformLogin,
+                onOpenAdvanced = onOpenCredentialSourceEdit,
                 modifier = Modifier.fillMaxSize().rightSwipeBackGesture(onCloseSecondaryPage)
             )
+
+            SecondaryPage.CredentialPlatformLogin -> (destination as? SecondaryDestination.CredentialPlatformLogin)?.let { login ->
+                CredentialPlatformLoginScreen(
+                    realm = login.realm,
+                    fallbackPlatformName = login.fallbackPlatformName,
+                    pageScope = pageScope,
+                    modifier = Modifier.fillMaxSize().rightSwipeBackGesture(onCloseSecondaryPage)
+                )
+            }
+
+            SecondaryPage.CredentialAccountDetail -> (destination as? SecondaryDestination.CredentialAccountDetail)?.let { detail ->
+                CredentialAccountDetailScreen(
+                    sourceId = detail.sourceId,
+                    pageScope = pageScope,
+                    onOpenExtensionCredentialGrants = onOpenExtensionCredentialGrants,
+                    onOpenAdvanced = { onOpenCredentialSourceEdit(detail.sourceId) },
+                    onBack = onCloseSecondaryPage,
+                    onDiscardChangesConfirmationChange = onExtensionDiscardChangesConfirmationChange,
+                    modifier = Modifier.fillMaxSize().rightSwipeBackGesture(onCloseSecondaryPage)
+                )
+            }
 
             SecondaryPage.CredentialSourceEdit -> (destination as? SecondaryDestination.CredentialSourceEdit)?.let {
                 CredentialSourceEditScreen(
                     sourceId = it.sourceId,
                     pageScope = pageScope,
                     onBack = onCloseSecondaryPage,
+                    onCreatedAccount = onCreatedCredentialAccount,
                     onBackActionChange = { requestBack ->
                         credentialSourceEditRequestBack = requestBack
                         onSettingsBackActionChange(requestBack)

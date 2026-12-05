@@ -13,12 +13,11 @@ import ink.tenqui.flowtone.data.online.configuration.ConfigurationSchema
 import ink.tenqui.flowtone.data.online.configuration.ConfigurationSchemaValidator
 import ink.tenqui.flowtone.data.online.configuration.ConfigurationValue
 import ink.tenqui.flowtone.data.online.credential.CredentialAtLeastOneGroup
-import ink.tenqui.flowtone.data.online.credential.CredentialFieldId
-import ink.tenqui.flowtone.data.online.credential.CredentialIdentifierType
 import ink.tenqui.flowtone.data.online.credential.CredentialRealm
 import ink.tenqui.flowtone.data.online.credential.CredentialRequestDefinition
 import ink.tenqui.flowtone.data.online.credential.CredentialRequestValidator
-import ink.tenqui.flowtone.data.online.credential.CredentialType
+import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodDeclaration
+import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodValidator
 import ink.tenqui.flowtone.data.online.credential.NamedSecretType
 import ink.tenqui.flowtone.data.online.credential.NamedCredentialRequestField
 import ink.tenqui.flowtone.data.online.credential.NamedCredentialRequestContract
@@ -29,12 +28,6 @@ import ink.tenqui.flowtone.data.online.permission.NetworkOriginPermissionParser
 import org.json.JSONObject
 
 internal object ExtensionManifestV2Parser {
-    private data class ParsedCredentialContract(
-        val identifiers: List<CredentialIdentifierType> = emptyList(),
-        val realm: String? = null,
-        val genericFieldIds: List<CredentialFieldId> = emptyList()
-    )
-
     private val LegacyCapabilityIds = setOf(
         "artist_avatar",
         "artist_metadata",
@@ -44,7 +37,14 @@ internal object ExtensionManifestV2Parser {
     )
 
     fun parse(json: JSONObject): NormalizedExtensionDescriptor {
-        val capabilityIds = with(ExtensionManifestJson) { json.stringList("capabilities") }
+        val loginMethods = parseLoginMethods(json)
+        val capabilityIds = if (json.has("capabilities")) {
+            with(ExtensionManifestJson) { json.stringList("capabilities") }
+        } else if (loginMethods.isNotEmpty()) {
+            emptyList()
+        } else {
+            with(ExtensionManifestJson) { json.stringList("capabilities") }
+        }
         require(capabilityIds.none { it in LegacyCapabilityIds }) {
             "Manifest v2 不能声明 legacy capability"
         }
@@ -54,20 +54,15 @@ internal object ExtensionManifestV2Parser {
         val knownCapabilities = capabilityIds.mapNotNull(AtomicCapabilityId::fromValue).toSet()
         val unknownCapabilities = capabilityIds.filter { AtomicCapabilityId.fromValue(it) == null }.distinct()
         val configuration = parseConfiguration(json.optJSONObject("configuration"))
-        val parsedCredentialRequests = parseCredentialRequests(json)
+        val credentialRequests = parseCredentialRequests(json)
         val credentialAtLeastOneGroups = parseCredentialAtLeastOneGroups(json)
-        CredentialRequestValidator.requireValid(parsedCredentialRequests, credentialAtLeastOneGroups)
-        val credentialRequests = parsedCredentialRequests.map { request ->
-            if (request.credentialType == CredentialType.GenericAccount) {
-                request.copy(genericFieldIds = request.contract.fields.map { it.id })
-            } else {
-                request
-            }
-        }
+        CredentialRequestValidator.requireValid(credentialRequests, credentialAtLeastOneGroups)
+        ExtensionLoginMethodValidator.requireValid(loginMethods)
         val networkPermissions = parseNetworkPermissions(json)
         val manifest = ExtensionManifestJson.commonManifest(
             json = json,
-            capabilities = capabilityIds
+            capabilities = capabilityIds,
+            hasLoginMethods = loginMethods.isNotEmpty()
         )
         return NormalizedExtensionDescriptor(
             manifest = manifest,
@@ -76,7 +71,8 @@ internal object ExtensionManifestV2Parser {
             configurationSchema = configuration,
             credentialRequests = credentialRequests,
             networkPermissions = networkPermissions,
-            credentialAtLeastOneGroups = credentialAtLeastOneGroups
+            credentialAtLeastOneGroups = credentialAtLeastOneGroups,
+            loginMethods = loginMethods
         )
     }
 
@@ -177,87 +173,52 @@ internal object ExtensionManifestV2Parser {
         val requests = json.optJSONArray("credentialRequests")?.let { array ->
             List(array.length()) { index ->
                 val item = array.getJSONObject(index)
-                val type = CredentialType.fromValue(item.getString("type").lowercase())
-                    ?: throw IllegalArgumentException("未知 credential request type")
-                val named = if (item.has("namedFields") || item.has("origin")) {
-                    require(type == CredentialType.GenericAccount && !item.has("fields"))
-                    require(item.opt("description") is String && item.getString("description").isNotBlank())
-                    val array = item.getJSONArray("namedFields")
-                    require(array.length() in 1..16)
-                    val fields = List(array.length()) { fieldIndex ->
-                        val field = array.getJSONObject(fieldIndex)
-                        val fieldType = when (field.getString("type")) {
-                            "cookie" -> NamedSecretType.Cookie
-                            "token" -> NamedSecretType.Token
-                            "opaque" -> NamedSecretType.Opaque
-                            else -> throw IllegalArgumentException("未知具名字段类型")
-                        }
-                        val injection = when (field.getString("injection")) {
-                            "cookie" -> CredentialInjection.Cookie
-                            "bearer" -> CredentialInjection.Bearer
-                            else -> throw IllegalArgumentException("未知认证方式")
-                        }
-                        require(field.opt("required") is Boolean)
-                        require(!field.has("cookieName") || field.opt("cookieName") is String)
-                        NamedCredentialRequestField(field.getString("id"), fieldType, field.getBoolean("required"), injection,
-                            if (field.has("cookieName")) field.getString("cookieName") else null)
-                    }
-                    require(fields.map { it.id }.distinct().size == fields.size)
-                    NamedCredentialRequestContract(CredentialTargetOrigin.normalize(item.getString("origin")), fields.toSet())
-                } else null
-                val contract = when (type) {
-                    CredentialType.WebDav -> {
-                        require(!item.has("realm")) {
-                            "WebDAV credential request 不允许 realm"
-                        }
-                        require(!item.has("fields")) {
-                            "WebDAV credential request 不允许 fields"
-                        }
-                        require(!item.has("identifiers")) {
-                            "WebDAV credential request 不允许 identifiers"
-                        }
-                        ParsedCredentialContract()
-                    }
-
-                    CredentialType.AccountPassword -> {
-                        require(!item.has("realm")) {
-                            "AccountPassword credential request 不允许 realm"
-                        }
-                        require(!item.has("fields")) {
-                            "AccountPassword credential request 不允许 fields"
-                        }
-                        val identifiersJson = item.optJSONArray("identifiers")
-                            ?: throw IllegalArgumentException(
-                                "AccountPassword credential request 必须声明 identifiers"
-                            )
-                        val identifiers = List(identifiersJson.length()) { identifierIndex ->
-                            val value = identifiersJson.getString(identifierIndex)
-                            CredentialIdentifierType.fromValue(value)
-                                ?: throw IllegalArgumentException("未知 credential identifier")
-                        }
-                        ParsedCredentialContract(identifiers = identifiers)
-                    }
-
-                    CredentialType.GenericAccount -> {
-                        require(!item.has("identifiers")) {
-                            "GenericAccount credential request 不允许 identifiers"
-                        }
-                        require(item.has("realm")) {
-                            "GenericAccount credential request 必须声明 realm"
-                        }
-                        val fieldsJson = item.optJSONArray("fields")
-                        require(fieldsJson != null || named != null) { "GenericAccount credential request 必须声明字段" }
-                        val fields = List(fieldsJson?.length() ?: 0) { fieldIndex ->
-                            val value = fieldsJson!!.getString(fieldIndex)
-                            CredentialFieldId.fromValue(value)
-                                ?: throw IllegalArgumentException("未知 generic account credential field")
-                        }
-                        ParsedCredentialContract(
-                            realm = CredentialRealm.normalize(item.getString("realm")),
-                            genericFieldIds = fields
-                        )
-                    }
+                val type = item.getString("type").lowercase()
+                require(type == "generic_account") {
+                    "不支持的凭据请求类型：$type"
                 }
+                require(!item.has("fields") && !item.has("identifiers")) {
+                    "不支持旧式固定凭据字段声明"
+                }
+                require(item.has("realm")) {
+                    "凭据请求必须声明 realm"
+                }
+                require(item.has("origin") && item.has("namedFields")) {
+                    "凭据请求必须声明 origin 与 namedFields"
+                }
+                require(item.opt("description") is String && item.getString("description").isNotBlank()) {
+                    "具名凭据请求必须声明非空 description"
+                }
+                val namedArray = item.getJSONArray("namedFields")
+                require(namedArray.length() in 1..16) { "具名字段数量超出允许范围" }
+                val fields = List(namedArray.length()) { fieldIndex ->
+                    val field = namedArray.getJSONObject(fieldIndex)
+                    val fieldType = when (field.getString("type")) {
+                        "cookie" -> NamedSecretType.Cookie
+                        "token" -> NamedSecretType.Token
+                        "opaque" -> NamedSecretType.Opaque
+                        else -> throw IllegalArgumentException("未知具名字段类型")
+                    }
+                    val injection = when (field.getString("injection")) {
+                        "cookie" -> CredentialInjection.Cookie
+                        "bearer" -> CredentialInjection.Bearer
+                        else -> throw IllegalArgumentException("未知认证方式")
+                    }
+                    require(field.opt("required") is Boolean)
+                    require(!field.has("cookieName") || field.opt("cookieName") is String)
+                    NamedCredentialRequestField(
+                        id = field.getString("id"),
+                        type = fieldType,
+                        required = field.getBoolean("required"),
+                        injection = injection,
+                        cookieName = if (field.has("cookieName")) field.getString("cookieName") else null
+                    )
+                }
+                require(fields.map { it.id }.distinct().size == fields.size) { "具名字段 ID 不能重复" }
+                val named = NamedCredentialRequestContract(
+                    origin = CredentialTargetOrigin.normalize(item.getString("origin")),
+                    fields = fields.toSet()
+                )
                 val requirement = item.optionalText("requirement")?.let(::parseRequirement)
                 val legacyRequired = item.optBoolean("required", false)
                 require(!legacyRequired || requirement == null ||
@@ -265,13 +226,10 @@ internal object ExtensionManifestV2Parser {
                 ) { "required=true 只能与 runtime_required 同时使用" }
                 CredentialRequestDefinition(
                     id = item.getString("id"),
-                    credentialType = type,
                     label = item.getString("label"),
                     required = legacyRequired || requirement == ExtensionRequirementLevel.RuntimeRequired,
-                    description = item.optionalText("description"),
-                    identifiers = contract.identifiers,
-                    realm = contract.realm,
-                    genericFieldIds = contract.genericFieldIds,
+                    description = item.getString("description"),
+                    realm = CredentialRealm.normalize(item.getString("realm")),
                     requirement = requirement,
                     named = named
                 )
@@ -299,6 +257,31 @@ internal object ExtensionManifestV2Parser {
                 }
                 else -> throw IllegalArgumentException("credentialAtLeastOne group 格式无效")
             }
+        }
+    }
+
+    private val LoginMethodAllowedKeys = setOf("id", "realm", "platformName", "label")
+
+    private fun parseLoginMethods(json: JSONObject): List<ExtensionLoginMethodDeclaration> {
+        if (!json.has("loginMethods")) return emptyList()
+        val raw = json.opt("loginMethods")
+        require(raw is org.json.JSONArray) { "loginMethods 必须是数组" }
+        return List(raw.length()) { index ->
+            val entry = raw.opt(index) as? JSONObject
+                ?: throw IllegalArgumentException("loginMethods[$index] 必须是对象")
+            val keys = entry.keys().asSequence().toSet()
+            require(keys == LoginMethodAllowedKeys) {
+                "loginMethods[$index] 字段集合非法，仅允许 id、realm、platformName、label"
+            }
+            LoginMethodAllowedKeys.forEach { key ->
+                require(entry.opt(key) is String) { "loginMethods[$index].$key 必须是字符串" }
+            }
+            ExtensionLoginMethodDeclaration(
+                id = entry.getString("id"),
+                realm = CredentialRealm.normalize(entry.getString("realm")),
+                platformName = entry.getString("platformName").trim(),
+                label = entry.getString("label").trim()
+            )
         }
     }
 

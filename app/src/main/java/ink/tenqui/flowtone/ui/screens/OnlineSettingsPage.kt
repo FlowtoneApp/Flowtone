@@ -28,6 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import ink.tenqui.flowtone.data.online.capability.ExtensionRuntimeCapabilityPolicy
 import ink.tenqui.flowtone.data.online.packageformat.InstalledExtension
 import ink.tenqui.flowtone.ui.components.OptionGroup
 
@@ -121,15 +122,15 @@ internal fun OnlineSettingsPage(
         }
         item(key = "credentials-heading") {
             OnlineSectionHeading(
-                title = "凭据",
-                subtitle = "管理在线服务使用的账户凭据",
+                title = "凭据与登录",
+                subtitle = "管理在线服务账户、扩展授权与平台登录方式",
                 modifier = elementModifier(1).padding(top = 24.dp, bottom = 8.dp)
             )
         }
         item(key = "credentials") {
             OnlineManagementEntry(
-                title = "你的凭据",
-                subtitle = "创建和管理在线服务账户凭据",
+                title = "凭据与登录",
+                subtitle = "查看已保存账户、扩展授权与可用音乐平台",
                 onClick = onOpenCredentialSources,
                 modifier = elementModifier(2)
             ) {
@@ -162,12 +163,16 @@ private fun InstalledExtensionLine(
             }
         }
         Column(modifier = Modifier.weight(1f).padding(start = 14.dp)) {
+            val requiresRuntime = ExtensionRuntimeCapabilityPolicy
+                .registrationRequirements(installed.descriptor.canonicalCapabilities)
+                .requiresRuntime
+            val runtimeUnavailable = requiresRuntime && !installed.runtimeAvailable
             Text(manifest.name, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text("版本 ${manifest.version}" +
-                if (!installed.runtimeAvailable) " · 运行环境不可用" else "",
+                if (runtimeUnavailable) " · 运行环境不可用" else "",
                 style = MaterialTheme.typography.bodySmall,
-                color = if (installed.runtimeAvailable) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                color = if (!runtimeUnavailable) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
                 maxLines = 2, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(top = 3.dp))
         }

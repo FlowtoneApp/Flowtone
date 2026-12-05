@@ -1,115 +1,63 @@
 package ink.tenqui.flowtone.data.online.credential
 
+import ink.tenqui.flowtone.ui.screens.credentialSourceStatus
+import ink.tenqui.flowtone.ui.screens.credentialSourceSummary
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import ink.tenqui.flowtone.ui.screens.credentialSourcePublicFieldErrorKey
-import ink.tenqui.flowtone.ui.screens.credentialSourceSummary
 
 class CredentialSourceTest {
     @Test
-    fun sourceValidationAllowsOnlyHostOwnedPublicFields() {
-        val webDav = source(CredentialType.WebDav, fields = mapOf(
-            CredentialFieldId.Endpoint to "https://nas.example.com",
-            CredentialFieldId.Username to "tenqui"
-        ))
-        val accountPassword = source(CredentialType.AccountPassword, fields = mapOf(
-            CredentialFieldId.Email to "user@example.com"
-        ))
-
-        assertTrue(CredentialSourceValidator.validate(webDav).isEmpty())
-        assertTrue(CredentialSourceValidator.validate(accountPassword).isEmpty())
-        assertTrue(CredentialSourceValidator.validate(
-            webDav.copy(publicFields = webDav.publicFields + (CredentialFieldId.Account to "wrong"))
-        ).isNotEmpty())
-        assertTrue(CredentialSourceValidator.validate(
-            accountPassword.copy(publicFields = mapOf(CredentialFieldId.Endpoint to "https://wrong.example"))
-        ).isNotEmpty())
-    }
-
-    @Test
-    fun webDavEndpointIsRequiredAndMustBeHttpOrHttpsUrl() {
-        val emptyEndpoint = CredentialSourceInput(
-            credentialType = CredentialType.WebDav,
-            label = "NAS",
-            publicFields = mapOf(CredentialFieldId.Username to "tenqui")
-        )
-        val invalidEndpoint = emptyEndpoint.copy(
-            publicFields = emptyEndpoint.publicFields + (CredentialFieldId.Endpoint to "nas.example.com")
-        )
-        val validEndpoint = invalidEndpoint.copy(
-            publicFields = invalidEndpoint.publicFields + (CredentialFieldId.Endpoint to "https://nas.example.com/dav")
-        )
-
+    fun accountInputRequiresLabelAndValidHostnameRealm() {
         assertEquals(
-            "请输入 WebDAV 地址",
-            CredentialSourceValidator.validateInput(emptyEndpoint)
-                .single { it.field == "publicFields.endpoint" }
+            "请输入凭证名称",
+            CredentialSourceValidator.validateInput(CredentialSourceInput("  ", "music.example.com"))
+                .single { it.field == "label" }
                 .reason
         )
-        assertEquals(
-            "请输入有效的 HTTP 或 HTTPS 地址",
-            CredentialSourceValidator.validateInput(invalidEndpoint)
-                .single { it.field == "publicFields.endpoint" }
-                .reason
-        )
-        assertTrue(CredentialSourceValidator.validateInput(validEndpoint).isEmpty())
-        assertEquals(
-            "publicFields.endpoint",
-            credentialSourcePublicFieldErrorKey(CredentialFieldId.Endpoint)
-        )
-
-        val root = Files.createTempDirectory("credential-sources-invalid")
-        val result = runCatching {
-            CredentialSourceStore(root.toFile()).create(invalidEndpoint)
+        listOf("", "  ", "https://music.example.com", "music.example.com/path", "localhost").forEach { badRealm ->
+            assertTrue(
+                badRealm,
+                CredentialSourceValidator.validateInput(CredentialSourceInput("Music", badRealm))
+                    .any { it.field == "realm" }
+            )
         }
-        assertTrue(result.isFailure)
-        assertTrue(CredentialSourceStore(root.toFile()).list().isEmpty())
-    }
-
-    @Test
-    fun genericAccountRequiresRealmAndRejectsStructuredIdentifiers() {
-        val missingRealm = source(CredentialType.GenericAccount, fields = mapOf(CredentialFieldId.Account to "user"))
-        val foreign = source(
-            CredentialType.GenericAccount,
-            realm = "music.163.com",
-            fields = mapOf(CredentialFieldId.Username to "user")
+        assertTrue(
+            CredentialSourceValidator.validateInput(
+                CredentialSourceInput("Music", " MUSIC.163.COM ")
+            ).isEmpty()
         )
-
-        assertTrue(CredentialSourceValidator.validate(missingRealm).any { it.field == "realm" })
-        assertTrue(CredentialSourceValidator.validate(foreign).any { it.field == "publicFields.username" })
     }
 
     @Test
-    fun storeCreatesUpdatesReadsAndDeletesOnlyPublicMetadata() {
+    fun storeCreatesUpdatesLabelRejectsRealmMutationAndDeletes() {
         val root = Files.createTempDirectory("credential-sources").toFile()
         val store = CredentialSourceStore(root, nextId = { "cs_test-source" })
         val created = store.create(
             CredentialSourceInput(
-                credentialType = CredentialType.WebDav,
-                label = "My NAS",
-                publicFields = mapOf(
-                    CredentialFieldId.Endpoint to "https://nas.example.com",
-                    CredentialFieldId.Username to "tenqui"
-                )
+                label = "  Music Account  ",
+                realm = " MUSIC.163.COM "
             )
         )
 
+        assertEquals("Music Account", created.label)
+        assertEquals("music.163.com", created.realm)
+        assertFalse(created.isLegacyUnsupported)
         assertEquals(created, store.get(created.id))
         assertEquals(listOf(created), store.list())
-        assertEquals(
+
+        val renamed = store.update(
             created.id,
-            store.update(
-                created.id,
-                CredentialSourceInput(
-                    credentialType = CredentialType.WebDav,
-                    label = "Renamed NAS",
-                    publicFields = created.publicFields
-                )
-            ).id
+            CredentialSourceInput(label = "Renamed Account", realm = "music.163.com")
+        )
+        assertEquals("Renamed Account", renamed.label)
+        assertTrue(
+            runCatching {
+                store.update(created.id, CredentialSourceInput(label = "Renamed Account", realm = "other.example.com"))
+            }.isFailure
         )
         assertFalse(root.resolve("sources.json").readText().contains("password", ignoreCase = true))
         assertFalse(root.resolve("sources.json").readText().contains("cookie", ignoreCase = true))
@@ -123,10 +71,8 @@ class CredentialSourceTest {
         val store = CredentialSourceStore(root, nextId = { "cs_restart-source" })
         val created = store.create(
             CredentialSourceInput(
-                credentialType = CredentialType.GenericAccount,
                 label = "Music",
-                realm = " MUSIC.163.COM ",
-                publicFields = mapOf(CredentialFieldId.Account to "tenqui")
+                realm = " MUSIC.163.COM "
             )
         )
 
@@ -136,26 +82,13 @@ class CredentialSourceTest {
     }
 
     @Test
-    fun updateCannotChangeSourceType() {
-        val root = Files.createTempDirectory("credential-sources").toFile()
-        val store = CredentialSourceStore(root, nextId = { "cs_type-source" })
-        val created = store.create(CredentialSourceInput(CredentialType.AccountPassword, "Account"))
-
-        val result = runCatching {
-            store.update(created.id, CredentialSourceInput(CredentialType.WebDav, "Account"))
-        }
-
-        assertTrue(result.isFailure)
-    }
-
-    @Test
     fun storeGeneratesUniqueIds() {
         val root = Files.createTempDirectory("credential-sources").toFile()
         val ids = listOf("cs_first-source", "cs_second-source").iterator()
         val store = CredentialSourceStore(root, nextId = { ids.next() })
 
-        val first = store.create(CredentialSourceInput(CredentialType.AccountPassword, "First"))
-        val second = store.create(CredentialSourceInput(CredentialType.AccountPassword, "Second"))
+        val first = store.create(CredentialSourceInput("First", "one.example.com"))
+        val second = store.create(CredentialSourceInput("Second", "two.example.com"))
 
         assertFalse(first.id == second.id)
     }
@@ -171,230 +104,98 @@ class CredentialSourceTest {
     }
 
     @Test
-    fun listPresentationDoesNotExposeSecretValues() {
-        val source = source(
-            CredentialType.GenericAccount,
-            realm = "music.163.com",
-            fields = mapOf(CredentialFieldId.Account to "tenqui")
-        )
-
-        val summary = credentialSourceSummary(source)
-
-        assertTrue(summary.contains("music.163.com"))
-        assertTrue(summary.contains("tenqui"))
-        assertFalse(summary.contains("password", ignoreCase = true))
-        assertTrue(source.secretFieldStates.isEmpty())
-    }
-
-    @Test
-    fun matcherSeparatesContractMetadataAndSecretReadiness() {
-        val webDav = source(CredentialType.WebDav, fields = mapOf(
-            CredentialFieldId.Endpoint to "https://nas.example.com",
-            CredentialFieldId.Username to "tenqui"
-        )).copy(secretFieldStates = mapOf(CredentialFieldId.Password to CredentialSecretState.Configured))
-        val webDavRequest = CredentialRequestDefinition("dav", CredentialType.WebDav, "DAV")
-        val account = source(CredentialType.AccountPassword, fields = mapOf(CredentialFieldId.Email to "a@b.com"))
-            .copy(secretFieldStates = mapOf(CredentialFieldId.Password to CredentialSecretState.Configured))
-        val accountRequest = CredentialRequestDefinition(
-            "account", CredentialType.AccountPassword, "Account",
-            identifiers = listOf(CredentialIdentifierType.Email)
-        )
-        val generic = source(
-            CredentialType.GenericAccount,
-            realm = "music.163.com",
-            fields = mapOf(CredentialFieldId.Account to "tenqui")
-        ).copy(secretFieldStates = mapOf(CredentialFieldId.Cookie to CredentialSecretState.Configured))
-        val genericRequest = CredentialRequestDefinition(
-            "generic", CredentialType.GenericAccount, "Generic",
-            realm = "music.163.com",
-            genericFieldIds = listOf(CredentialFieldId.Account, CredentialFieldId.Cookie)
-        )
-
-        assertTrue(CredentialSourceMatcher.match(webDav, webDavRequest).metadataCompatible)
-        assertTrue(CredentialSourceMatcher.match(webDav, webDavRequest).secretReady)
-        assertTrue(CredentialSourceMatcher.match(account, accountRequest).metadataCompatible)
-        assertTrue(CredentialSourceMatcher.match(account, accountRequest).secretReady)
-        assertTrue(CredentialSourceMatcher.match(generic, genericRequest).contractCompatible)
-        assertTrue(CredentialSourceMatcher.match(generic, genericRequest).secretReady)
-        assertFalse(CredentialSourceMatcher.match(
-            generic.copy(realm = "soundcloud.com"), genericRequest
-        ).contractCompatible)
-        assertFalse(CredentialSourceMatcher.match(generic, webDavRequest).contractCompatible)
-    }
-
-    @Test
-    fun matcherRequiresOnlySecretsRequestedByGenericContract() {
-        val accountAndCookieRequest = CredentialRequestDefinition(
-            "account-cookie", CredentialType.GenericAccount, "Generic",
-            realm = "music.163.com",
-            genericFieldIds = listOf(CredentialFieldId.Account, CredentialFieldId.Cookie)
-        )
-        val cookieOnlyRequest = accountAndCookieRequest.copy(
-            id = "cookie-only",
-            genericFieldIds = listOf(CredentialFieldId.Cookie)
-        )
-        val base = source(
-            CredentialType.GenericAccount,
-            realm = "music.163.com",
-            fields = mapOf(CredentialFieldId.Account to "tenqui")
-        ).copy(secretFieldStates = mapOf(CredentialFieldId.Cookie to CredentialSecretState.Configured))
-
-        assertTrue(CredentialSourceMatcher.match(base, accountAndCookieRequest).fullyReady)
-        assertTrue(CredentialSourceMatcher.match(base, cookieOnlyRequest).fullyReady)
-        assertFalse(CredentialSourceMatcher.match(
-            base.copy(secretFieldStates = mapOf(CredentialFieldId.Password to CredentialSecretState.Configured)),
-            cookieOnlyRequest
-        ).secretReady)
-    }
-
-    @Test
-    fun repositoryKeepReplaceDeleteAndSourceDeletionCoordinateStores() {
-        val root = Files.createTempDirectory("credential-source-repository").toFile()
+    fun legacySourcesArePreservedWithoutSilentDeletionAndCanBeExplicitlyDeleted() {
+        val root = Files.createTempDirectory("legacy-sources").toFile()
+        val sourceRoot = root.resolve("files/credential-sources").apply { mkdirs() }
         val secretRoot = root.resolve("noBackupFilesDir/credential-secrets")
-        val keyProvider = TestKeyProvider()
+        val grantStore = CredentialGrantStore(root.resolve("noBackupFilesDir/credential-grants"))
+        sourceRoot.resolve("sources.json").writeText(
+            """
+            {
+              "format": 1,
+              "sources": [
+                {"id":"cs_legacy-webdav","type":"webdav","label":"My NAS","publicFields":{"endpoint":"https://nas.example.com","username":"tenqui"}},
+                {"id":"cs_legacy-pass","type":"account_password","label":"Old Account","publicFields":{"email":"user@example.com"}},
+                {"id":"cs_existing-generic","type":"generic_account","label":"Existing Music","realm":"music.163.com","publicFields":{"account":"tenqui"}}
+              ]
+            }
+            """.trimIndent()
+        )
+        secretRoot.resolve("cs_legacy-webdav").apply { mkdirs() }
+            .resolve("password.secret").writeBytes(byteArrayOf(1, 2, 3))
+
+        val sourceStore = CredentialSourceStore(sourceRoot, nextId = { "cs_new-account" })
         val repository = CredentialSourceRepository(
-            CredentialSourceStore(root.resolve("files/credential-sources"), nextId = { "cs_repository-source" }),
-            CredentialSecretStore(secretRoot, keyProvider)
+            sourceStore,
+            CredentialSecretStore(secretRoot, TestKeyProvider()),
+            grantStore
         )
-        val input = CredentialSourceInput(CredentialType.AccountPassword, "Account")
 
-        val created = repository.save(
-            null,
-            input,
-            mapOf(CredentialFieldId.Password to CredentialSecretMutation.Replace("first-unit-secret"))
-        )
-        assertTrue(created.secretFieldStates[CredentialFieldId.Password] == CredentialSecretState.Configured)
-        assertFalse(root.resolve("files/credential-sources/sources.json").readText().contains("first-unit-secret"))
+        val initial = repository.list()
+        assertEquals(3, initial.size)
+        val webDav = initial.single { it.id == "cs_legacy-webdav" }
+        val accountPass = initial.single { it.id == "cs_legacy-pass" }
+        val existingGeneric = initial.single { it.id == "cs_existing-generic" }
+        assertTrue(webDav.isLegacyUnsupported)
+        assertTrue(accountPass.isLegacyUnsupported)
+        assertFalse(existingGeneric.isLegacyUnsupported)
+        assertTrue(credentialSourceSummary(webDav).contains("已停用"))
+        assertTrue(credentialSourceStatus(webDav).contains("已停用"))
+        assertEquals("music.163.com", credentialSourceSummary(existingGeneric))
 
-        val kept = repository.save(
-            created.id,
-            input.copy(label = "Renamed"),
-            mapOf(CredentialFieldId.Password to CredentialSecretMutation.Keep)
-        )
-        assertTrue(CredentialSecretStore(secretRoot, keyProvider)
-            .get(created.id, CredentialFieldId.Password).hasPlaintext("first-unit-secret"))
-        assertTrue(kept.secretFieldStates[CredentialFieldId.Password] == CredentialSecretState.Configured)
-        assertTrue(CredentialSecretDraft().input.isEmpty())
+        // 新建账户重写 sources.json 时，不得静默丢弃旧账户或其历史字段。
+        val created = repository.save(null, CredentialSourceInput("New Music", "soundcloud.com"))
+        val afterCreate = CredentialSourceStore(sourceRoot).list()
+        assertEquals(4, afterCreate.size)
+        val rewrittenJson = sourceRoot.resolve("sources.json").readText()
+        assertTrue(rewrittenJson.contains("https://nas.example.com"))
+        assertTrue(rewrittenJson.contains("user@example.com"))
+        assertTrue(rewrittenJson.contains("\"account\":\"tenqui\""))
 
-        repository.save(
-            created.id,
-            input.copy(label = "Renamed"),
-            mapOf(CredentialFieldId.Password to CredentialSecretMutation.Replace("second-unit-secret"))
-        )
-        assertTrue(CredentialSecretStore(secretRoot, keyProvider)
-            .get(created.id, CredentialFieldId.Password).hasPlaintext("second-unit-secret"))
-
-        repository.save(
-            created.id,
-            input.copy(label = "Renamed"),
-            mapOf(CredentialFieldId.Password to CredentialSecretMutation.Delete)
-        )
-        assertTrue(CredentialSecretStore(secretRoot, keyProvider)
-            .state(created.id, CredentialFieldId.Password) == CredentialSecretState.NotConfigured)
-
-        repository.save(
-            created.id,
-            input.copy(label = "Renamed"),
-            mapOf(CredentialFieldId.Password to CredentialSecretMutation.Replace("delete-with-source-secret"))
-        )
-        assertTrue(repository.delete(created.id))
-        assertFalse(root.resolve("files/credential-sources/sources.json").readText().contains("delete-with-source-secret"))
-        assertFalse(secretRoot.resolve(created.id).exists())
-        assertNull(CredentialSourceStore(root.resolve("files/credential-sources")).get(created.id))
-    }
-
-    @Test
-    fun sourceNameValidationUsesCredentialNameWording() {
-        val invalid = CredentialSourceInput(CredentialType.AccountPassword, "  ")
-        assertEquals(
-            "请输入凭证名称",
-            CredentialSourceValidator.validateInput(invalid).single { it.field == "label" }.reason
-        )
-    }
-
-    @Test
-    fun secretDraftStartsBlankAndKeepReplaceDeleteAreDistinct() {
-        val fresh = CredentialSecretDraft()
-        assertTrue(fresh.input.isEmpty())
-        assertTrue(fresh.mutation == CredentialSecretMutation.Keep)
-
-        val replacement = fresh.edit("new-unit-secret")
-        assertTrue(replacement.mutation == CredentialSecretMutation.Replace("new-unit-secret"))
-        assertTrue(replacement.edit("").mutation == CredentialSecretMutation.Keep)
-        assertTrue(fresh.clear().mutation == CredentialSecretMutation.Delete)
-    }
-
-    @Test
-    fun genericPasswordAndCookieStayOutOfMetadataJson() {
-        val root = Files.createTempDirectory("credential-source-generic").toFile()
-        val secretRoot = root.resolve("noBackupFilesDir/credential-secrets")
-        val repository = CredentialSourceRepository(
-            CredentialSourceStore(root.resolve("files/credential-sources"), nextId = { "cs_generic-source123" }),
-            CredentialSecretStore(secretRoot, TestKeyProvider())
-        )
-        val passwordValue = "generic-password-unit"
-        val cookieValue = "generic-cookie-unit; sid=x"
-        val source = repository.save(
-            null,
-            CredentialSourceInput(
-                CredentialType.GenericAccount,
-                "Music",
-                realm = "music.example.com",
-                publicFields = mapOf(CredentialFieldId.Account to "account")
-            ),
-            mapOf(
-                CredentialFieldId.Password to CredentialSecretMutation.Replace(passwordValue),
-                CredentialFieldId.Cookie to CredentialSecretMutation.Replace(cookieValue)
+        // 旧固定类型账户不允许编辑、不允许写入具名字段，也不匹配任何新请求。
+        assertTrue(runCatching { repository.save(webDav.id, CredentialSourceInput("Edited", "nas.example.com")) }.isFailure)
+        assertTrue(runCatching {
+            repository.putNamedSecret(webDav.id, NamedSecretField("oauth.token", NamedSecretType.Token), "secret")
+        }.isFailure)
+        val request = CredentialRequestDefinition(
+            id = "session",
+            label = "Session",
+            description = "Use session",
+            realm = "music.163.com",
+            named = NamedCredentialRequestContract(
+                origin = "https://music.163.com",
+                fields = setOf(NamedCredentialRequestField("cookie.music_u", NamedSecretType.Cookie, true, CredentialInjection.Cookie, "MUSIC_U"))
             )
         )
-        val metadataJson = root.resolve("files/credential-sources/sources.json").readText()
+        assertFalse(repository.match(webDav, request).contractCompatible)
+        assertFalse(repository.match(accountPass, request).contractCompatible)
+        assertTrue(repository.match(existingGeneric, request).contractCompatible)
 
-        assertFalse(metadataJson.contains(passwordValue))
-        assertFalse(metadataJson.contains(cookieValue))
-        assertTrue(secretRoot.resolve("${source.id}/password.secret").isFile)
-        assertTrue(secretRoot.resolve("${source.id}/cookie.secret").isFile)
-        assertTrue(source.secretFieldStates[CredentialFieldId.Password] == CredentialSecretState.Configured)
-        assertTrue(source.secretFieldStates[CredentialFieldId.Cookie] == CredentialSecretState.Configured)
+        // 用户显式删除旧账户时，连同遗留固定字段密文一起安全删除。
+        assertTrue(repository.delete(webDav.id))
+        assertFalse(secretRoot.resolve(webDav.id).exists())
+        assertNull(CredentialSourceStore(sourceRoot).get(webDav.id))
+        assertEquals(created, CredentialSourceStore(sourceRoot).get(created.id))
     }
 
     @Test
-    fun secretSaveFailureKeepsMetadataAndDeletionFailureKeepsSource() {
-        val root = Files.createTempDirectory("credential-source-partial-save").toFile()
+    fun obstructedSecretDeletionKeepsAccountMetadata() {
+        val root = Files.createTempDirectory("credential-source-delete-failure").toFile()
         val sourceRoot = root.resolve("files/credential-sources")
         val secretRoot = root.resolve("noBackupFilesDir/credential-secrets")
-        val failingRepository = CredentialSourceRepository(
-            CredentialSourceStore(sourceRoot, nextId = { "cs_partial-save123" }),
-            CredentialSecretStore(secretRoot, FailingKeyProvider())
+        val sourceStore = CredentialSourceStore(sourceRoot, nextId = { "cs_obstructed-123" })
+        val repository = CredentialSourceRepository(
+            sourceStore,
+            CredentialSecretStore(secretRoot, TestKeyProvider())
         )
-        val input = CredentialSourceInput(CredentialType.AccountPassword, "Account")
-        val saveResult = runCatching {
-            failingRepository.save(
-                null,
-                input,
-                mapOf(CredentialFieldId.Password to CredentialSecretMutation.Replace("partial-save-test-secret"))
-            )
-        }
-
-        assertTrue(saveResult.exceptionOrNull() is CredentialSourceSaveException)
-        assertTrue(CredentialSourceStore(sourceRoot).get("cs_partial-save123") != null)
-
-        val normalKeyProvider = TestKeyProvider()
-        val sourceStore = CredentialSourceStore(sourceRoot)
-        val existing = sourceStore.get("cs_partial-save123")!!
+        val existing = repository.save(null, CredentialSourceInput("Account", "example.com"))
         val obstructedDirectory = secretRoot.resolve(existing.id)
         obstructedDirectory.mkdirs()
         obstructedDirectory.resolve("unexpected-entry").writeText("")
-        val repository = CredentialSourceRepository(
-            sourceStore,
-            CredentialSecretStore(secretRoot, normalKeyProvider)
-        )
 
         assertTrue(runCatching { repository.delete(existing.id) }.isFailure)
-        assertTrue(sourceStore.get(existing.id) != null)
+        assertEquals(existing, sourceStore.get(existing.id))
     }
-
-    private fun CredentialSecretReadResult.hasPlaintext(expected: String): Boolean =
-        this is CredentialSecretReadResult.Available && plaintext == expected
 
     private class TestKeyProvider : CredentialSecretKeyProvider {
         private var key: javax.crypto.SecretKey? = null
@@ -411,22 +212,4 @@ class CredentialSourceTest {
             .generateKey()
             .also { key = it }
     }
-
-    private class FailingKeyProvider : CredentialSecretKeyProvider {
-        override fun getExistingKey(): javax.crypto.SecretKey? = null
-        override fun getOrCreateKey(): javax.crypto.SecretKey = error("Key is unavailable")
-        override fun recreateKey(): javax.crypto.SecretKey = error("Key is unavailable")
-    }
-
-    private fun source(
-        type: CredentialType,
-        realm: String? = null,
-        fields: Map<CredentialFieldId, String> = emptyMap()
-    ) = CredentialSource(
-        id = "cs_test-source",
-        credentialType = type,
-        label = "Source",
-        realm = realm,
-        publicFields = fields
-    )
 }

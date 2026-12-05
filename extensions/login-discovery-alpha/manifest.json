@@ -1,0 +1,24 @@
+{
+  "formatVersion": 2,
+  "id": "flowtone.test.login.alpha",
+  "name": "示例登录扩展 A",
+  "version": "0.1.0",
+  "author": "开发者 A",
+  "description": "用于验证同平台多扩展聚合与同名登录方法来源区分的最小纯登录能力测试扩展，不包含真实凭据或登录执行逻辑。",
+  "entry": "main.js",
+  "capabilities": [],
+  "loginMethods": [
+    {
+      "id": "oauth",
+      "realm": "music.example.com",
+      "platformName": "示例音乐平台 A",
+      "label": "OAuth 登录"
+    },
+    {
+      "id": "cookie",
+      "realm": "music.example.com",
+      "platformName": "示例音乐平台 A",
+      "label": "Cookie 信息登录"
+    }
+  ]
+}

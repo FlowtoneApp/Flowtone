@@ -50,7 +50,10 @@ internal data class FlowtoneAppCallbacks(
     val onNavigateBack: () -> Unit,
     val onCloseSecondaryPage: () -> Unit,
     val onOpenCredentialSources: () -> Unit,
+    val onOpenCredentialPlatformLogin: (String, String) -> Unit,
+    val onOpenCredentialAccountDetail: (String) -> Unit,
     val onOpenCredentialSourceEdit: (String?) -> Unit,
+    val onCreatedCredentialAccount: (String) -> Unit,
     val onOpenExtensionInstall: (ExtensionInstallPreview) -> Unit,
     val onOpenExtensionSettings: (InstalledExtension) -> Unit,
     val onOpenExtensionConfiguration: (InstalledExtension) -> Unit,
@@ -291,10 +294,30 @@ internal fun flowtoneAppCallbacks(
                 SecondaryDestination.CredentialSources
             )
         },
+        onOpenCredentialPlatformLogin = { realm, platformName ->
+            appState.secondaryNavigation = appState.secondaryNavigation.push(
+                SecondaryDestination.CredentialPlatformLogin(realm, platformName)
+            )
+        },
+        onOpenCredentialAccountDetail = { sourceId ->
+            appState.secondaryNavigation = appState.secondaryNavigation.push(
+                SecondaryDestination.CredentialAccountDetail(sourceId)
+            )
+        },
         onOpenCredentialSourceEdit = { sourceId ->
             appState.secondaryNavigation = appState.secondaryNavigation.push(
                 SecondaryDestination.CredentialSourceEdit(sourceId)
             )
+        },
+        onCreatedCredentialAccount = { sourceId ->
+            val popped = if (appState.secondaryNavigation.current is SecondaryDestination.CredentialSourceEdit) {
+                appState.secondaryNavigation.pop()
+            } else {
+                appState.secondaryNavigation
+            }
+            appState.secondaryNavigation = popped
+                .push(SecondaryDestination.CredentialAccountDetail(sourceId))
+                .push(SecondaryDestination.CredentialSourceEdit(sourceId))
         },
         onOpenExtensionInstall = { preview ->
             appState.pendingExtensionPreview = preview

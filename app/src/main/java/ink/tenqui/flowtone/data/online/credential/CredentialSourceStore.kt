@@ -2,6 +2,7 @@ package ink.tenqui.flowtone.data.online.credential
 
 import android.content.Context
 import java.io.File
+import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -25,10 +26,8 @@ class CredentialSourceStore(
         val id = generateUniqueId(existing.mapTo(hashSetOf()) { it.id })
         val source = CredentialSource(
             id = id,
-            credentialType = normalized.credentialType,
             label = normalized.label,
-            realm = normalized.realm,
-            publicFields = normalized.publicFields
+            realm = normalized.realm
         )
         CredentialSourceValidator.requireValid(source)
         writeSources(existing + source)
@@ -38,14 +37,11 @@ class CredentialSourceStore(
     fun update(id: String, input: CredentialSourceInput): CredentialSource {
         val existing = readSources()
         val current = existing.firstOrNull { it.id == id } ?: throw NoSuchElementException("凭据不存在")
-        require(current.credentialType == input.credentialType) { "凭据类型不可修改" }
+        require(!current.isLegacyUnsupported) { "旧版固定凭据不可编辑" }
         val normalized = input.normalized()
         CredentialSourceValidator.requireValid(normalized)
-        val updated = current.copy(
-            label = normalized.label,
-            realm = normalized.realm,
-            publicFields = normalized.publicFields
-        )
+        require(current.realm == normalized.realm) { "服务标识不可修改" }
+        val updated = current.copy(label = normalized.label)
         CredentialSourceValidator.requireValid(updated)
         writeSources(existing.map { if (it.id == id) updated else it })
         return updated
@@ -70,23 +66,32 @@ class CredentialSourceStore(
     }
 
     private fun parse(json: JSONObject): CredentialSource? = runCatching {
-        val type = CredentialType.fromValue(json.getString("type")) ?: return@runCatching null
-        val publicFields = json.optJSONObject("publicFields")?.let { fields ->
+        val rawType = json.getString("type")
+        val allowedPublicKeys = when (rawType) {
+            GenericAccountType -> setOf("account")
+            "webdav" -> setOf("endpoint", "username")
+            "account_password" -> setOf("username", "userId", "email", "phone")
+            else -> return@runCatching null
+        }
+        val legacyPublicFields = json.optJSONObject("publicFields")?.let { fields ->
             buildMap {
                 fields.keys().forEach { key ->
-                    val field = CredentialFieldId.fromValue(key)
-                        ?: throw IllegalArgumentException("未知凭据字段")
+                    require(key in allowedPublicKeys) { "未知凭据字段" }
                     val value = fields.optString(key)
-                    if (value.isNotBlank()) put(field, value)
+                    if (value.isNotBlank()) put(key, value)
                 }
             }
         }.orEmpty()
+        if (rawType == "webdav") {
+            val endpoint = legacyPublicFields["endpoint"] ?: return@runCatching null
+            if (!isValidLegacyEndpoint(endpoint)) return@runCatching null
+        }
         CredentialSource(
             id = json.getString("id"),
-            credentialType = type,
             label = json.getString("label"),
             realm = json.optString("realm").takeIf(String::isNotBlank),
-            publicFields = publicFields
+            legacyType = rawType.takeIf { it != GenericAccountType },
+            legacyPublicFields = legacyPublicFields
         ).takeIf { CredentialSourceValidator.validate(it).isEmpty() }
     }.getOrNull()
 
@@ -99,11 +104,11 @@ class CredentialSourceStore(
                 sources.forEach { source ->
                     put(JSONObject().apply {
                         put("id", source.id)
-                        put("type", source.credentialType.value)
+                        put("type", source.legacyType ?: GenericAccountType)
                         put("label", source.label)
                         source.realm?.let { put("realm", it) }
                         put("publicFields", JSONObject().apply {
-                            source.publicFields.forEach { (field, value) -> put(field.value, value) }
+                            source.legacyPublicFields.forEach { (field, value) -> put(field, value) }
                         })
                     })
                 }
@@ -133,6 +138,13 @@ class CredentialSourceStore(
 
     companion object {
         private const val FormatVersion = 1
+        private const val GenericAccountType = "generic_account"
+
+        private fun isValidLegacyEndpoint(value: String): Boolean = runCatching {
+            val uri = URI(value.trim())
+            val scheme = uri.scheme?.lowercase()
+            (scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank()
+        }.getOrDefault(false)
 
         fun from(context: Context): CredentialSourceStore =
             CredentialSourceStore(context.applicationContext.filesDir.resolve("credential-sources"))

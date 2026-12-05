@@ -11,7 +11,8 @@ internal object ExtensionManifestJson {
 
     fun commonManifest(
         json: JSONObject,
-        capabilities: List<String>
+        capabilities: List<String>,
+        hasLoginMethods: Boolean = false
     ): ExtensionManifest {
         val manifest = ExtensionManifest(
             formatVersion = json.getInt("formatVersion"),
@@ -30,7 +31,7 @@ internal object ExtensionManifestJson {
             authorUrl = json.optionalString("authorUrl")?.takeIf(::isValidAuthorUrl),
             sourceTypeLabel = json.optionalSourceTypeLabel()
         )
-        validateCommon(manifest)
+        validateCommon(manifest, hasLoginMethods)
         return manifest
     }
 
@@ -67,12 +68,12 @@ internal object ExtensionManifestJson {
             (uri.port == -1 || uri.port in 1..65535)
     }.getOrDefault(false)
 
-    private fun validateCommon(manifest: ExtensionManifest) {
+    private fun validateCommon(manifest: ExtensionManifest, hasLoginMethods: Boolean) {
         require(manifest.formatVersion == 2) { "不支持的扩展包版本" }
         require(manifest.id.matches(SafeId) && ".." !in manifest.id) { "扩展 ID 非法" }
         require(manifest.entry == "main.js") { "扩展入口必须是 main.js" }
-        require(manifest.name.isNotBlank() && manifest.version.isNotBlank()) { "扩展信息不完整" }
-        require(manifest.capabilities.isNotEmpty()) { "扩展未声明能力" }
+        require(manifest.name.isNotBlank() && manifest.version.isNotBlank() && manifest.author.isNotBlank()) { "扩展信息不完整" }
+        require(manifest.capabilities.isNotEmpty() || hasLoginMethods) { "扩展未声明能力" }
         manifest.musicSources.forEach { source ->
             require(!source.startsWith("*.") && isValidHost(source)) {
                 "音乐服务来源非法：$source"

@@ -51,8 +51,6 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import ink.tenqui.flowtone.data.online.ExtensionManager
-import ink.tenqui.flowtone.data.online.credential.CredentialFieldId
-import ink.tenqui.flowtone.data.online.credential.CredentialFieldDefinitions
 import ink.tenqui.flowtone.data.online.credential.CredentialGrantAuthorizationBinding
 import ink.tenqui.flowtone.data.online.credential.CredentialGrantAuthorizationGate
 import ink.tenqui.flowtone.data.online.credential.CredentialGrantAuthorizationToken
@@ -63,11 +61,8 @@ import ink.tenqui.flowtone.data.online.credential.CredentialRequestContractSnaps
 import ink.tenqui.flowtone.data.online.credential.CredentialRequestDefinition
 import ink.tenqui.flowtone.data.online.credential.CredentialSource
 import ink.tenqui.flowtone.data.online.credential.CredentialSourceMatch
-import ink.tenqui.flowtone.data.online.credential.CredentialSourceMatcher
 import ink.tenqui.flowtone.data.online.credential.CredentialSourceRepository
-import ink.tenqui.flowtone.data.online.credential.CredentialSecretState
 import ink.tenqui.flowtone.data.online.credential.CredentialSourceInput
-import ink.tenqui.flowtone.data.online.credential.CredentialType
 import ink.tenqui.flowtone.data.online.packageformat.InstalledExtension
 import ink.tenqui.flowtone.ui.components.FlowtoneModalOverlayShell
 import ink.tenqui.flowtone.ui.components.FlowtoneModalPanel
@@ -274,13 +269,8 @@ private fun CredentialGrantRequestCard(
                 modifier = Modifier.padding(top = 4.dp)
             )
         }
-        Text(request.credentialType.label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
-        request.realm?.let {
-            Text("服务：$it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
-        }
-        if (request.named != null) {
-            Text(extensionCredentialContractDescription(request), style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
-        }
+        Text("服务：${request.contract.realm}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
+        Text(extensionCredentialContractDescription(request), style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
         evaluation.grant?.let {
             Text(
                 "绑定凭证：${evaluation.sourceLabel ?: "来源不可用"}",
@@ -295,15 +285,18 @@ private fun CredentialGrantRequestCard(
             Text(if (expanded) "收起请求范围" else "查看请求范围")
         }
         if (expanded) {
-            request.description?.takeIf(String::isNotBlank)?.let {
+            request.description.takeIf(String::isNotBlank)?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
             }
-            Text("所需字段：${request.contract.fields.joinToString("、") { it.label }}",
-                style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
-            if (request.identifiers.isNotEmpty()) {
-                Text("账户标识可使用：${request.identifiers.joinToString("、") { it.field.label }}",
-                    style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
+            Text("目标：${request.named.origin}", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
+            request.named.fields.sortedBy { it.id }.forEach { field ->
+                val mapping = field.cookieName?.let { "Cookie ($it)" } ?: "Bearer"
+                Text(
+                    "${field.id} · ${field.type.name} · ${if (field.required) "必需" else "可选"} · $mapping",
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
             }
         }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
@@ -369,9 +362,9 @@ internal fun ExtensionCredentialSourcePickerScreen(
                         .firstOrNull { it.manifest.id == installed.manifest.id }
                     val currentRequest = current?.descriptor?.credentialRequests?.firstOrNull { it.id == requestId }
                     val sources = sourceRepository.list()
-                    val filtered = if (currentRequest?.named != null) sources.filter {
-                        it.credentialType == CredentialType.GenericAccount && it.realm == currentRequest.contract.realm
-                    } else sources
+                    val filtered = if (currentRequest != null) sources.filter {
+                        !it.isLegacyUnsupported && it.realm == currentRequest.contract.realm
+                    } else emptyList()
                     val matches = if (currentRequest == null) emptyList() else filtered.map {
                         CredentialCandidate(it, sourceRepository.match(it, currentRequest))
                     }
@@ -594,10 +587,8 @@ internal fun ExtensionCredentialSourcePickerScreen(
             } else {
                 GrantCard(pageScope.elementModifier(0)) {
                     Text("${liveInstalled?.manifest?.name ?: installed.manifest.name} · ${currentRequest.label}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    Text(currentRequest.credentialType.label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
-                    currentRequest.realm?.let { Text("服务：$it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp)) }
-                    if (currentRequest.named != null) Text(extensionCredentialContractDescription(currentRequest), style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
-                    Text("所需字段：${currentRequest.contract.fields.joinToString("、") { it.label }}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
+                    Text("服务：${currentRequest.contract.realm}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
+                    Text(extensionCredentialContractDescription(currentRequest), style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
                     Text("只有你明确确认并通过系统身份认证后，才会保存这条授权。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
                 }
             }
@@ -616,7 +607,7 @@ internal fun ExtensionCredentialSourcePickerScreen(
                 item {
                     GrantCard(pageScope.elementModifier(1)) {
                         Text("没有兼容且就绪的凭据。", style = MaterialTheme.typography.titleSmall)
-                        Text("你可以前往凭据管理创建凭据或补齐缺少的字段与 Secret。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 5.dp))
+                        Text("你可以前往“凭据与登录”管理账户，或在下方直接补充所需字段。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 5.dp))
                         Button(
                             onClick = {
                                 cancelAuthentication()
@@ -624,8 +615,8 @@ internal fun ExtensionCredentialSourcePickerScreen(
                                 onOpenCredentialSources()
                             },
                             modifier = Modifier.fillMaxWidth().padding(top = 12.dp)
-                        ) { Text("前往凭据管理") }
-                        if (currentRequest?.named != null) TextButton(onClick = { accountName = ""; createAccount = true }) { Text("为此服务创建新账户") }
+                        ) { Text("前往凭据与登录") }
+                        if (currentRequest != null) TextButton(onClick = { accountName = ""; createAccount = true }) { Text("为此服务创建新账户") }
                     }
                 }
             }
@@ -648,7 +639,7 @@ internal fun ExtensionCredentialSourcePickerScreen(
                         modifier = pageScope.elementModifier(headingOrder + index + 1, candidates.size + sections.size + 1),
                         onClick = { if (candidate.match.fullyReady && !authenticating) selectedSource = candidate.source }
                     )
-                    if (currentRequest?.named != null && candidate.match.contractCompatible) {
+                    if (currentRequest != null && candidate.match.contractCompatible) {
                         NamedCredentialFields(source = candidate.source, installed = liveInstalled, request = currentRequest, onChanged = ::refresh)
                     }
                     if (index != entries.lastIndex) HorizontalDivider(
@@ -661,14 +652,14 @@ internal fun ExtensionCredentialSourcePickerScreen(
         authError?.let { message -> item { GrantInfoCard(message, Modifier) } }
     }
 
-    if (createAccount && request?.named != null) {
+    if (createAccount && request != null) {
         AlertDialog(onDismissRequest = { if (!creatingAccount) createAccount = false }, title = { Text("创建服务账户") },
             text = { Column {
-                Text("服务：${request?.realm.orEmpty()}。账户由你命名，身份未经验证。")
+                Text("服务：${request?.contract?.realm.orEmpty()}。账户由你命名，身份未经验证。")
                 OutlinedTextField(value = accountName, onValueChange = { accountName = it }, label = { Text("账户名称") }, singleLine = true)
             } },
             confirmButton = { TextButton(enabled = !creatingAccount && accountName.isNotBlank(), onClick = {
-                val realm = request?.realm ?: return@TextButton
+                val realm = request?.contract?.realm ?: return@TextButton
                 val expectedRequest = request
                 val expectedInstanceId = liveInstalled?.installationInstanceId ?: return@TextButton
                 val name = accountName
@@ -678,7 +669,7 @@ internal fun ExtensionCredentialSourcePickerScreen(
                         val current = extensionManager.installedExtensions().firstOrNull { it.manifest.id == installed.manifest.id }
                         val currentRequest = current?.descriptor?.credentialRequests?.firstOrNull { it.id == requestId }
                         require(current?.installationInstanceId == expectedInstanceId && currentRequest == expectedRequest)
-                        sourceRepository.save(null, CredentialSourceInput(CredentialType.GenericAccount, name, realm), emptyMap())
+                        sourceRepository.save(null, CredentialSourceInput(name, realm))
                     } }
                     creatingAccount = false
                     result.onSuccess { createAccount = false; extensionManager.invalidateCredentialContext(); refresh() }
@@ -717,8 +708,6 @@ private fun CredentialCandidateCard(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(candidate.source.label, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(candidate.source.credentialType.label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 3.dp))
-                candidate.source.realm?.let { Text("服务：$it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 3.dp)) }
                 Text(
                     credentialSourceSummary(candidate.source),
                     style = MaterialTheme.typography.bodySmall,
@@ -741,23 +730,9 @@ internal fun candidateReason(source: CredentialSource, request: CredentialReques
     match.fullyReady && match.optionalIssues.isNotEmpty() -> "可选择 · 可选字段未就绪：${match.optionalIssues.joinToString("、")}"
     match.fullyReady -> "兼容且就绪 · 可选择"
     request == null -> "请求已不可用"
-    !match.contractCompatible && source.credentialType != request.credentialType -> "凭据类型不符合请求"
+    source.isLegacyUnsupported -> "旧版固定凭据不可用于当前扩展授权"
     !match.contractCompatible && source.realm != request.contract.realm -> "服务标识不符合请求"
-    !match.contractCompatible -> "请求字段不符合此凭据类型"
-    !match.metadataCompatible -> when (source.credentialType) {
-        ink.tenqui.flowtone.data.online.credential.CredentialType.WebDav -> "缺少服务器地址或用户名"
-        ink.tenqui.flowtone.data.online.credential.CredentialType.AccountPassword -> "缺少请求接受的账户标识"
-        ink.tenqui.flowtone.data.online.credential.CredentialType.GenericAccount -> {
-            val missing = request.contract.fields.filter { !it.isSensitive && source.publicFields[it.id].isNullOrBlank() }
-            "缺少${missing.joinToString("、") { it.label }}"
-        }
-    }
-    else -> {
-        val secrets = request.contract.fields.filter { it.isSensitive }
-        val unavailable = secrets.filter { source.secretFieldStates[it.id] == CredentialSecretState.Unavailable }
-        if (unavailable.isNotEmpty()) "${unavailable.joinToString("、") { it.label }}不可用，需重新设置"
-        else "缺少${secrets.filter { source.secretFieldStates[it.id] != CredentialSecretState.Configured }.joinToString("、") { it.label }}"
-    }
+    else -> "凭据状态未就绪"
 }
 
 @Composable
@@ -780,7 +755,7 @@ private fun GrantConsentOverlay(
                 Text("${installed.manifest.name} 将使用", style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 14.dp))
                 Text(source.label, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 3.dp))
-                Text("${source.credentialType.label} · ${credentialSourceSummary(source)}",
+                Text(credentialSourceSummary(source),
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 4.dp))
                 HorizontalDivider(Modifier.padding(vertical = 16.dp))
@@ -805,22 +780,16 @@ private fun GrantConsentOverlay(
                             modifier = Modifier.padding(top = 4.dp)
                         )
                     }
-                }
-                request?.realm?.let { Text("服务范围：$it", style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(top = 5.dp)) }
-                request?.description?.takeIf { it.isNotBlank() }?.let { Text("用途：$it", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 5.dp)) }
-                request?.named?.let { named ->
+                    Text("服务范围：${currentRequest.contract.realm}", style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(top = 5.dp))
+                    currentRequest.description.takeIf { it.isNotBlank() }?.let { Text("用途：$it", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 5.dp)) }
+                    val named = currentRequest.named
                     Text("目标：${named.origin}", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 5.dp))
                     Text("授权固定组合：必需字段全部使用；可选字段仅在可用时使用，映射不可由扩展更改。", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 5.dp))
                     named.fields.sortedBy { it.id }.forEach { field ->
                         val mapping = field.cookieName?.let { "Cookie ($it)" } ?: "Bearer"
                         Text("${field.id} · ${field.type.name} · ${if (field.required) "必需" else "可选"} · $mapping", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
                     }
-                }
-                Text("请求字段：${request?.contract?.fields?.joinToString("、") { it.label }.orEmpty()}",
-                    style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 5.dp))
-                request?.identifiers?.takeIf { it.isNotEmpty() }?.let { identifiers ->
-                    Text("账户标识：${identifiers.joinToString("、") { it.field.label }}", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 5.dp))
                 }
                 Text("通过系统身份认证后才会保存此授权；此处不会展示凭据明文。",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,

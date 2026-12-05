@@ -1,6 +1,5 @@
 package ink.tenqui.flowtone.ui.screens
 
-import ink.tenqui.flowtone.data.online.credential.CredentialFieldId
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -11,7 +10,7 @@ class CredentialSecretAccessGateTest {
     @Test
     fun decryptCanStartOnlyAfterTheBoundRequestIsAuthenticated() {
         val gate = CredentialSecretAccessGate()
-        val request = gate.begin("source-a", CredentialFieldId.Password)!!
+        val request = gate.begin("source-a", "oauth.access_token")!!
         var reads = 0
 
         assertEquals(0, reads)
@@ -31,28 +30,28 @@ class CredentialSecretAccessGateTest {
     @Test
     fun duplicateClicksAndOtherFieldsCannotReuseOneAuthentication() {
         val gate = CredentialSecretAccessGate()
-        val passwordRequest = gate.begin("source-a", CredentialFieldId.Password)!!
+        val tokenRequest = gate.begin("source-a", "oauth.access_token")!!
 
-        assertNull(gate.begin("source-a", CredentialFieldId.Password))
-        assertNull(gate.begin("source-a", CredentialFieldId.Cookie))
-        assertTrue(gate.authorizeRead(passwordRequest, "source-a"))
-        gate.finishRead(passwordRequest)
+        assertNull(gate.begin("source-a", "oauth.access_token"))
+        assertNull(gate.begin("source-a", "cookie.sid"))
+        assertTrue(gate.authorizeRead(tokenRequest, "source-a"))
+        gate.finishRead(tokenRequest)
 
-        val cookieRequest = gate.begin("source-a", CredentialFieldId.Cookie)!!
-        assertFalse(gate.canCompleteAuthentication(passwordRequest, "source-a"))
+        val cookieRequest = gate.begin("source-a", "cookie.sid")!!
+        assertFalse(gate.canCompleteAuthentication(tokenRequest, "source-a"))
         assertTrue(gate.canCompleteAuthentication(cookieRequest, "source-a"))
-        assertEquals(CredentialFieldId.Cookie, cookieRequest.fieldId)
+        assertEquals("cookie.sid", cookieRequest.fieldId)
     }
 
     @Test
     fun canceledOrDisposedPageRejectsLateAuthenticationResult() {
         val canceledGate = CredentialSecretAccessGate()
-        val canceled = canceledGate.begin("source-a", CredentialFieldId.Cookie)!!
+        val canceled = canceledGate.begin("source-a", "cookie.sid")!!
         canceledGate.cancel(canceled)
         assertFalse(canceledGate.authorizeRead(canceled, "source-a"))
 
         val disposedGate = CredentialSecretAccessGate()
-        val disposed = disposedGate.begin("source-a", CredentialFieldId.Password)!!
+        val disposed = disposedGate.begin("source-a", "oauth.access_token")!!
         disposedGate.close()
         assertFalse(disposedGate.canCompleteAuthentication(disposed, "source-a"))
         assertFalse(disposedGate.authorizeRead(disposed, "source-a"))
@@ -61,13 +60,13 @@ class CredentialSecretAccessGateTest {
     @Test
     fun hidingDuringReadReleasesThatRequestWithoutKeepingAnUnlock() {
         val gate = CredentialSecretAccessGate()
-        val request = gate.begin("source-a", CredentialFieldId.Password)!!
+        val request = gate.begin("source-a", "oauth.access_token")!!
         assertTrue(gate.authorizeRead(request, "source-a"))
 
         gate.cancelRead(request)
         assertFalse(gate.isBusy)
         assertFalse(gate.canCompleteAuthentication(request, "source-a"))
-        val nextRequest = gate.begin("source-a", CredentialFieldId.Cookie)!!
+        val nextRequest = gate.begin("source-a", "cookie.sid")!!
         assertTrue(nextRequest.token != request.token)
         assertTrue(gate.canCompleteAuthentication(nextRequest, "source-a"))
     }

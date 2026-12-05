@@ -30,12 +30,14 @@ import ink.tenqui.flowtone.data.online.capability.ExtensionRuntimeCapabilityPoli
 import ink.tenqui.flowtone.data.online.runtime.ExtensionResultCache
 import ink.tenqui.flowtone.data.online.runtime.ExtensionPrivateCache
 import ink.tenqui.flowtone.data.online.configuration.ExtensionConfigStore
+import ink.tenqui.flowtone.data.online.credential.AggregatedLoginPlatform
 import ink.tenqui.flowtone.data.online.credential.CredentialGrantStore
 import ink.tenqui.flowtone.data.online.credential.CredentialRequestResolver
 import ink.tenqui.flowtone.data.online.credential.CredentialSourceRepository
 import ink.tenqui.flowtone.data.online.credential.CredentialResolutionException
 import ink.tenqui.flowtone.data.online.credential.CredentialResolutionError
 import ink.tenqui.flowtone.data.online.credential.CredentialGrantLifecycleLocks
+import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodCatalog
 import ink.tenqui.flowtone.data.online.runtime.JavaScriptArtistAvatarExtension
 import ink.tenqui.flowtone.data.online.runtime.JavaScriptArtistMetadataExtension
 import ink.tenqui.flowtone.data.online.runtime.JavaScriptExtensionRuntime
@@ -139,6 +141,10 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
     private val searchLandingCache = ConcurrentHashMap<String, ProviderSearchLanding>()
     private val songCollectionCache = ProviderCollectionSessionCache<ProviderSong>()
     private val albumCollectionCache = ProviderCollectionSessionCache<ProviderAlbum>()
+    @Volatile
+    private var cachedInstalledSnapshot: List<InstalledExtension>? = null
+    @Volatile
+    private var cachedLoginPlatforms: List<AggregatedLoginPlatform>? = null
     private var initialized = false
     private val _extensionImageFailures = MutableSharedFlow<ExtensionImageLoadFailure>(
         extraBufferCapacity = 32
@@ -268,6 +274,19 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
     fun installedExtensions(): List<InstalledExtension> = installer.scan().map {
         it.copy(runtimeAvailable = runtimes.containsKey(it.manifest.id))
     }
+
+    /** 供 UI 在后台线程读取已加载的扩展快照；未初始化时执行一次扫描并缓存，后续随扩展安装/更新/卸载自动刷新。 */
+    fun installedExtensionsSnapshot(): List<InstalledExtension> =
+        cachedInstalledSnapshot ?: installedExtensions().also { snapshot ->
+            cachedInstalledSnapshot = snapshot
+            cachedLoginPlatforms = ExtensionLoginMethodCatalog.aggregatePlatforms(snapshot)
+        }
+
+    /** 基于已安装扩展快照派生按 realm 聚合后的登录平台与方法列表。 */
+    fun loginPlatforms(): List<AggregatedLoginPlatform> =
+        cachedLoginPlatforms ?: ExtensionLoginMethodCatalog
+            .aggregatePlatforms(installedExtensionsSnapshot())
+            .also { cachedLoginPlatforms = it }
 
     suspend fun uninstall(extensionId: String): Boolean = mutex.withLock {
         withContext(NonCancellable) {
@@ -740,6 +759,11 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
             installed.forEach { extension ->
                 if (load(extension)) createdRuntimes += 1
             }
+            val snapshot = installed.map { extension ->
+                extension.copy(runtimeAvailable = runtimes.containsKey(extension.manifest.id))
+            }
+            cachedInstalledSnapshot = snapshot
+            cachedLoginPlatforms = ExtensionLoginMethodCatalog.aggregatePlatforms(snapshot)
             runtimeLifecycle.completeReload(generation)
             _runtimeState.value = ExtensionRuntimeState(
                 generation = generation,
@@ -754,6 +778,8 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
             )
             true
         } catch (error: Throwable) {
+            cachedInstalledSnapshot = null
+            cachedLoginPlatforms = null
             disposeRuntime(clearExtensionDataFor = emptySet(), clearPlaybackResources = false)
             sandboxHost.close()
             runtimeLifecycle.completeReload(generation)

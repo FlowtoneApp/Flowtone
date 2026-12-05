@@ -263,15 +263,17 @@ internal fun CredentialRequestSection(preview: ExtensionInstallPreview) {
                 fontWeight = FontWeight.Medium
             )
             Text(
-                text = "此扩展支持请求使用 Flowtone 中保存的 ${request.credentialType.label}。",
+                text = "此扩展请求使用服务 ${request.contract.realm} 的账户凭据。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 3.dp)
             )
-            if (request.named != null) {
-                Text(extensionCredentialContractDescription(request), style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 3.dp))
-            }
+            Text(
+                extensionCredentialContractDescription(request),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 3.dp)
+            )
             Text(
                 text = "配置级别：${extensionRequirementLabel(request.effectiveRequirement)}",
                 style = MaterialTheme.typography.bodySmall,
@@ -357,6 +359,7 @@ internal fun ChangeItems(
         ChangeLines("功能", items.capabilities)
         ChangeLines("网络", items.networkPermissions)
         ChangeLines("凭证", items.credentialRequests)
+        ChangeLines("登录方式", items.loginMethods)
         ChangeLines("配置", items.configurationFields)
     }
 }

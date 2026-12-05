@@ -12,6 +12,8 @@ import ink.tenqui.flowtone.data.online.credential.CredentialAtLeastOneGroup
 import ink.tenqui.flowtone.data.online.credential.CredentialRequestDefinition
 import ink.tenqui.flowtone.data.online.credential.CredentialRequestIdentity
 import ink.tenqui.flowtone.data.online.credential.CredentialRequestValidator
+import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodDeclaration
+import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodValidator
 import ink.tenqui.flowtone.data.online.credential.identity
 import ink.tenqui.flowtone.data.online.permission.NetworkOriginPermission
 import ink.tenqui.flowtone.data.online.permission.NetworkSecurity
@@ -60,6 +62,7 @@ data class ExtensionInstallPreview(
     val requiresConfiguration: Boolean get() = configurationSchema.requiresConfiguration
     val networkPermissions get() = incoming.networkPermissions
     val credentialRequests get() = incoming.credentialRequests
+    val loginMethods get() = incoming.loginMethods
     val isUpdate: Boolean get() = existingInstallation != null
 }
 
@@ -85,7 +88,9 @@ data class ExtensionUpdateDiff(
     val addedRequiredFields: List<ConfigurationFieldDefinition>,
     val removedFields: List<ConfigurationFieldDefinition>,
     val addedRecommendedFields: List<ConfigurationFieldDefinition> = emptyList(),
-    val changedCredentialAtLeastOneGroups: List<CredentialAtLeastOneGroupChange> = emptyList()
+    val changedCredentialAtLeastOneGroups: List<CredentialAtLeastOneGroupChange> = emptyList(),
+    val addedLoginMethods: List<ExtensionLoginMethodDeclaration> = emptyList(),
+    val removedLoginMethods: List<ExtensionLoginMethodDeclaration> = emptyList()
 ) {
     val hasPermissionChanges: Boolean
         get() = addedNetworkPermissions.isNotEmpty() || removedNetworkPermissions.isNotEmpty()
@@ -167,7 +172,9 @@ data class ExtensionUpdateDiff(
                     incomingField.effectiveRequirement == ConfigurationRequirementLevel.Recommended &&
                         previousFields[incomingField.id]?.effectiveRequirement !=
                         ConfigurationRequirementLevel.Recommended
-                }
+                },
+                addedLoginMethods = incoming.loginMethods.filterNot { it in previous.loginMethods },
+                removedLoginMethods = previous.loginMethods.filterNot { it in incoming.loginMethods }
             )
         }
     }
@@ -190,6 +197,7 @@ object ExtensionInstallPreviewBuilder {
             incoming.credentialRequests,
             incoming.credentialAtLeastOneGroups
         )
+        ExtensionLoginMethodValidator.requireValid(incoming.loginMethods)
         val fieldsById = incoming.configurationSchema.fields.associateBy(ConfigurationFieldDefinition::id)
         val requiredFields = incoming.configurationSchema.fields
             .filter {

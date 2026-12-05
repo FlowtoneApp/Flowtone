@@ -42,15 +42,11 @@ class CredentialSecretStoreException(
     cause: Throwable? = null
 ) : Exception("Credential Secret storage operation failed", cause)
 
-/** Secret 密文只存于 noBackupFilesDir；Host 定义的普通字段不会被接受。 */
+/** Secret 密文只存于 noBackupFilesDir；账户具名字段统一落盘于 named-v1 子目录。 */
 class CredentialSecretStore internal constructor(
     private val root: File,
     private val keyProvider: CredentialSecretKeyProvider = AndroidCredentialSecretKeyProvider()
 ) {
-    fun put(sourceId: String, fieldId: CredentialFieldId, plaintext: String) {
-        putFile(secretFile(sourceId, fieldId), sourceId, fieldId.value, plaintext)
-    }
-
     private fun putFile(target: File, sourceId: String, aadField: String, plaintext: String) {
         if (plaintext.isEmpty()) throw CredentialSecretStoreException(CredentialSecretFailure.InvalidInput)
         try {
@@ -79,59 +75,6 @@ class CredentialSecretStore internal constructor(
             }
         } catch (e: CredentialSecretStoreException) {
             throw e
-        } catch (e: Exception) {
-            throw CredentialSecretStoreException(CredentialSecretFailure.StorageUnavailable, e)
-        }
-    }
-
-    fun get(sourceId: String, fieldId: CredentialFieldId): CredentialSecretReadResult {
-        val file = try {
-            secretFile(sourceId, fieldId)
-        } catch (e: Exception) {
-            return CredentialSecretReadResult.Unavailable(failureReason(e))
-        }
-        return try {
-            if (!file.exists()) return CredentialSecretReadResult.NotConfigured
-            val bytes = decrypt(file.readBytes(), sourceId, fieldId.value)
-            try {
-                CredentialSecretReadResult.Available(String(bytes, StandardCharsets.UTF_8))
-            } finally {
-                bytes.fill(0)
-            }
-        } catch (e: SecretReadException) {
-            CredentialSecretReadResult.Unavailable(e.reason)
-        } catch (_: Exception) {
-            CredentialSecretReadResult.Unavailable(CredentialSecretFailure.StorageUnavailable)
-        }
-    }
-
-    /** 检查密文是否存在且可认证解密，不会把明文构造成 String。 */
-    fun state(sourceId: String, fieldId: CredentialFieldId): CredentialSecretState {
-        val file = try {
-            secretFile(sourceId, fieldId)
-        } catch (_: Exception) {
-            return CredentialSecretState.Unavailable
-        }
-        return try {
-            if (!file.exists()) return CredentialSecretState.NotConfigured
-            val bytes = decrypt(file.readBytes(), sourceId, fieldId.value)
-            bytes.fill(0)
-            CredentialSecretState.Configured
-        } catch (_: Exception) {
-            CredentialSecretState.Unavailable
-        }
-    }
-
-    /** 只表示密文文件存在；损坏或无法解密时仍为 true，状态请使用 state()。 */
-    fun exists(sourceId: String, fieldId: CredentialFieldId): Boolean =
-        runCatching { secretFile(sourceId, fieldId).isFile }.getOrDefault(false)
-
-    fun delete(sourceId: String, fieldId: CredentialFieldId) {
-        val file = secretFile(sourceId, fieldId)
-        try {
-            Files.deleteIfExists(file.toPath())
-            deleteTemporaryFiles(file)
-            removeEmptyParent(file.parentFile)
         } catch (e: Exception) {
             throw CredentialSecretStoreException(CredentialSecretFailure.StorageUnavailable, e)
         }
@@ -223,13 +166,12 @@ class CredentialSecretStore internal constructor(
         if (!directory.exists()) return
         try {
             if (!directory.isDirectory) throw GeneralSecurityException()
-            CredentialFieldDefinitions.all
-                .filter(CredentialFieldDefinition::isSensitive)
-                .forEach { field ->
-                    val file = File(directory, "${field.id.value}.secret")
-                    Files.deleteIfExists(file.toPath())
-                    deleteTemporaryFiles(file)
-                }
+            // 用户显式删除账户时，一并清理旧版本遗留的固定字段密文文件。
+            LegacySecretFileNames.forEach { name ->
+                val file = File(directory, "$name.secret")
+                Files.deleteIfExists(file.toPath())
+                deleteTemporaryFiles(file)
+            }
             val named = namedDirectory(sourceId)
             if (named.exists()) {
                 if (!named.isDirectory) throw GeneralSecurityException()
@@ -272,14 +214,6 @@ class CredentialSecretStore internal constructor(
         }
     }
 
-    private fun secretFile(sourceId: String, fieldId: CredentialFieldId): File {
-        validateSourceId(sourceId)
-        if (!CredentialFieldDefinitions.get(fieldId).isSensitive) {
-            throw CredentialSecretStoreException(CredentialSecretFailure.UnsupportedField)
-        }
-        return File(sourceDirectory(sourceId), "${fieldId.value}.secret")
-    }
-
     private fun sourceDirectory(sourceId: String): File {
         val rootPath = root.canonicalFile
         val directory = File(root, sourceId).canonicalFile
@@ -294,9 +228,6 @@ class CredentialSecretStore internal constructor(
             throw CredentialSecretStoreException(CredentialSecretFailure.UnsupportedField)
         }
     }
-
-    private fun failureReason(error: Exception): CredentialSecretFailure =
-        (error as? CredentialSecretStoreException)?.reason ?: CredentialSecretFailure.StorageUnavailable
 
     private fun ensureDirectory(directory: File) {
         if (!directory.exists() && !directory.mkdirs()) throw GeneralSecurityException()
@@ -392,6 +323,7 @@ class CredentialSecretStore internal constructor(
         private const val MaxEnvelopeBytes = 32 * 1024 * 1024
         private const val AadDomain = "flowtone.credential.secret.v1"
         private val SafeSourceId = Regex("cs_[a-zA-Z0-9-]{8,128}")
+        private val LegacySecretFileNames = listOf("password", "cookie")
 
         fun from(context: Context): CredentialSecretStore = CredentialSecretStore(
             context.applicationContext.noBackupFilesDir.resolve("credential-secrets")
