@@ -90,6 +90,18 @@ internal class MusicSearchSession(
         }
     }
 
+    fun invalidateAccountContext(reloadActiveQuery: Boolean = true) {
+        searchJob?.cancel()
+        providerSearchJob?.cancel()
+        searchLandingJob?.cancel()
+        searchLandingGeneration += 1L
+        providerSearchCoordinator.invalidateAccountContext()
+        val currentState = _state.value
+        if (reloadActiveQuery && !currentState.query.isBlank) {
+            updateSearchQueryForScope(currentState.queryText, currentState.scope)
+        }
+    }
+
     fun updateSearchQuery(queryText: String) {
         updateSearchQueryForScope(queryText, _state.value.scope)
     }
@@ -209,8 +221,13 @@ internal class MusicSearchSession(
         if (!_state.value.query.isBlank) loadInitialProviderSearchPage()
     }
 
-    fun loadMoreProviderSearchResults(category: ProviderSearchCategory = _state.value.selectedProviderCategory) {
-        this.scope.launch { providerSearchCoordinator.loadMore(category) }
+    fun loadMoreProviderSearchResults(
+        category: ProviderSearchCategory = _state.value.selectedProviderCategory,
+        manualRetry: Boolean = false
+    ) {
+        this.scope.launch {
+            providerSearchCoordinator.loadMore(category, manualRetry = manualRetry)
+        }
     }
 
     private fun loadInitialProviderSearchPage(acceptPreparedRequest: Boolean = false) {

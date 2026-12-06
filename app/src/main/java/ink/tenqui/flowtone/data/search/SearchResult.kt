@@ -6,6 +6,7 @@ import ink.tenqui.flowtone.data.online.ProviderSearchItem
 import ink.tenqui.flowtone.data.online.ProviderSearchCategory
 import ink.tenqui.flowtone.data.online.ProviderSearchPage
 import ink.tenqui.flowtone.data.online.ProviderSearchLandingState
+import ink.tenqui.flowtone.data.online.normalizeProviderPaginationCursor
 
 sealed interface SearchResult {
     data class SongResult(
@@ -85,32 +86,68 @@ data class ProviderSearchCategoryState(
     val isLoadingMore: Boolean = false,
     val hasLoaded: Boolean = false,
     val error: String? = null,
-    /** 避免同一 cursor 在滚动 snapshotFlow 中同时或反复请求。 */
-    val loadingCursor: String? = null
-)
+    /** 当前在途分页请求的游标；失败后保留原 nextCursor 供用户主动重试，不计入已完成游标。 */
+    val loadingCursor: String? = null,
+    /** 已成功返回过的非空分页游标集合，用于检测 A -> A 与 A -> B -> A 循环。 */
+    val completedCursors: Set<String> = emptySet(),
+    val invalidCursorTerminated: Boolean = false
+) {
+    val canAutoLoadMore: Boolean
+        get() = nextCursor != null &&
+            !isInitialLoading &&
+            !isLoadingMore &&
+            error == null &&
+            !invalidCursorTerminated
+
+    val canRetryLoadMore: Boolean
+        get() = nextCursor != null &&
+            !isInitialLoading &&
+            !isLoadingMore &&
+            !invalidCursorTerminated
+}
 
 fun GlobalSearchUiState.providerCategoryState(category: ProviderSearchCategory): ProviderSearchCategoryState =
     providerCategoryStates[category] ?: ProviderSearchCategoryState()
 
-internal fun ProviderSearchCategoryState.startRequest(cursor: String?): ProviderSearchCategoryState = copy(
-    isInitialLoading = cursor == null,
-    isLoadingMore = cursor != null,
-    loadingCursor = cursor,
-    error = null
-)
+internal fun ProviderSearchCategoryState.startRequest(cursor: String?): ProviderSearchCategoryState {
+    val normalizedCursor = normalizeProviderPaginationCursor(cursor)
+    return copy(
+        isInitialLoading = normalizedCursor == null,
+        isLoadingMore = normalizedCursor != null,
+        loadingCursor = normalizedCursor,
+        error = null
+    )
+}
 
 internal fun ProviderSearchCategoryState.acceptPage(
     page: ProviderSearchPage,
     allowNextPage: Boolean
-): ProviderSearchCategoryState = copy(
-    items = (items + page.results).distinctBy { it.identity },
-    nextCursor = if (allowNextPage) page.nextCursor else null,
-    isInitialLoading = false,
-    isLoadingMore = false,
-    hasLoaded = true,
-    error = null,
-    loadingCursor = null
-)
+): ProviderSearchCategoryState {
+    val requestedCursor = normalizeProviderPaginationCursor(loadingCursor)
+    val updatedCompleted = if (requestedCursor != null) {
+        completedCursors + requestedCursor
+    } else {
+        completedCursors
+    }
+    val candidateNextCursor = if (allowNextPage) {
+        normalizeProviderPaginationCursor(page.nextCursor)
+    } else {
+        null
+    }
+    val duplicateCursor = candidateNextCursor != null &&
+        (candidateNextCursor == requestedCursor || candidateNextCursor in updatedCompleted)
+    return copy(
+        items = (items + page.results).distinctBy { it.identity },
+        nextCursor = if (duplicateCursor) null else candidateNextCursor,
+        isInitialLoading = false,
+        isLoadingMore = false,
+        hasLoaded = true,
+        error = null,
+        loadingCursor = null,
+        completedCursors = updatedCompleted,
+        invalidCursorTerminated = duplicateCursor
+    )
+}
 
 internal fun ProviderSearchCategoryState.acceptFailure(error: String): ProviderSearchCategoryState = copy(
     isInitialLoading = false,

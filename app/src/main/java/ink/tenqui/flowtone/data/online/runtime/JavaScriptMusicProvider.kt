@@ -12,6 +12,9 @@ import ink.tenqui.flowtone.data.online.ArtistSongOrderInfo
 import ink.tenqui.flowtone.data.online.ProviderAlbumRef
 import ink.tenqui.flowtone.data.online.ProviderArtist
 import ink.tenqui.flowtone.data.online.ProviderArtistRef
+import ink.tenqui.flowtone.data.online.ProviderCollectionPage
+import ink.tenqui.flowtone.data.online.ProviderCollectionPageDiagnostics
+import ink.tenqui.flowtone.data.online.ProviderCollectionPageRequest
 import ink.tenqui.flowtone.data.online.ProviderEntityIdentity
 import ink.tenqui.flowtone.data.online.ProviderPlaylist
 import ink.tenqui.flowtone.data.online.ProviderPlaylistSearchItem
@@ -21,6 +24,8 @@ import ink.tenqui.flowtone.data.online.ProviderSearchRequest
 import ink.tenqui.flowtone.data.online.ProviderSearchMetadata
 import ink.tenqui.flowtone.data.online.ProviderSearchCategory
 import ink.tenqui.flowtone.data.online.ProviderSong
+import ink.tenqui.flowtone.data.online.coerceProviderCollectionPageLimit
+import ink.tenqui.flowtone.data.online.normalizeProviderPaginationCursor
 import ink.tenqui.flowtone.data.online.sanitizedFor
 import ink.tenqui.flowtone.data.online.providerSearchCategoryFromWire
 import ink.tenqui.flowtone.data.online.toWireValue
@@ -63,13 +68,14 @@ class JavaScriptMusicProvider internal constructor(
             return ProviderSearchPage(emptyList())
         }
         require(request.keyword.isNotBlank()) { "keyword must not be blank" }
+        val normalizedCursor = normalizeProviderPaginationCursor(request.cursor)
         val raw = runtime.invokeJson(
             "searchPage",
             JSONObject()
                 .put("keyword", request.keyword.trim())
                 .put("category", request.category.toWireValue())
-                .put("cursor", request.cursor ?: JSONObject.NULL)
-                .put("limit", request.limit)
+                .put("cursor", normalizedCursor ?: JSONObject.NULL)
+                .put("limit", coerceProviderCollectionPageLimit(request.limit))
         )
         val response = JSONObject(raw)
         val values = response.optJSONArray("results")
@@ -90,7 +96,13 @@ class JavaScriptMusicProvider internal constructor(
                 }
             }
         }
-        val nextCursor = response.opt("nextCursor") as? String
+        val nextCursor = if (!response.has("nextCursor") || response.isNull("nextCursor")) {
+            null
+        } else {
+            val rawCursor = response.opt("nextCursor") as? String
+                ?: throw IllegalArgumentException("searchPage nextCursor must be a string or null")
+            normalizeProviderPaginationCursor(rawCursor)
+        }
         runCatching {
             Log.d(
                 "FlowtoneExtension",
@@ -126,28 +138,111 @@ class JavaScriptMusicProvider internal constructor(
         )
     }
 
-    override suspend fun getArtistSongs(artistId: String): List<ProviderSong>? {
-        if (AtomicCapabilityId.ArtistSongsList !in capabilities) return null
-        val normalizedId = artistId.trim().takeIf(String::isNotEmpty) ?: return null
-        return parseSongList(
-            runtime.invokeJson("getArtistSongs", JSONObject().put("id", normalizedId))
-        )
+    override suspend fun getArtistSongs(
+        request: ProviderCollectionPageRequest
+    ): ProviderCollectionPage<ProviderSong>? = invokeEntityCollectionPage(
+        method = "getArtistSongs",
+        capability = AtomicCapabilityId.ArtistSongsList,
+        request = request,
+        parseItem = { item -> parseSong(item, ProviderSearchCategory.Single) },
+        identitySelector = ProviderSong::identity
+    )
+
+    override suspend fun getArtistAlbums(
+        request: ProviderCollectionPageRequest
+    ): ProviderCollectionPage<ProviderAlbum>? = invokeEntityCollectionPage(
+        method = "getArtistAlbums",
+        capability = AtomicCapabilityId.ArtistAlbumsList,
+        request = request,
+        parseItem = ::parseAlbum,
+        identitySelector = ProviderAlbum::identity
+    )
+
+    override suspend fun getArtistPlaylists(
+        request: ProviderCollectionPageRequest
+    ): ProviderCollectionPage<ProviderPlaylist>? = invokeEntityCollectionPage(
+        method = "getArtistPlaylists",
+        capability = AtomicCapabilityId.ArtistPlaylistsList,
+        request = request,
+        parseItem = ::parseProviderPlaylist,
+        identitySelector = ProviderPlaylist::identity
+    )
+
+    private suspend fun <T, K> invokeEntityCollectionPage(
+        method: String,
+        capability: AtomicCapabilityId,
+        request: ProviderCollectionPageRequest,
+        parseItem: (JSONObject) -> T?,
+        identitySelector: (T) -> K
+    ): ProviderCollectionPage<T>? {
+        if (capability !in capabilities) return null
+        val normalizedId = request.id.trim().takeIf(String::isNotEmpty) ?: return null
+        val coercedLimit = coerceProviderCollectionPageLimit(request.limit)
+        val normalizedCursor = normalizeProviderPaginationCursor(request.cursor)
+        val payload = JSONObject()
+            .put("id", normalizedId)
+            .put("limit", coercedLimit)
+            .put("cursor", normalizedCursor ?: JSONObject.NULL)
+        val raw = runtime.invokeJson(method, payload)
+        return parseCollectionPage(method, raw, coercedLimit, parseItem, identitySelector)
     }
 
-    override suspend fun getArtistAlbums(artistId: String): List<ProviderAlbum>? {
-        if (AtomicCapabilityId.ArtistAlbumsList !in capabilities) return null
-        val normalizedId = artistId.trim().takeIf(String::isNotEmpty) ?: return null
-        return parseAlbumList(
-            runtime.invokeJson("getArtistAlbums", JSONObject().put("id", normalizedId))
+    private fun <T, K> parseCollectionPage(
+        method: String,
+        raw: String,
+        requestedLimit: Int,
+        parseItem: (JSONObject) -> T?,
+        identitySelector: (T) -> K
+    ): ProviderCollectionPage<T> {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("{")) {
+            throw IllegalArgumentException("$method response must be a JSON object")
+        }
+        val response = try {
+            JSONObject(trimmed)
+        } catch (error: Exception) {
+            throw IllegalArgumentException("$method response must be a valid JSON object", error)
+        }
+        if (!response.has("items") || response.isNull("items")) {
+            throw IllegalArgumentException("$method items must be an array")
+        }
+        val values = response.optJSONArray("items")
+            ?: throw IllegalArgumentException("$method items must be an array")
+        if (!response.has("nextCursor")) {
+            throw IllegalArgumentException("$method nextCursor must be present")
+        }
+        val nextCursor = if (response.isNull("nextCursor")) {
+            null
+        } else {
+            val rawCursor = response.opt("nextCursor") as? String
+                ?: throw IllegalArgumentException("$method nextCursor must be a string or null")
+            normalizeProviderPaginationCursor(rawCursor)
+        }
+        val parsedItems = buildList {
+            repeat(values.length()) { index ->
+                val element = values.optJSONObject(index)
+                    ?: throw IllegalArgumentException("$method items[$index] must be an object")
+                parseItem(element)?.let(::add)
+            }
+        }
+        val items = parsedItems.distinctBy(identitySelector)
+        val extDiag = response.optJSONObject("diagnostics")
+        val diagnostics = ProviderCollectionPageDiagnostics(
+            requestedLimit = requestedLimit,
+            sentLimit = extDiag?.optNonNegativeInt("sentLimit"),
+            rawCount = extDiag?.optNonNegativeInt("rawCount"),
+            extensionConvertedCount = extDiag?.optNonNegativeInt("convertedCount"),
+            extensionFilterInvalidKind = extDiag?.optNonNegativeInt("filteredInvalidKind") ?: 0,
+            extensionFilterAlbumSet = extDiag?.optNonNegativeInt("filteredAlbumSet") ?: 0,
+            extensionFilterUnplayable = extDiag?.optNonNegativeInt("filteredUnplayable") ?: 0,
+            extensionFilterMissingIdOrTitle = extDiag?.optNonNegativeInt("filteredMissingIdOrTitle") ?: 0,
+            extensionFilterPageDuplicate = extDiag?.optNonNegativeInt("filteredPageDuplicate") ?: 0,
+            hostParseDroppedCount = (values.length() - parsedItems.size).coerceAtLeast(0),
+            hostParseDedupeDroppedCount = (parsedItems.size - items.size).coerceAtLeast(0),
+            hostReceivedCount = items.size
         )
-    }
-
-    override suspend fun getArtistPlaylists(artistId: String): List<ProviderPlaylist>? {
-        if (AtomicCapabilityId.ArtistPlaylistsList !in capabilities) return null
-        val normalizedId = artistId.trim().takeIf(String::isNotEmpty) ?: return null
-        return parsePlaylists(
-            runtime.invokeJson("getArtistPlaylists", JSONObject().put("id", normalizedId))
-        )
+        return ProviderCollectionPage(items = items, nextCursor = nextCursor)
+            .withDiagnostics(diagnostics)
     }
 
     private fun parseAlbumList(raw: String): List<ProviderAlbum> {
@@ -356,28 +451,30 @@ class JavaScriptMusicProvider internal constructor(
         )
     }
 
+    private fun parseProviderPlaylist(item: JSONObject?): ProviderPlaylist? {
+        item ?: return null
+        val remoteId = item.optString("id").trim().takeIf(String::isNotEmpty) ?: return null
+        val title = item.optString("title").trim().takeIf(String::isNotEmpty) ?: return null
+        val metadata = parseMetadata(item)
+        val songCount = item.optNonNegativeInt("songCount")
+            ?: metadata?.firstOrNull { it.type == "track_count" }?.value
+                ?.takeIf { it <= Int.MAX_VALUE.toLong() }?.toInt()
+        return ProviderPlaylist(
+            identity = ProviderEntityIdentity(runtime.extensionId, remoteId),
+            title = title,
+            creator = item.optString("creator").trim()
+                .ifEmpty { item.optString("artist").trim() },
+            artwork = parseArtwork(item, "artworkUrl"),
+            songCount = songCount,
+            metadata = metadata
+        )
+    }
+
     private fun parsePlaylists(raw: String): List<ProviderPlaylist> {
         val values = JSONArray(raw)
         return buildList {
             repeat(values.length()) { index ->
-                val item = values.optJSONObject(index) ?: return@repeat
-                val remoteId = item.optString("id").trim().takeIf(String::isNotEmpty) ?: return@repeat
-                val title = item.optString("title").trim().takeIf(String::isNotEmpty) ?: return@repeat
-                val metadata = parseMetadata(item)
-                val songCount = item.optNonNegativeInt("songCount")
-                    ?: metadata?.firstOrNull { it.type == "track_count" }?.value
-                        ?.takeIf { it <= Int.MAX_VALUE.toLong() }?.toInt()
-                add(
-                    ProviderPlaylist(
-                        identity = ProviderEntityIdentity(runtime.extensionId, remoteId),
-                        title = title,
-                        creator = item.optString("creator").trim()
-                            .ifEmpty { item.optString("artist").trim() },
-                        artwork = parseArtwork(item, "artworkUrl"),
-                        songCount = songCount,
-                        metadata = metadata
-                    )
-                )
+                parseProviderPlaylist(values.optJSONObject(index))?.let(::add)
             }
         }.distinctBy(ProviderPlaylist::identity)
     }

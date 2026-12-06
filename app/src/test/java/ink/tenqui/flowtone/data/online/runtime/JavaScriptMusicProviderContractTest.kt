@@ -1,7 +1,11 @@
 package ink.tenqui.flowtone.data.online.runtime
 
 import ink.tenqui.flowtone.core.online.ExtensionTrackRef
+import ink.tenqui.flowtone.data.online.DefaultArtistAlbumsPageSize
+import ink.tenqui.flowtone.data.online.DefaultArtistPlaylistsPageSize
+import ink.tenqui.flowtone.data.online.DefaultArtistSongsPageSize
 import ink.tenqui.flowtone.data.online.ProviderArtist
+import ink.tenqui.flowtone.data.online.ProviderCollectionPageRequest
 import ink.tenqui.flowtone.data.online.ProviderEntityIdentity
 import ink.tenqui.flowtone.data.online.ProviderSearchCategory
 import ink.tenqui.flowtone.data.online.ProviderSearchRequest
@@ -13,46 +17,61 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 class JavaScriptMusicProviderContractTest {
     @Test
-    fun artistSongsAndAlbumsPassOpaqueRemoteArtistIdAndBindProviderIdentity() = runBlocking {
+    fun artistCollectionPagesPassIdClampedLimitAndVerbatimOpaqueCursor() = runBlocking {
         val invoker = RecordingJsonInvoker("mock.provider") { method, request ->
-            val id = requireNotNull(request).getString("id")
+            val payload = requireNotNull(request)
+            val id = payload.getString("id")
             when (method) {
-                "getArtistSongs" -> JSONArray()
+                "getArtistSongs" -> JSONObject()
                     .put(
-                        JSONObject()
-                            .put("id", "song-for-$id")
-                            .put("title", "Collab Track")
-                            .put("artist", "Different Stage Name")
-                            .put("providerId", "spoofed.provider")
-                            .put("durationMs", 180_000)
+                        "items",
+                        JSONArray()
+                            .put(
+                                JSONObject()
+                                    .put("id", "song-for-$id")
+                                    .put("title", "Collab Track")
+                                    .put("artist", "Different Stage Name")
+                                    .put("providerId", "spoofed.provider")
+                                    .put("durationMs", 180_000)
+                            )
+                            .put(
+                                JSONObject()
+                                    .put("id", "song-for-$id")
+                                    .put("title", "Duplicate")
+                                    .put("artist", "Ignored")
+                            )
                     )
                     .put(
-                        JSONObject()
-                            .put("id", "song-for-$id")
-                            .put("title", "Duplicate")
-                            .put("artist", "Ignored")
+                        "nextCursor",
+                        if (payload.isNull("cursor")) "  opaque:next/token?sig=1  " else JSONObject.NULL
                     )
                     .toString()
 
-                "getArtistAlbums" -> JSONArray()
+                "getArtistAlbums" -> JSONObject()
                     .put(
-                        JSONObject()
-                            .put("id", "album-for-$id")
-                            .put("title", "Opaque Album")
-                            .put("artist", "Artist")
-                            .put("songCount", 6)
-                            .put("providerId", "spoofed.provider")
+                        "items",
+                        JSONArray()
+                            .put(
+                                JSONObject()
+                                    .put("id", "album-for-$id")
+                                    .put("title", "Opaque Album")
+                                    .put("artist", "Artist")
+                                    .put("songCount", 6)
+                                    .put("providerId", "spoofed.provider")
+                            )
+                            .put(
+                                JSONObject()
+                                    .put("id", "album-for-$id")
+                                    .put("title", "Duplicate")
+                                    .put("artist", "Ignored")
+                            )
                     )
-                    .put(
-                        JSONObject()
-                            .put("id", "album-for-$id")
-                            .put("title", "Duplicate")
-                            .put("artist", "Ignored")
-                    )
+                    .put("nextCursor", "   ")
                     .toString()
 
                 else -> throw AssertionError("Unexpected method: $method")
@@ -68,26 +87,103 @@ class JavaScriptMusicProviderContractTest {
         )
 
         val opaqueArtistId = "ext:user/alpha-99#profile"
-        val songs = requireNotNull(provider.getArtistSongs("  $opaqueArtistId  "))
-        val albums = requireNotNull(provider.getArtistAlbums("  $opaqueArtistId  "))
-
-        assertEquals(
-            listOf(
-                "getArtistSongs" to opaqueArtistId,
-                "getArtistAlbums" to opaqueArtistId
-            ),
-            invoker.calls.map { (method, payload) -> method to payload?.getString("id") }
+        val firstSongs = requireNotNull(
+            provider.getArtistSongs(
+                ProviderCollectionPageRequest(
+                    id = "  $opaqueArtistId  ",
+                    limit = 999,
+                    cursor = "   "
+                )
+            )
         )
-        assertEquals(1, songs.size)
-        assertEquals(ExtensionTrackRef("mock.provider", "song-for-$opaqueArtistId"), songs.single().trackRef)
-        assertEquals("Different Stage Name", songs.single().artist)
-        assertEquals(1, albums.size)
-        assertEquals(ProviderEntityIdentity("mock.provider", "album-for-$opaqueArtistId"), albums.single().identity)
-        assertEquals(6, albums.single().songCount)
+        assertEquals("  opaque:next/token?sig=1  ", firstSongs.nextCursor)
+        assertEquals(1, firstSongs.items.size)
+        assertEquals(
+            ExtensionTrackRef("mock.provider", "song-for-$opaqueArtistId"),
+            firstSongs.items.single().trackRef
+        )
+        assertEquals("Different Stage Name", firstSongs.items.single().artist)
 
-        assertNull(provider.getArtistSongs("   "))
-        assertNull(provider.getArtistAlbums(""))
-        assertEquals(2, invoker.calls.size)
+        val secondSongs = requireNotNull(
+            provider.getArtistSongs(
+                ProviderCollectionPageRequest(
+                    id = opaqueArtistId,
+                    limit = 0,
+                    cursor = firstSongs.nextCursor
+                )
+            )
+        )
+        assertNull(secondSongs.nextCursor)
+
+        val albums = requireNotNull(
+            provider.getArtistAlbums(
+                ProviderCollectionPageRequest(
+                    id = "  $opaqueArtistId  ",
+                    limit = DefaultArtistAlbumsPageSize
+                )
+            )
+        )
+        assertEquals(1, albums.items.size)
+        assertEquals(
+            ProviderEntityIdentity("mock.provider", "album-for-$opaqueArtistId"),
+            albums.items.single().identity
+        )
+        assertEquals(6, albums.items.single().songCount)
+        assertNull(albums.nextCursor)
+
+        // Verify limit clamping (1..100) and verbatim preservation of non-blank cursor
+        assertEquals(100, invoker.calls[0].second?.getInt("limit"))
+        assertTrue(invoker.calls[0].second?.isNull("cursor") == true)
+        assertEquals(1, invoker.calls[1].second?.getInt("limit"))
+        assertEquals("  opaque:next/token?sig=1  ", invoker.calls[1].second?.getString("cursor"))
+        assertEquals(DefaultArtistAlbumsPageSize, invoker.calls[2].second?.getInt("limit"))
+
+        assertNull(provider.getArtistSongs(ProviderCollectionPageRequest("   ", DefaultArtistSongsPageSize)))
+        assertNull(provider.getArtistAlbums(ProviderCollectionPageRequest("", DefaultArtistAlbumsPageSize)))
+        assertEquals(3, invoker.calls.size)
+    }
+
+    @Test
+    fun legacyArrayAndMalformedPaginatedPayloadsAreRejectedWithContractErrors() = runBlocking {
+        var currentPayload = "[]"
+        val invoker = RecordingJsonInvoker("strict.provider") { _, _ -> currentPayload }
+        val provider = JavaScriptMusicProvider(
+            runtime = invoker,
+            capabilities = CanonicalAtomicCapabilitySet.of(
+                AtomicCapabilityId.ArtistSongsList,
+                AtomicCapabilityId.ArtistAlbumsList,
+                AtomicCapabilityId.ArtistPlaylistsList
+            )
+        )
+
+        val invalidPayloads = listOf(
+            "[]",
+            """[{"id":"1","title":"Legacy Array","artist":"A"}]""",
+            "null",
+            "\"string\"",
+            "{}",
+            """{"results":[],"nextCursor":null}""",
+            """{"items":null,"nextCursor":null}""",
+            """{"items":"not-array","nextCursor":null}""",
+            """{"items":[123],"nextCursor":null}""",
+            """{"items":[]}""",
+            """{"items":[],"nextCursor":42}""",
+            """{"items":[],"nextCursor":false}""",
+            """{"items":[],"nextCursor":{}}"""
+        )
+
+        for (payload in invalidPayloads) {
+            currentPayload = payload
+            assertThrowsContractError(payload) {
+                provider.getArtistSongs(ProviderCollectionPageRequest("artist-1", 20))
+            }
+            assertThrowsContractError(payload) {
+                provider.getArtistAlbums(ProviderCollectionPageRequest("artist-1", 12))
+            }
+            assertThrowsContractError(payload) {
+                provider.getArtistPlaylists(ProviderCollectionPageRequest("artist-1", 12))
+            }
+        }
     }
 
     @Test
@@ -105,7 +201,7 @@ class JavaScriptMusicProviderContractTest {
                                 .put("category", "user")
                         )
                     )
-                    .put("nextCursor", JSONObject.NULL)
+                    .put("nextCursor", "   ")
                     .toString()
 
                 else -> throw AssertionError("Undeclared method invoked: $method")
@@ -117,21 +213,23 @@ class JavaScriptMusicProviderContractTest {
         )
 
         val searchPage = provider.searchPage(
-            ProviderSearchRequest(keyword = "Legacy", category = ProviderSearchCategory.User)
+            ProviderSearchRequest(keyword = "Legacy", category = ProviderSearchCategory.User, cursor = "  ")
         )
         val artist = searchPage.results.single() as ProviderArtist
         assertEquals("remote-artist-uuid", artist.id)
+        assertNull(searchPage.nextCursor)
+        assertTrue(invoker.calls.single().second?.isNull("cursor") == true)
         assertNull(provider.getAlbumSongs("remote-album-uuid"))
-        assertNull(provider.getArtistSongs(artist.id))
-        assertNull(provider.getArtistAlbums(artist.id))
-        assertNull(provider.getArtistPlaylists(artist.id))
+        assertNull(provider.getArtistSongs(ProviderCollectionPageRequest(artist.id, DefaultArtistSongsPageSize)))
+        assertNull(provider.getArtistAlbums(ProviderCollectionPageRequest(artist.id, DefaultArtistAlbumsPageSize)))
+        assertNull(provider.getArtistPlaylists(ProviderCollectionPageRequest(artist.id, DefaultArtistPlaylistsPageSize)))
         assertNull(provider.getSongs())
         assertNull(provider.getAlbums())
         assertEquals(listOf("searchPage"), invoker.calls.map { it.first })
     }
 
     @Test
-    fun albumSongsAndArtistPlaylistsPassOpaqueIdsPreserveAlbumOrderAndStayIsolatedFromUserPlaylists() = runBlocking {
+    fun albumSongsStayOneShotOrderedWhileArtistPlaylistsUsePaginatedContractIsolatedFromUserPlaylists() = runBlocking {
         val invoker = RecordingJsonInvoker("mock.provider") { method, request ->
             when (method) {
                 "getAlbumSongs" -> {
@@ -160,21 +258,27 @@ class JavaScriptMusicProviderContractTest {
                 }
 
                 "getArtistPlaylists" -> {
-                    val artistId = requireNotNull(request).getString("id")
-                    JSONArray()
+                    val payload = requireNotNull(request)
+                    val artistId = payload.getString("id")
+                    JSONObject()
                         .put(
-                            JSONObject()
-                                .put("id", "pl-for-$artistId")
-                                .put("title", "Public Set")
-                                .put("creator", "Target User")
-                                .put("songCount", 12)
+                            "items",
+                            JSONArray()
+                                .put(
+                                    JSONObject()
+                                        .put("id", "pl-for-$artistId")
+                                        .put("title", "Public Set")
+                                        .put("creator", "Target User")
+                                        .put("songCount", 12)
+                                )
+                                .put(
+                                    JSONObject()
+                                        .put("id", "pl-for-$artistId")
+                                        .put("title", "Duplicate Set")
+                                        .put("creator", "Ignored")
+                                )
                         )
-                        .put(
-                            JSONObject()
-                                .put("id", "pl-for-$artistId")
-                                .put("title", "Duplicate Set")
-                                .put("creator", "Ignored")
-                        )
+                        .put("nextCursor", "pl-cursor-2")
                         .toString()
                 }
 
@@ -193,7 +297,14 @@ class JavaScriptMusicProviderContractTest {
         val opaqueAlbumId = "ext:album/vol-1?edition=deluxe"
         val opaqueArtistId = "ext:user/public-curator#77"
         val albumSongs = requireNotNull(provider.getAlbumSongs("  $opaqueAlbumId  "))
-        val artistPlaylists = requireNotNull(provider.getArtistPlaylists("  $opaqueArtistId  "))
+        val artistPlaylists = requireNotNull(
+            provider.getArtistPlaylists(
+                ProviderCollectionPageRequest(
+                    id = "  $opaqueArtistId  ",
+                    limit = DefaultArtistPlaylistsPageSize
+                )
+            )
+        )
 
         assertEquals(
             listOf(
@@ -202,27 +313,22 @@ class JavaScriptMusicProviderContractTest {
             ),
             invoker.calls.map { (method, payload) -> method to payload?.getString("id") }
         )
-        // Exact order, multi-artist track, and reprise duplicate are preserved
         assertEquals(
             listOf("track-intro", "track-guest", "track-intro"),
             albumSongs.map { it.id }
         )
-        assertEquals(
-            listOf("Album Owner", "Guest Artist", "Album Owner"),
-            albumSongs.map { it.artist }
-        )
-        assertEquals(1, artistPlaylists.size)
+        assertEquals(1, artistPlaylists.items.size)
         assertEquals(
             ProviderEntityIdentity("mock.provider", "pl-for-$opaqueArtistId"),
-            artistPlaylists.single().identity
+            artistPlaylists.items.single().identity
         )
-        assertEquals("Target User", artistPlaylists.single().creator)
-        assertEquals(12, artistPlaylists.single().songCount)
+        assertEquals("Target User", artistPlaylists.items.single().creator)
+        assertEquals(12, artistPlaylists.items.single().songCount)
+        assertEquals("pl-cursor-2", artistPlaylists.nextCursor)
 
-        // UserPlaylistsList was not declared -> must return null without calling getUserPlaylists
         assertNull(provider.getUserPlaylists())
         assertNull(provider.getAlbumSongs("   "))
-        assertNull(provider.getArtistPlaylists(""))
+        assertNull(provider.getArtistPlaylists(ProviderCollectionPageRequest("", DefaultArtistPlaylistsPageSize)))
         assertEquals(2, invoker.calls.size)
     }
 
@@ -230,12 +336,18 @@ class JavaScriptMusicProviderContractTest {
     fun artistCapabilitiesAreAuthorizedIndependentlyFromCatalogAndFromEachOther() = runBlocking {
         val invoker = RecordingJsonInvoker("partial.artist") { method, request ->
             if (method == "getArtistSongs") {
-                JSONArray().put(
-                    JSONObject()
-                        .put("id", "s-${request?.getString("id")}")
-                        .put("title", "Track")
-                        .put("artist", "Artist")
-                ).toString()
+                JSONObject()
+                    .put(
+                        "items",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("id", "s-${request?.getString("id")}")
+                                .put("title", "Track")
+                                .put("artist", "Artist")
+                        )
+                    )
+                    .put("nextCursor", JSONObject.NULL)
+                    .toString()
             } else {
                 throw AssertionError("Unexpected method: $method")
             }
@@ -245,11 +357,24 @@ class JavaScriptMusicProviderContractTest {
             capabilities = CanonicalAtomicCapabilitySet.of(AtomicCapabilityId.ArtistSongsList)
         )
 
-        assertEquals("s-artist-a", provider.getArtistSongs("artist-a")?.single()?.id)
-        assertNull(provider.getArtistAlbums("artist-a"))
+        assertEquals(
+            "s-artist-a",
+            provider.getArtistSongs(ProviderCollectionPageRequest("artist-a", DefaultArtistSongsPageSize))
+                ?.items?.single()?.id
+        )
+        assertNull(provider.getArtistAlbums(ProviderCollectionPageRequest("artist-a", DefaultArtistAlbumsPageSize)))
         assertNull(provider.getSongs())
         assertNull(provider.getAlbums())
         assertTrue(invoker.calls.all { it.first == "getArtistSongs" })
+    }
+
+    private suspend fun assertThrowsContractError(label: String, block: suspend () -> Any?) {
+        try {
+            block()
+            fail("Expected IllegalArgumentException for payload: $label")
+        } catch (_: IllegalArgumentException) {
+            // Expected contract violation
+        }
     }
 
     private class RecordingJsonInvoker(

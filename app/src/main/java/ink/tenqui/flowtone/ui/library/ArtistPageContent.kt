@@ -2,8 +2,11 @@ package ink.tenqui.flowtone.ui.library
 
 import ink.tenqui.flowtone.core.model.LocalAlbum
 import ink.tenqui.flowtone.data.local.localArtistStableId
+import ink.tenqui.flowtone.ui.components.PageTransitionPhase
 import ink.tenqui.flowtone.ui.player.parseArtistCandidates
 import ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState
+import ink.tenqui.flowtone.viewmodel.ProviderPaginatedCollectionState
+import ink.tenqui.flowtone.viewmodel.ProviderPaginationAppendState
 
 internal fun artistAlbumsFor(
     albums: List<LocalAlbum>,
@@ -63,8 +66,26 @@ internal enum class ArtistSectionPresentation {
     Hidden,
     Loading,
     Ready,
+    ContinuationPaused,
+    ProtocolError,
     Empty,
     Error
+}
+
+internal sealed interface ArtistPaginationFooterModel {
+    data object Loading : ArtistPaginationFooterModel
+
+    data class RetryFailed(
+        val message: String = "加载失败，重试"
+    ) : ArtistPaginationFooterModel
+
+    data class ContinueAfterEmptyPages(
+        val message: String = "前序分页暂无可展示内容，继续加载"
+    ) : ArtistPaginationFooterModel
+
+    data class InvalidCursorNotice(
+        val message: String = "分页游标异常，已停止继续加载"
+    ) : ArtistPaginationFooterModel
 }
 
 internal const val ArtistLoadingSkeletonCount = 7
@@ -73,6 +94,8 @@ internal const val ArtistPlaylistLoadingSkeletonCount = 4
 internal const val ArtistSongPreviewLimit = 10
 internal const val ArtistAlbumPreviewLimit = 6
 internal const val ArtistPlaylistPreviewLimit = 6
+internal const val ArtistSongsPrefetchRemainingCount = 5
+internal const val ArtistGridPrefetchRemainingCount = 6
 
 internal fun <T> artistSongPreview(items: List<T>): List<T> =
     items.take(ArtistSongPreviewLimit)
@@ -83,11 +106,45 @@ internal fun <T> artistAlbumPreview(items: List<T>): List<T> =
 internal fun <T> artistPlaylistPreview(items: List<T>): List<T> =
     items.take(ArtistPlaylistPreviewLimit)
 
-internal fun artistAlbumPreviewHasTrailingAction(albumCount: Int): Boolean =
-    albumCount > ArtistAlbumPreviewLimit
+internal fun artistCollectionHasMoreAction(
+    loadedCount: Int,
+    previewLimit: Int,
+    hasMorePages: Boolean = false,
+    hasProtocolError: Boolean = false
+): Boolean = loadedCount > previewLimit || hasMorePages || hasProtocolError
 
-internal fun artistPlaylistPreviewHasTrailingAction(playlistCount: Int): Boolean =
-    playlistCount > ArtistPlaylistPreviewLimit
+internal fun artistSongPreviewHasHeaderAction(
+    songCount: Int,
+    hasMorePages: Boolean = false,
+    hasProtocolError: Boolean = false
+): Boolean = artistCollectionHasMoreAction(
+    loadedCount = songCount,
+    previewLimit = ArtistSongPreviewLimit,
+    hasMorePages = hasMorePages,
+    hasProtocolError = hasProtocolError
+)
+
+internal fun artistAlbumPreviewHasTrailingAction(
+    albumCount: Int,
+    hasMorePages: Boolean = false,
+    hasProtocolError: Boolean = false
+): Boolean = artistCollectionHasMoreAction(
+    loadedCount = albumCount,
+    previewLimit = ArtistAlbumPreviewLimit,
+    hasMorePages = hasMorePages,
+    hasProtocolError = hasProtocolError
+)
+
+internal fun artistPlaylistPreviewHasTrailingAction(
+    playlistCount: Int,
+    hasMorePages: Boolean = false,
+    hasProtocolError: Boolean = false
+): Boolean = artistCollectionHasMoreAction(
+    loadedCount = playlistCount,
+    previewLimit = ArtistPlaylistPreviewLimit,
+    hasMorePages = hasMorePages,
+    hasProtocolError = hasProtocolError
+)
 
 internal fun artistSongsSectionTitle(providerOrderTitle: String?): String =
     providerOrderTitle?.trim()?.takeIf(String::isNotEmpty) ?: "歌曲"
@@ -171,49 +228,98 @@ internal fun artistPrimaryContentPresentation(
     else -> ArtistPrimaryContentPresentation.Empty
 }
 
+private fun onlineArtistSectionPresentation(
+    hasEntities: Boolean,
+    pageState: ProviderPaginatedCollectionState<*>?
+): ArtistSectionPresentation {
+    if (hasEntities) return ArtistSectionPresentation.Ready
+    pageState ?: return ArtistSectionPresentation.Loading
+    return when (pageState.initialLoadState) {
+        ProviderCatalogLoadState.Unavailable -> ArtistSectionPresentation.Hidden
+        ProviderCatalogLoadState.Loading -> ArtistSectionPresentation.Loading
+        ProviderCatalogLoadState.Failed -> ArtistSectionPresentation.Error
+        ProviderCatalogLoadState.Loaded -> when (pageState.appendState) {
+            ProviderPaginationAppendState.Loading -> ArtistSectionPresentation.Loading
+            ProviderPaginationAppendState.Failed -> ArtistSectionPresentation.Error
+            ProviderPaginationAppendState.TerminatedByInvalidCursor ->
+                ArtistSectionPresentation.ProtocolError
+            ProviderPaginationAppendState.PausedAfterEmptyPages ->
+                ArtistSectionPresentation.ContinuationPaused
+            ProviderPaginationAppendState.Idle -> if (pageState.hasMore) {
+                ArtistSectionPresentation.ContinuationPaused
+            } else {
+                ArtistSectionPresentation.Empty
+            }
+        }
+    }
+}
+
 internal fun artistSongsSectionPresentation(
     hasLocalContent: Boolean,
     hasSongs: Boolean,
-    loadState: ProviderCatalogLoadState?
-): ArtistSectionPresentation = when {
-    hasLocalContent -> if (hasSongs) ArtistSectionPresentation.Ready else ArtistSectionPresentation.Empty
-    hasSongs -> ArtistSectionPresentation.Ready
-    loadState == ProviderCatalogLoadState.Unavailable -> ArtistSectionPresentation.Hidden
-    loadState == null || loadState == ProviderCatalogLoadState.Loading -> ArtistSectionPresentation.Loading
-    loadState == ProviderCatalogLoadState.Failed -> ArtistSectionPresentation.Error
-    else -> ArtistSectionPresentation.Empty
-}
+    pageState: ProviderPaginatedCollectionState<*>?
+): ArtistSectionPresentation =
+    if (hasLocalContent) {
+        if (hasSongs) ArtistSectionPresentation.Ready else ArtistSectionPresentation.Empty
+    } else {
+        onlineArtistSectionPresentation(hasEntities = hasSongs, pageState = pageState)
+    }
 
 internal fun artistAlbumsSectionPresentation(
     hasLocalContent: Boolean,
     hasAlbums: Boolean,
-    loadState: ProviderCatalogLoadState?
-): ArtistSectionPresentation = when {
-    hasLocalContent -> if (hasAlbums) ArtistSectionPresentation.Ready else ArtistSectionPresentation.Hidden
-    hasAlbums -> ArtistSectionPresentation.Ready
-    loadState == ProviderCatalogLoadState.Unavailable -> ArtistSectionPresentation.Hidden
-    loadState == null || loadState == ProviderCatalogLoadState.Loading -> ArtistSectionPresentation.Loading
-    loadState == ProviderCatalogLoadState.Failed -> ArtistSectionPresentation.Error
-    else -> ArtistSectionPresentation.Empty
-}
+    pageState: ProviderPaginatedCollectionState<*>?
+): ArtistSectionPresentation =
+    if (hasLocalContent) {
+        if (hasAlbums) ArtistSectionPresentation.Ready else ArtistSectionPresentation.Hidden
+    } else {
+        onlineArtistSectionPresentation(hasEntities = hasAlbums, pageState = pageState)
+    }
 
 internal fun artistPlaylistsSectionPresentation(
     hasLocalContent: Boolean,
     hasPlaylists: Boolean,
-    loadState: ProviderCatalogLoadState?
-): ArtistSectionPresentation = when {
-    hasLocalContent -> ArtistSectionPresentation.Hidden
-    hasPlaylists -> ArtistSectionPresentation.Ready
-    loadState == ProviderCatalogLoadState.Unavailable -> ArtistSectionPresentation.Hidden
-    loadState == null || loadState == ProviderCatalogLoadState.Loading -> ArtistSectionPresentation.Loading
-    loadState == ProviderCatalogLoadState.Failed -> ArtistSectionPresentation.Error
-    else -> ArtistSectionPresentation.Empty
+    pageState: ProviderPaginatedCollectionState<*>?
+): ArtistSectionPresentation =
+    if (hasLocalContent) {
+        ArtistSectionPresentation.Hidden
+    } else {
+        onlineArtistSectionPresentation(hasEntities = hasPlaylists, pageState = pageState)
+    }
+
+internal fun artistPaginationFooterModel(
+    pageState: ProviderPaginatedCollectionState<*>?
+): ArtistPaginationFooterModel? {
+    if (pageState == null || pageState.initialLoadState != ProviderCatalogLoadState.Loaded) {
+        return null
+    }
+    return when (pageState.appendState) {
+        ProviderPaginationAppendState.Idle -> null
+        ProviderPaginationAppendState.Loading -> ArtistPaginationFooterModel.Loading
+        ProviderPaginationAppendState.Failed -> ArtistPaginationFooterModel.RetryFailed()
+        ProviderPaginationAppendState.PausedAfterEmptyPages ->
+            ArtistPaginationFooterModel.ContinueAfterEmptyPages()
+        ProviderPaginationAppendState.TerminatedByInvalidCursor ->
+            ArtistPaginationFooterModel.InvalidCursorNotice()
+    }
 }
+
+internal fun canAutoRequestArtistCollectionMore(
+    hasLocalContent: Boolean,
+    isPageActive: Boolean,
+    transitionPhase: PageTransitionPhase,
+    pageState: ProviderPaginatedCollectionState<*>?,
+    nearBottom: Boolean
+): Boolean = !hasLocalContent &&
+    isPageActive &&
+    transitionPhase == PageTransitionPhase.Current &&
+    pageState?.canAutoLoadMore == true &&
+    nearBottom
 
 internal fun artistLoadingSkeletonKeys(
     skeletonCount: Int = ArtistLoadingSkeletonCount
 ): List<String> = List(skeletonCount.coerceAtLeast(0)) { index ->
-        "artist-loading-skeleton-$index"
+    "artist-loading-skeleton-$index"
 }
 
 internal fun artistAlbumLoadingSkeletonKeys(
@@ -235,6 +341,8 @@ internal fun artistOverviewSectionVisible(
 ): Boolean = when (presentation) {
     ArtistSectionPresentation.Loading,
     ArtistSectionPresentation.Ready,
+    ArtistSectionPresentation.ContinuationPaused,
+    ArtistSectionPresentation.ProtocolError,
     ArtistSectionPresentation.Error -> true
     ArtistSectionPresentation.Empty -> hasLocalContent && showEmptyWhenLocal
     ArtistSectionPresentation.Hidden -> false

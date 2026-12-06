@@ -6,6 +6,10 @@ import ink.tenqui.flowtone.core.online.ArtistMetadata
 import ink.tenqui.flowtone.ui.components.PageMotion
 import ink.tenqui.flowtone.ui.components.PageTransitionPhase
 import ink.tenqui.flowtone.ui.components.pageElementVisualState
+import ink.tenqui.flowtone.ui.components.shouldTriggerEntityPaginationLoadMore
+import ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState
+import ink.tenqui.flowtone.viewmodel.ProviderPaginatedCollectionState
+import ink.tenqui.flowtone.viewmodel.ProviderPaginationAppendState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -307,11 +311,50 @@ class ArtistPageContentTest {
     }
 
     @Test
-    fun albumAndPlaylistPreviewsAddTrailingActionOnlyWhenMoreThanSixExist() {
-        assertFalse(artistAlbumPreviewHasTrailingAction(6))
-        assertTrue(artistAlbumPreviewHasTrailingAction(7))
-        assertFalse(artistPlaylistPreviewHasTrailingAction(6))
-        assertTrue(artistPlaylistPreviewHasTrailingAction(7))
+    fun previewMoreActionsCoverExactLimitUnderLimitOverLimitHasMoreAndProtocolError() {
+        // 刚好等于预览上限且无下一页：不显示更多
+        assertFalse(artistSongPreviewHasHeaderAction(songCount = 10, hasMorePages = false))
+        assertFalse(artistAlbumPreviewHasTrailingAction(albumCount = 6, hasMorePages = false))
+        assertFalse(artistPlaylistPreviewHasTrailingAction(playlistCount = 6, hasMorePages = false))
+
+        // 刚好等于预览上限但有下一页：显示更多
+        assertTrue(artistSongPreviewHasHeaderAction(songCount = 10, hasMorePages = true))
+        assertTrue(artistAlbumPreviewHasTrailingAction(albumCount = 6, hasMorePages = true))
+        assertTrue(artistPlaylistPreviewHasTrailingAction(playlistCount = 6, hasMorePages = true))
+
+        // 少于预览上限但有下一页（包括过滤后 0 条）：显示更多
+        assertTrue(artistSongPreviewHasHeaderAction(songCount = 3, hasMorePages = true))
+        assertTrue(artistSongPreviewHasHeaderAction(songCount = 0, hasMorePages = true))
+        assertTrue(artistAlbumPreviewHasTrailingAction(albumCount = 2, hasMorePages = true))
+        assertTrue(artistPlaylistPreviewHasTrailingAction(playlistCount = 0, hasMorePages = true))
+
+        // 已加载数量超过预览上限（例如首页 20 首歌曲 / 12 张专辑 / 12 个歌单）且无下一页：显示更多
+        assertTrue(artistSongPreviewHasHeaderAction(songCount = 20, hasMorePages = false))
+        assertTrue(artistAlbumPreviewHasTrailingAction(albumCount = 12, hasMorePages = false))
+        assertTrue(artistPlaylistPreviewHasTrailingAction(playlistCount = 12, hasMorePages = false))
+
+        // 发生协议游标异常（hasProtocolError = true）即使已加载数 <= 预览上限：也显示更多以便查看异常提示
+        assertTrue(
+            artistSongPreviewHasHeaderAction(
+                songCount = 4,
+                hasMorePages = false,
+                hasProtocolError = true
+            )
+        )
+        assertTrue(
+            artistAlbumPreviewHasTrailingAction(
+                albumCount = 6,
+                hasMorePages = false,
+                hasProtocolError = true
+            )
+        )
+        assertTrue(
+            artistPlaylistPreviewHasTrailingAction(
+                playlistCount = 0,
+                hasMorePages = false,
+                hasProtocolError = true
+            )
+        )
         assertEquals((0 until 6).toList(), artistPlaylistPreview((0 until 9).toList()))
     }
 
@@ -610,86 +653,97 @@ class ArtistPageContentTest {
     }
 
     @Test
-    fun onlineArtistSectionPresentationsDistinguishAllStatesAndHideEmptyOverviewSectionsOnly() {
-        // 1. Not loaded -> Loading
+    fun onlineArtistSectionPresentationsDistinguishAllPaginatedStatesAndHideTrulyEmptyOnly() {
+        // 1. Not initialized -> Loading
         assertEquals(
             ArtistSectionPresentation.Loading,
-            artistSongsSectionPresentation(hasLocalContent = false, hasSongs = false, loadState = null)
-        )
-        assertEquals(
-            ArtistSectionPresentation.Loading,
-            artistAlbumsSectionPresentation(hasLocalContent = false, hasAlbums = false, loadState = null)
+            artistSongsSectionPresentation(hasLocalContent = false, hasSongs = false, pageState = null)
         )
         assertEquals(
             ArtistSectionPresentation.Loading,
-            artistPlaylistsSectionPresentation(hasLocalContent = false, hasPlaylists = false, loadState = null)
-        )
-        // 2. Loading -> Loading (overview visible)
-        assertEquals(
-            ArtistSectionPresentation.Loading,
-            artistSongsSectionPresentation(
-                hasLocalContent = false,
-                hasSongs = false,
-                loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loading
-            )
+            artistAlbumsSectionPresentation(hasLocalContent = false, hasAlbums = false, pageState = null)
         )
         assertEquals(
             ArtistSectionPresentation.Loading,
-            artistAlbumsSectionPresentation(
-                hasLocalContent = false,
-                hasAlbums = false,
-                loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loading
-            )
+            artistPlaylistsSectionPresentation(hasLocalContent = false, hasPlaylists = false, pageState = null)
+        )
+
+        // 2. Initial Loading, or empty page 1 while auto-following next page -> Loading (overview visible)
+        val initialLoading = ProviderPaginatedCollectionState<String>(
+            initialLoadState = ProviderCatalogLoadState.Loading
+        )
+        val autoFollowLoading = ProviderPaginatedCollectionState<String>(
+            items = emptyList(),
+            nextCursor = "c1",
+            initialLoadState = ProviderCatalogLoadState.Loaded,
+            appendState = ProviderPaginationAppendState.Loading
         )
         assertEquals(
             ArtistSectionPresentation.Loading,
-            artistPlaylistsSectionPresentation(
-                hasLocalContent = false,
-                hasPlaylists = false,
-                loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loading
-            )
-        )
-        // 3. Loaded with items -> Ready (overview visible)
-        assertEquals(
-            ArtistSectionPresentation.Ready,
-            artistSongsSectionPresentation(
-                hasLocalContent = false,
-                hasSongs = true,
-                loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loaded
-            )
+            artistSongsSectionPresentation(hasLocalContent = false, hasSongs = false, pageState = initialLoading)
         )
         assertEquals(
-            ArtistSectionPresentation.Ready,
-            artistAlbumsSectionPresentation(
-                hasLocalContent = false,
-                hasAlbums = true,
-                loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loaded
-            )
+            ArtistSectionPresentation.Loading,
+            artistSongsSectionPresentation(hasLocalContent = false, hasSongs = false, pageState = autoFollowLoading)
         )
-        assertEquals(
-            ArtistSectionPresentation.Ready,
-            artistPlaylistsSectionPresentation(
-                hasLocalContent = false,
-                hasPlaylists = true,
-                loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loaded
+
+        // 3. Loaded with items (regardless of appendState) -> Ready (overview visible, preserves loaded items)
+        for (state in listOf(
+            ProviderPaginatedCollectionState(
+                items = listOf("a"),
+                nextCursor = "c1",
+                initialLoadState = ProviderCatalogLoadState.Loaded,
+                appendState = ProviderPaginationAppendState.Idle
+            ),
+            ProviderPaginatedCollectionState(
+                items = listOf("a"),
+                nextCursor = "c1",
+                initialLoadState = ProviderCatalogLoadState.Loaded,
+                appendState = ProviderPaginationAppendState.Failed
+            ),
+            ProviderPaginatedCollectionState(
+                items = listOf("a"),
+                nextCursor = null,
+                initialLoadState = ProviderCatalogLoadState.Loaded,
+                appendState = ProviderPaginationAppendState.TerminatedByInvalidCursor
             )
+        )) {
+            assertEquals(
+                ArtistSectionPresentation.Ready,
+                artistSongsSectionPresentation(hasLocalContent = false, hasSongs = true, pageState = state)
+            )
+            assertEquals(
+                ArtistSectionPresentation.Ready,
+                artistAlbumsSectionPresentation(hasLocalContent = false, hasAlbums = true, pageState = state)
+            )
+            assertEquals(
+                ArtistSectionPresentation.Ready,
+                artistPlaylistsSectionPresentation(hasLocalContent = false, hasPlaylists = true, pageState = state)
+            )
+        }
+
+        // 4. Truly empty (isEndReached && items.isEmpty()) -> Empty, hidden on online Artist overview
+        val trulyEmptyState = ProviderPaginatedCollectionState<String>(
+            items = emptyList(),
+            nextCursor = null,
+            initialLoadState = ProviderCatalogLoadState.Loaded,
+            appendState = ProviderPaginationAppendState.Idle
         )
-        // 4. Loaded empty -> internal presentation stays Empty (for standalone full-list pages),
-        //    while online Artist overview hides Empty sections completely!
+        assertTrue(trulyEmptyState.isTrulyEmpty)
         val emptySongs = artistSongsSectionPresentation(
             hasLocalContent = false,
             hasSongs = false,
-            loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loaded
+            pageState = trulyEmptyState
         )
         val emptyAlbums = artistAlbumsSectionPresentation(
             hasLocalContent = false,
             hasAlbums = false,
-            loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loaded
+            pageState = trulyEmptyState
         )
         val emptyPlaylists = artistPlaylistsSectionPresentation(
             hasLocalContent = false,
             hasPlaylists = false,
-            loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loaded
+            pageState = trulyEmptyState
         )
         assertEquals(ArtistSectionPresentation.Empty, emptySongs)
         assertEquals(ArtistSectionPresentation.Empty, emptyAlbums)
@@ -706,58 +760,111 @@ class ArtistPageContentTest {
         assertFalse(allEmptyOnlineVisibility.showAlbums)
         assertFalse(allEmptyOnlineVisibility.showPlaylists)
 
-        // User with ONLY public playlists (no songs, no albums) shows only profile + playlists section
-        val onlyPlaylistsVisibility = artistPageContentVisibility(
-            songsPresentation = emptySongs,
-            albumsPresentation = emptyAlbums,
-            playlistsPresentation = ArtistSectionPresentation.Ready,
-            hasStatistics = false,
-            hasLocalContent = false
-        )
-        assertFalse(onlyPlaylistsVisibility.showSongs)
-        assertFalse(onlyPlaylistsVisibility.showAlbums)
-        assertTrue(onlyPlaylistsVisibility.showPlaylists)
-
-        // 5. Load failed -> Error (overview keeps section visible to display retry!)
-        assertEquals(
-            ArtistSectionPresentation.Error,
-            artistSongsSectionPresentation(
+        // 5. Empty items WITH hasMore == true (PausedAfterEmptyPages or filtered Idle) -> ContinuationPaused,
+        //    MUST NOT hide overview section!
+        for (emptyHasMoreState in listOf(
+            ProviderPaginatedCollectionState<String>(
+                items = emptyList(),
+                nextCursor = "c4",
+                initialLoadState = ProviderCatalogLoadState.Loaded,
+                appendState = ProviderPaginationAppendState.PausedAfterEmptyPages
+            ),
+            ProviderPaginatedCollectionState<String>(
+                items = emptyList(),
+                nextCursor = "c2",
+                initialLoadState = ProviderCatalogLoadState.Loaded,
+                appendState = ProviderPaginationAppendState.Idle
+            )
+        )) {
+            val pausedSongs = artistSongsSectionPresentation(
                 hasLocalContent = false,
                 hasSongs = false,
-                loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Failed
+                pageState = emptyHasMoreState
             )
-        )
-        assertEquals(
-            ArtistSectionPresentation.Error,
-            artistAlbumsSectionPresentation(
+            val pausedAlbums = artistAlbumsSectionPresentation(
                 hasLocalContent = false,
                 hasAlbums = false,
-                loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Failed
+                pageState = emptyHasMoreState
             )
-        )
-        assertEquals(
-            ArtistSectionPresentation.Error,
-            artistPlaylistsSectionPresentation(
+            val pausedPlaylists = artistPlaylistsSectionPresentation(
                 hasLocalContent = false,
                 hasPlaylists = false,
-                loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Failed
+                pageState = emptyHasMoreState
             )
+            assertEquals(ArtistSectionPresentation.ContinuationPaused, pausedSongs)
+            assertEquals(ArtistSectionPresentation.ContinuationPaused, pausedAlbums)
+            assertEquals(ArtistSectionPresentation.ContinuationPaused, pausedPlaylists)
+            val pausedVisibility = artistPageContentVisibility(
+                songsPresentation = pausedSongs,
+                albumsPresentation = pausedAlbums,
+                playlistsPresentation = pausedPlaylists,
+                hasStatistics = false,
+                hasLocalContent = false
+            )
+            assertTrue(pausedVisibility.showSongs)
+            assertTrue(pausedVisibility.showAlbums)
+            assertTrue(pausedVisibility.showPlaylists)
+        }
+
+        // 6. Empty items WITH TerminatedByInvalidCursor -> ProtocolError, MUST NOT hide overview section!
+        val emptyProtocolErrorState = ProviderPaginatedCollectionState<String>(
+            items = emptyList(),
+            nextCursor = null,
+            initialLoadState = ProviderCatalogLoadState.Loaded,
+            appendState = ProviderPaginationAppendState.TerminatedByInvalidCursor
         )
-        // 6. Capability unsupported (Unavailable) -> Hidden (no infinite skeleton!)
+        val protocolErrorSongs = artistSongsSectionPresentation(
+            hasLocalContent = false,
+            hasSongs = false,
+            pageState = emptyProtocolErrorState
+        )
+        assertEquals(ArtistSectionPresentation.ProtocolError, protocolErrorSongs)
+        assertTrue(artistOverviewSectionVisible(protocolErrorSongs, hasLocalContent = false))
+
+        // 7. Initial load failed or empty append failed -> Error (overview keeps section visible to retry)
+        for (failedState in listOf(
+            ProviderPaginatedCollectionState<String>(
+                initialLoadState = ProviderCatalogLoadState.Failed
+            ),
+            ProviderPaginatedCollectionState<String>(
+                items = emptyList(),
+                nextCursor = "c1",
+                initialLoadState = ProviderCatalogLoadState.Loaded,
+                appendState = ProviderPaginationAppendState.Failed
+            )
+        )) {
+            assertEquals(
+                ArtistSectionPresentation.Error,
+                artistSongsSectionPresentation(hasLocalContent = false, hasSongs = false, pageState = failedState)
+            )
+            assertEquals(
+                ArtistSectionPresentation.Error,
+                artistAlbumsSectionPresentation(hasLocalContent = false, hasAlbums = false, pageState = failedState)
+            )
+            assertEquals(
+                ArtistSectionPresentation.Error,
+                artistPlaylistsSectionPresentation(hasLocalContent = false, hasPlaylists = false, pageState = failedState)
+            )
+        }
+
+        // 8. Capability unsupported (Unavailable) -> Hidden (no infinite skeleton)
+        val unavailableState = ProviderPaginatedCollectionState<String>(
+            initialLoadState = ProviderCatalogLoadState.Unavailable
+        )
         val unsupportedSongs = artistSongsSectionPresentation(
             hasLocalContent = false,
             hasSongs = false,
-            loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Unavailable
+            pageState = unavailableState
         )
         val unsupportedAlbums = artistAlbumsSectionPresentation(
             hasLocalContent = false,
             hasAlbums = false,
-            loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Unavailable
+            pageState = unavailableState
         )
         val unsupportedPlaylists = artistPlaylistsSectionPresentation(
             hasLocalContent = false,
             hasPlaylists = false,
-            loadState = ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Unavailable
+            pageState = unavailableState
         )
         assertEquals(ArtistSectionPresentation.Hidden, unsupportedSongs)
         assertEquals(ArtistSectionPresentation.Hidden, unsupportedAlbums)
@@ -798,24 +905,36 @@ class ArtistPageContentTest {
         assertFalse(playlistFailedVisibility.showAlbums)
         assertTrue(playlistFailedVisibility.showPlaylists)
 
-        // Local artist page ignores online ProviderCatalogLoadState completely and keeps Empty songs visible
+        // Local artist page ignores online ProviderPaginatedCollectionState completely
         for (onlineState in listOf(
             null,
-            ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Loading,
-            ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Failed,
-            ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState.Unavailable
+            ProviderPaginatedCollectionState<String>(initialLoadState = ProviderCatalogLoadState.Loading),
+            ProviderPaginatedCollectionState<String>(initialLoadState = ProviderCatalogLoadState.Failed),
+            ProviderPaginatedCollectionState<String>(initialLoadState = ProviderCatalogLoadState.Unavailable),
+            ProviderPaginatedCollectionState<String>(
+                items = emptyList(),
+                nextCursor = "c1",
+                initialLoadState = ProviderCatalogLoadState.Loaded,
+                appendState = ProviderPaginationAppendState.PausedAfterEmptyPages
+            ),
+            ProviderPaginatedCollectionState<String>(
+                items = emptyList(),
+                nextCursor = null,
+                initialLoadState = ProviderCatalogLoadState.Loaded,
+                appendState = ProviderPaginationAppendState.TerminatedByInvalidCursor
+            )
         )) {
-            val localEmptySongs = artistSongsSectionPresentation(hasLocalContent = true, hasSongs = false, loadState = onlineState)
-            val localEmptyAlbums = artistAlbumsSectionPresentation(hasLocalContent = true, hasAlbums = false, loadState = onlineState)
-            val localPlaylists = artistPlaylistsSectionPresentation(hasLocalContent = true, hasPlaylists = true, loadState = onlineState)
+            val localEmptySongs = artistSongsSectionPresentation(hasLocalContent = true, hasSongs = false, pageState = onlineState)
+            val localEmptyAlbums = artistAlbumsSectionPresentation(hasLocalContent = true, hasAlbums = false, pageState = onlineState)
+            val localPlaylists = artistPlaylistsSectionPresentation(hasLocalContent = true, hasPlaylists = true, pageState = onlineState)
             assertEquals(
                 ArtistSectionPresentation.Ready,
-                artistSongsSectionPresentation(hasLocalContent = true, hasSongs = true, loadState = onlineState)
+                artistSongsSectionPresentation(hasLocalContent = true, hasSongs = true, pageState = onlineState)
             )
             assertEquals(ArtistSectionPresentation.Empty, localEmptySongs)
             assertEquals(
                 ArtistSectionPresentation.Ready,
-                artistAlbumsSectionPresentation(hasLocalContent = true, hasAlbums = true, loadState = onlineState)
+                artistAlbumsSectionPresentation(hasLocalContent = true, hasAlbums = true, pageState = onlineState)
             )
             assertEquals(ArtistSectionPresentation.Hidden, localEmptyAlbums)
             assertEquals(ArtistSectionPresentation.Hidden, localPlaylists)
@@ -830,6 +949,239 @@ class ArtistPageContentTest {
             assertTrue(localEmptyVisibility.showSongs)
             assertFalse(localEmptyVisibility.showAlbums)
             assertFalse(localEmptyVisibility.showPlaylists)
+        }
+    }
+
+    @Test
+    fun paginationFooterModelMapsAppendStatesWithoutShowingNormalEndFooter() {
+        // Normal end (Idle, nextCursor = null) -> null (no "没有更多了")
+        assertNull(
+            artistPaginationFooterModel(
+                ProviderPaginatedCollectionState(
+                    items = listOf("song-1"),
+                    nextCursor = null,
+                    initialLoadState = ProviderCatalogLoadState.Loaded,
+                    appendState = ProviderPaginationAppendState.Idle
+                )
+            )
+        )
+        // Idle with more pages -> null (waiting for scroll trigger)
+        assertNull(
+            artistPaginationFooterModel(
+                ProviderPaginatedCollectionState(
+                    items = listOf("song-1"),
+                    nextCursor = "c2",
+                    initialLoadState = ProviderCatalogLoadState.Loaded,
+                    appendState = ProviderPaginationAppendState.Idle
+                )
+            )
+        )
+        // Loading -> Loading spinner
+        assertEquals(
+            ArtistPaginationFooterModel.Loading,
+            artistPaginationFooterModel(
+                ProviderPaginatedCollectionState(
+                    items = listOf("song-1"),
+                    nextCursor = "c2",
+                    initialLoadState = ProviderCatalogLoadState.Loaded,
+                    appendState = ProviderPaginationAppendState.Loading
+                )
+            )
+        )
+        // Failed -> RetryFailed
+        assertEquals(
+            ArtistPaginationFooterModel.RetryFailed("加载失败，重试"),
+            artistPaginationFooterModel(
+                ProviderPaginatedCollectionState(
+                    items = listOf("song-1"),
+                    nextCursor = "c2",
+                    initialLoadState = ProviderCatalogLoadState.Loaded,
+                    appendState = ProviderPaginationAppendState.Failed
+                )
+            )
+        )
+        // PausedAfterEmptyPages -> ContinueAfterEmptyPages
+        assertEquals(
+            ArtistPaginationFooterModel.ContinueAfterEmptyPages("前序分页暂无可展示内容，继续加载"),
+            artistPaginationFooterModel(
+                ProviderPaginatedCollectionState(
+                    items = listOf("song-1"),
+                    nextCursor = "c4",
+                    initialLoadState = ProviderCatalogLoadState.Loaded,
+                    appendState = ProviderPaginationAppendState.PausedAfterEmptyPages
+                )
+            )
+        )
+        // TerminatedByInvalidCursor -> static InvalidCursorNotice (no retry button)
+        assertEquals(
+            ArtistPaginationFooterModel.InvalidCursorNotice("分页游标异常，已停止继续加载"),
+            artistPaginationFooterModel(
+                ProviderPaginatedCollectionState(
+                    items = listOf("song-1"),
+                    nextCursor = null,
+                    initialLoadState = ProviderCatalogLoadState.Loaded,
+                    appendState = ProviderPaginationAppendState.TerminatedByInvalidCursor
+                )
+            )
+        )
+    }
+
+    @Test
+    fun entityPaginationThresholdExcludesHeaderAndFooterFromEntityCount() {
+        // Songs LazyColumn: headerItemCount = 1, entityCount = 20 (lazy indices 1..20), prefetch = 5
+        // Last visible entity index = 13 (lazyIndex = 14) -> remaining = 20 - 1 - 13 = 6 -> false
+        assertFalse(
+            shouldTriggerEntityPaginationLoadMore(
+                visibleItemIndices = listOf(0, 1, 10, 14),
+                headerItemCount = 1,
+                entityCount = 20,
+                prefetchRemainingCount = 5
+            )
+        )
+        // Last visible entity index = 14 (lazyIndex = 15) -> remaining = 20 - 1 - 14 = 5 -> true
+        assertTrue(
+            shouldTriggerEntityPaginationLoadMore(
+                visibleItemIndices = listOf(10, 15),
+                headerItemCount = 1,
+                entityCount = 20,
+                prefetchRemainingCount = 5
+            )
+        )
+        // Header alone visible -> false even when entityCount <= prefetch
+        assertFalse(
+            shouldTriggerEntityPaginationLoadMore(
+                visibleItemIndices = listOf(0),
+                headerItemCount = 1,
+                entityCount = 3,
+                prefetchRemainingCount = 5
+            )
+        )
+        // Trailing Footer appearing/disappearing (lazyIndex = 21 when header = 1, entityCount = 20)
+        // clamps to entityCount - 1 and never inflates entityCount!
+        assertFalse(
+            shouldTriggerEntityPaginationLoadMore(
+                visibleItemIndices = listOf(5, 14),
+                headerItemCount = 1,
+                entityCount = 20,
+                prefetchRemainingCount = 5
+            )
+        )
+        assertTrue(
+            shouldTriggerEntityPaginationLoadMore(
+                visibleItemIndices = listOf(15, 20, 21),
+                headerItemCount = 1,
+                entityCount = 20,
+                prefetchRemainingCount = 5
+            )
+        )
+
+        // Albums / Playlists LazyVerticalGrid: headerItemCount = 0, entityCount = 12 (indices 0..11), prefetch = 6
+        // Last visible index = 4 -> remaining = 12 - 1 - 4 = 7 -> false
+        assertFalse(
+            shouldTriggerEntityPaginationLoadMore(
+                visibleItemIndices = listOf(0, 1, 2, 3, 4),
+                headerItemCount = 0,
+                entityCount = 12,
+                prefetchRemainingCount = 6
+            )
+        )
+        // Last visible index = 5 -> remaining = 12 - 1 - 5 = 6 -> true
+        assertTrue(
+            shouldTriggerEntityPaginationLoadMore(
+                visibleItemIndices = listOf(0, 1, 2, 3, 4, 5),
+                headerItemCount = 0,
+                entityCount = 12,
+                prefetchRemainingCount = 6
+            )
+        )
+    }
+
+    @Test
+    fun autoLoadMoreGateRequiresActiveCurrentOnlinePageAndCanAutoLoadMore() {
+        val readyAutoState = ProviderPaginatedCollectionState(
+            items = listOf("s1"),
+            nextCursor = "c2",
+            initialLoadState = ProviderCatalogLoadState.Loaded,
+            appendState = ProviderPaginationAppendState.Idle
+        )
+        assertTrue(
+            canAutoRequestArtistCollectionMore(
+                hasLocalContent = false,
+                isPageActive = true,
+                transitionPhase = PageTransitionPhase.Current,
+                pageState = readyAutoState,
+                nearBottom = true
+            )
+        )
+        assertFalse(
+            canAutoRequestArtistCollectionMore(
+                hasLocalContent = false,
+                isPageActive = true,
+                transitionPhase = PageTransitionPhase.Current,
+                pageState = readyAutoState,
+                nearBottom = false
+            )
+        )
+        // Local artist page never auto-loads online pages
+        assertFalse(
+            canAutoRequestArtistCollectionMore(
+                hasLocalContent = true,
+                isPageActive = true,
+                transitionPhase = PageTransitionPhase.Current,
+                pageState = readyAutoState,
+                nearBottom = true
+            )
+        )
+        // Backstack / inactive page never auto-loads
+        assertFalse(
+            canAutoRequestArtistCollectionMore(
+                hasLocalContent = false,
+                isPageActive = false,
+                transitionPhase = PageTransitionPhase.Current,
+                pageState = readyAutoState,
+                nearBottom = true
+            )
+        )
+        // Incoming / Outgoing transition never auto-loads
+        assertFalse(
+            canAutoRequestArtistCollectionMore(
+                hasLocalContent = false,
+                isPageActive = true,
+                transitionPhase = PageTransitionPhase.Incoming,
+                pageState = readyAutoState,
+                nearBottom = true
+            )
+        )
+        assertFalse(
+            canAutoRequestArtistCollectionMore(
+                hasLocalContent = false,
+                isPageActive = true,
+                transitionPhase = PageTransitionPhase.Outgoing,
+                pageState = readyAutoState,
+                nearBottom = true
+            )
+        )
+        // Non-Idle appendState (Loading / Failed / PausedAfterEmptyPages / TerminatedByInvalidCursor) never auto-loads
+        for (blockedState in listOf(
+            readyAutoState.copy(appendState = ProviderPaginationAppendState.Loading),
+            readyAutoState.copy(appendState = ProviderPaginationAppendState.Failed),
+            readyAutoState.copy(appendState = ProviderPaginationAppendState.PausedAfterEmptyPages),
+            ProviderPaginatedCollectionState(
+                items = listOf("s1"),
+                nextCursor = null,
+                initialLoadState = ProviderCatalogLoadState.Loaded,
+                appendState = ProviderPaginationAppendState.TerminatedByInvalidCursor
+            )
+        )) {
+            assertFalse(
+                canAutoRequestArtistCollectionMore(
+                    hasLocalContent = false,
+                    isPageActive = true,
+                    transitionPhase = PageTransitionPhase.Current,
+                    pageState = blockedState,
+                    nearBottom = true
+                )
+            )
         }
     }
 

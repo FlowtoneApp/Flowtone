@@ -105,6 +105,8 @@ import ink.tenqui.flowtone.ui.components.FlowtoneTopBarContentHeight
 import ink.tenqui.flowtone.ui.components.FlowtoneTopBarTitleStartPadding
 import ink.tenqui.flowtone.ui.components.FlowtoneMotion
 import ink.tenqui.flowtone.ui.components.PageTransitionScope
+import ink.tenqui.flowtone.ui.components.PaginationActionRow
+import ink.tenqui.flowtone.ui.components.PaginationLoadingMoreRow
 import ink.tenqui.flowtone.ui.components.pageElementKeyDiff
 import ink.tenqui.flowtone.ui.components.rememberPageElementExitScope
 import ink.tenqui.flowtone.ui.components.rememberPageElementEnterScope
@@ -140,6 +142,7 @@ internal fun GlobalSearchContent(
     onScopeChange: (SearchScope) -> Unit,
     onCategoryChange: (ProviderSearchCategory) -> Unit,
     onLoadMore: () -> Unit,
+    onRetryLoadMore: () -> Unit = onLoadMore,
     searchInputFocused: Boolean,
     searchFocusRequest: Int,
     searchKeyboardDismissRequest: Int,
@@ -301,6 +304,7 @@ internal fun GlobalSearchContent(
                         category = selectedResultCategory,
                         listState = listState,
                         onLoadMore = onLoadMore,
+                        onRetryLoadMore = onRetryLoadMore,
                         modifier = Modifier.fillMaxSize()
                     )
                 }
@@ -587,6 +591,7 @@ private fun SearchResultCategorySelector(
     category: SearchResultCategory,
     listState: androidx.compose.foundation.lazy.LazyListState,
     onLoadMore: () -> Unit,
+    onRetryLoadMore: () -> Unit = onLoadMore,
     modifier: Modifier = Modifier
 ) {
     val localSongs = if (category == SearchResultCategory.Single) state.songResults else emptyList()
@@ -680,7 +685,15 @@ private fun SearchResultCategorySelector(
         awaitViewportKeys = true,
         initiallyEnteredKeys = retainedKeysForCurrentSession
     )
-    LaunchedEffect(category, state.searchGeneration, categoryState.nextCursor, categoryState.isLoadingMore) {
+    LaunchedEffect(
+        category,
+        state.searchGeneration,
+        categoryState.nextCursor,
+        categoryState.isLoadingMore,
+        categoryState.error,
+        categoryState.invalidCursorTerminated
+    ) {
+        if (!categoryState.canAutoLoadMore) return@LaunchedEffect
         snapshotFlow {
             val info = listState.layoutInfo
             info.visibleItemsInfo.lastOrNull()?.index to info.totalItemsCount
@@ -756,7 +769,7 @@ private fun SearchResultCategorySelector(
                     error = categoryState.error.takeIf { outgoing == null },
                     nextCursorAvailable = outgoing == null && categoryState.nextCursor != null,
                     emptyMessage = emptyMessage.takeIf { outgoing == null },
-                    onLoadMore = onLoadMore,
+                    onLoadMore = onRetryLoadMore,
                     interactive = outgoing == null,
                     modifier = Modifier
                         .fillMaxSize()
@@ -948,18 +961,15 @@ private fun SearchResultList(
             )
         }
         if (showLoadingMore) item(key = "search-loading-more") {
-            Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-            }
+            PaginationLoadingMoreRow()
         }
         if (snapshot.onlineResults.isNotEmpty() && error != null && !showLoadingMore && nextCursorAvailable) item(
             key = "search-load-more-error"
         ) {
-            Text(
+            PaginationActionRow(
                 text = "加载失败，重试",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f),
-                modifier = Modifier.fillMaxWidth().clickable(onClick = onLoadMore).padding(16.dp)
+                onClick = onLoadMore,
+                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f)
             )
         }
         emptyMessage?.let { message ->

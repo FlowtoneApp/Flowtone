@@ -111,7 +111,7 @@ import ink.tenqui.flowtone.ui.components.rememberHorizontalCardPageMotion
 import ink.tenqui.flowtone.ui.components.rememberPageElementEnterScope
 import ink.tenqui.flowtone.ui.components.rightSwipeBackGesture
 import ink.tenqui.flowtone.ui.player.localSongsForArtist
-import ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState
+import ink.tenqui.flowtone.viewmodel.ProviderPaginatedCollectionState
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlin.math.roundToInt
 
@@ -199,12 +199,9 @@ internal fun ArtistPage(
     albums: List<LocalAlbum>,
     providerId: String? = null,
     providerArtistId: String? = null,
-    providerSongs: List<ProviderSong> = emptyList(),
-    providerAlbums: List<ProviderAlbum> = emptyList(),
-    providerPlaylists: List<ProviderPlaylist> = emptyList(),
-    providerSongsLoadState: ProviderCatalogLoadState? = ProviderCatalogLoadState.Loaded,
-    providerAlbumsLoadState: ProviderCatalogLoadState? = ProviderCatalogLoadState.Loaded,
-    providerPlaylistsLoadState: ProviderCatalogLoadState? = ProviderCatalogLoadState.Loaded,
+    providerSongsPage: ProviderPaginatedCollectionState<ProviderSong>? = null,
+    providerAlbumsPage: ProviderPaginatedCollectionState<ProviderAlbum>? = null,
+    providerPlaylistsPage: ProviderPaginatedCollectionState<ProviderPlaylist>? = null,
     songOrderTitle: String? = null,
     currentSong: Song?,
     onNavigateBack: () -> Unit,
@@ -219,6 +216,9 @@ internal fun ArtistPage(
     onRetrySongs: () -> Unit = {},
     onRetryAlbums: () -> Unit = {},
     onRetryPlaylists: () -> Unit = {},
+    onContinueSongs: () -> Unit = {},
+    onContinueAlbums: () -> Unit = {},
+    onContinuePlaylists: () -> Unit = {},
     pageTransition: PageTransitionScope,
     socialStats: ArtistSocialStats = ArtistSocialStats(),
     modifier: Modifier = Modifier
@@ -259,11 +259,11 @@ internal fun ArtistPage(
     val artistProviderSongs = remember(
         providerId,
         providerArtistId,
-        providerSongs,
+        providerSongsPage?.items,
         hasLocalContent
     ) {
         if (!hasLocalContent && providerId != null && providerArtistId != null) {
-            providerScopedArtistSongs(providerSongs, providerId)
+            providerScopedArtistSongs(providerSongsPage?.items.orEmpty(), providerId)
         } else {
             emptyList()
         }
@@ -271,11 +271,11 @@ internal fun ArtistPage(
     val artistProviderAlbums = remember(
         providerId,
         providerArtistId,
-        providerAlbums,
+        providerAlbumsPage?.items,
         hasLocalContent
     ) {
         if (!hasLocalContent && providerId != null && providerArtistId != null) {
-            providerScopedArtistAlbums(providerAlbums, providerId)
+            providerScopedArtistAlbums(providerAlbumsPage?.items.orEmpty(), providerId)
         } else {
             emptyList()
         }
@@ -283,11 +283,11 @@ internal fun ArtistPage(
     val artistProviderPlaylists = remember(
         providerId,
         providerArtistId,
-        providerPlaylists,
+        providerPlaylistsPage?.items,
         hasLocalContent
     ) {
         if (!hasLocalContent && providerId != null && providerArtistId != null) {
-            providerScopedArtistPlaylists(providerPlaylists, providerId)
+            providerScopedArtistPlaylists(providerPlaylistsPage?.items.orEmpty(), providerId)
         } else {
             emptyList()
         }
@@ -298,17 +298,17 @@ internal fun ArtistPage(
     val songsSectionPresentation = artistSongsSectionPresentation(
         hasLocalContent = hasLocalContent,
         hasSongs = presentedArtistSongs.isNotEmpty(),
-        loadState = providerSongsLoadState
+        pageState = providerSongsPage
     )
     val albumsSectionPresentation = artistAlbumsSectionPresentation(
         hasLocalContent = hasLocalContent,
         hasAlbums = artistAlbums.isNotEmpty() || artistProviderAlbums.isNotEmpty(),
-        loadState = providerAlbumsLoadState
+        pageState = providerAlbumsPage
     )
     val playlistsSectionPresentation = artistPlaylistsSectionPresentation(
         hasLocalContent = hasLocalContent,
         hasPlaylists = artistProviderPlaylists.isNotEmpty(),
-        loadState = providerPlaylistsLoadState
+        pageState = providerPlaylistsPage
     )
 
     LaunchedEffect(entryKey, listState, scrollStateOwner) {
@@ -341,7 +341,7 @@ internal fun ArtistPage(
         providerArtistId,
         displayArtist,
         providedMetadata,
-        providerSongs
+        artistProviderSongs
     ) {
         if (!hasLocalContent && providerId != null && providerArtistId != null) {
             resolveProviderArtistProfileMetadata(
@@ -349,7 +349,7 @@ internal fun ArtistPage(
                 artistId = providerArtistId,
                 artistName = displayArtist,
                 destinationMetadata = providedMetadata,
-                songs = providerSongs
+                songs = artistProviderSongs
             )
         } else {
             null
@@ -389,10 +389,6 @@ internal fun ArtistPage(
             hasLocalContent = hasLocalContent
         )
     }
-    val songCount = artistMetadata?.songCount ?: presentedArtistSongs.size
-    val albumCount = artistMetadata?.albumCount
-        ?: if (hasLocalContent) artistAlbums.size else artistProviderAlbums.size
-
     val artistSongKeys = remember(presentedArtistSongs, artistProviderSongs, hasLocalContent) {
         if (hasLocalContent) {
             presentedArtistSongs.mapIndexed(::artistSongItemKey)
@@ -416,11 +412,20 @@ internal fun ArtistPage(
     val previewProviderPlaylists = remember(artistProviderPlaylists) {
         artistPlaylistPreview(artistProviderPlaylists)
     }
+    val hasMoreSongs = artistSongPreviewHasHeaderAction(
+        songCount = presentedArtistSongs.size,
+        hasMorePages = !hasLocalContent && providerSongsPage?.hasMore == true,
+        hasProtocolError = !hasLocalContent && providerSongsPage?.hasProtocolError == true
+    )
     val hasMoreAlbums = artistAlbumPreviewHasTrailingAction(
-        artistAlbums.size + artistProviderAlbums.size
+        albumCount = artistAlbums.size + artistProviderAlbums.size,
+        hasMorePages = !hasLocalContent && providerAlbumsPage?.hasMore == true,
+        hasProtocolError = !hasLocalContent && providerAlbumsPage?.hasProtocolError == true
     )
     val hasMorePlaylists = artistPlaylistPreviewHasTrailingAction(
-        artistProviderPlaylists.size
+        playlistCount = artistProviderPlaylists.size,
+        hasMorePages = !hasLocalContent && providerPlaylistsPage?.hasMore == true,
+        hasProtocolError = !hasLocalContent && providerPlaylistsPage?.hasProtocolError == true
     )
     val albumPreviewMotion = rememberHorizontalCardPageMotion(
         sessionKey = "$entryKey:albums-preview",
@@ -823,9 +828,7 @@ internal fun ArtistPage(
                     } else {
                         Modifier.graphicsLayer { alpha = 0f }
                     }
-                    val actionTitle = "全部歌曲".takeIf {
-                        presentedArtistSongs.size > ArtistSongPreviewLimit
-                    }
+                    val actionTitle = "全部歌曲".takeIf { hasMoreSongs }
                     val headerDiagnosticInput = if (BuildConfig.DEBUG) {
                         val headerInfo = listState.layoutInfo.visibleItemsInfo.firstOrNull { item ->
                             item.key == ArtistSongsHeaderItemKey
@@ -898,6 +901,28 @@ internal fun ArtistPage(
                         )
                     }
 
+                    ArtistSectionPresentation.ContinuationPaused -> item(key = "artist-songs-paused") {
+                        ArtistInlineRetryMessage(
+                            message = "前序分页暂无可展示歌曲",
+                            actionText = "继续加载",
+                            onRetry = onContinueSongs,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 8.dp)
+                        )
+                    }
+
+                    ArtistSectionPresentation.ProtocolError -> item(key = "artist-songs-protocol-error") {
+                        ArtistInlineRetryMessage(
+                            message = "歌曲分页游标异常，已停止加载",
+                            actionText = "重新加载",
+                            onRetry = onRetrySongs,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 8.dp)
+                        )
+                    }
+
                     ArtistSectionPresentation.Ready -> itemsIndexed(
                         items = previewSongs,
                         key = { index, _ -> previewSongKeys[index] }
@@ -957,8 +982,16 @@ internal fun ArtistPage(
             if (contentVisibility.showAlbums) {
                 item(key = "artist-albums-preview") {
                     Column(modifier = Modifier.fillMaxWidth()) {
+                        val albumsHeaderAction = "查看更多".takeIf {
+                            hasMoreAlbums && (
+                                albumsSectionPresentation == ArtistSectionPresentation.ContinuationPaused ||
+                                    albumsSectionPresentation == ArtistSectionPresentation.ProtocolError
+                                )
+                        }
                         ArtistPreviewSectionHeader(
                             title = "专辑",
+                            actionTitle = albumsHeaderAction,
+                            onActionClick = onOpenAllAlbums,
                             modifier = pageTransition.elementModifier(
                                 order = ArtistHeroElement.Content.order,
                                 orderCount = ArtistHeroMotionOrderCount
@@ -996,6 +1029,24 @@ internal fun ArtistPage(
 
                             ArtistSectionPresentation.Error -> ArtistInlineRetryMessage(
                                 message = "专辑加载失败",
+                                onRetry = onRetryAlbums,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp, vertical = 8.dp)
+                            )
+
+                            ArtistSectionPresentation.ContinuationPaused -> ArtistInlineRetryMessage(
+                                message = "前序分页暂无可展示专辑",
+                                actionText = "继续加载",
+                                onRetry = onContinueAlbums,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp, vertical = 8.dp)
+                            )
+
+                            ArtistSectionPresentation.ProtocolError -> ArtistInlineRetryMessage(
+                                message = "专辑分页游标异常，已停止加载",
+                                actionText = "重新加载",
                                 onRetry = onRetryAlbums,
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1054,8 +1105,16 @@ internal fun ArtistPage(
             if (contentVisibility.showPlaylists) {
                 item(key = "artist-playlists-preview") {
                     Column(modifier = Modifier.fillMaxWidth()) {
+                        val playlistsHeaderAction = "查看更多".takeIf {
+                            hasMorePlaylists && (
+                                playlistsSectionPresentation == ArtistSectionPresentation.ContinuationPaused ||
+                                    playlistsSectionPresentation == ArtistSectionPresentation.ProtocolError
+                                )
+                        }
                         ArtistPreviewSectionHeader(
                             title = "歌单",
+                            actionTitle = playlistsHeaderAction,
+                            onActionClick = onOpenAllPlaylists,
                             modifier = pageTransition.elementModifier(
                                 order = ArtistHeroElement.Content.order,
                                 orderCount = ArtistHeroMotionOrderCount
@@ -1093,6 +1152,24 @@ internal fun ArtistPage(
 
                             ArtistSectionPresentation.Error -> ArtistInlineRetryMessage(
                                 message = "歌单加载失败",
+                                onRetry = onRetryPlaylists,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp, vertical = 8.dp)
+                            )
+
+                            ArtistSectionPresentation.ContinuationPaused -> ArtistInlineRetryMessage(
+                                message = "前序分页暂无可展示歌单",
+                                actionText = "继续加载",
+                                onRetry = onContinuePlaylists,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp, vertical = 8.dp)
+                            )
+
+                            ArtistSectionPresentation.ProtocolError -> ArtistInlineRetryMessage(
+                                message = "歌单分页游标异常，已停止加载",
+                                actionText = "重新加载",
                                 onRetry = onRetryPlaylists,
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1190,6 +1267,7 @@ private fun ArtistPreviewSongRow(
 internal fun ArtistInlineRetryMessage(
     message: String,
     onRetry: () -> Unit,
+    actionText: String = "重试",
     modifier: Modifier = Modifier
 ) {
     Row(
@@ -1204,7 +1282,7 @@ internal fun ArtistInlineRetryMessage(
             modifier = Modifier.weight(1f)
         )
         TextButton(onClick = onRetry) {
-            Text(text = "重试")
+            Text(text = actionText)
         }
     }
 }

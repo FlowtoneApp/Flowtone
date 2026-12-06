@@ -713,6 +713,9 @@ fun FlowtoneApp(
             onRetryProviderArtistSongs = musicViewModel::retryProviderArtistSongs,
             onRetryProviderArtistAlbums = musicViewModel::retryProviderArtistAlbums,
             onRetryProviderArtistPlaylists = musicViewModel::retryProviderArtistPlaylists,
+            onLoadMoreProviderArtistSongs = musicViewModel::loadMoreProviderArtistSongs,
+            onLoadMoreProviderArtistAlbums = musicViewModel::loadMoreProviderArtistAlbums,
+            onLoadMoreProviderArtistPlaylists = musicViewModel::loadMoreProviderArtistPlaylists,
             onOpenArtist = { artistName -> openArtist(artistName) },
             onOpenProviderArtist = ::openProviderArtist,
             onExitMiniPlayerFullscreen = exitMiniPlayerFullscreen,
@@ -740,6 +743,7 @@ fun FlowtoneApp(
             onSearchScopeChange = musicViewModel::selectSearchScope,
             onSearchCategoryChange = musicViewModel::selectProviderSearchCategory,
             onLoadMoreSearchResults = musicViewModel::loadMoreProviderSearchResults,
+            onRetrySearchLoadMore = musicViewModel::retryProviderSearchLoadMore,
             onRefreshSearchSources = musicViewModel::refreshSearchSources,
             onClearSearch = musicViewModel::clearSearchQuery
             ),

@@ -38,14 +38,20 @@ interface MusicProvider : UserPlaylistProvider, HomePlaylistRecommendationProvid
     /** 指定远程专辑 ID 的曲目集合；null 表示未声明 capability。 */
     suspend fun getAlbumSongs(albumId: String): List<ProviderSong>? = null
 
-    /** 指定远程艺术家 ID 的歌曲集合；null 表示未声明 capability。 */
-    suspend fun getArtistSongs(artistId: String): List<ProviderSong>? = null
+    /** 指定远程艺术家 ID 的单页歌曲集合；null 表示未声明 capability。 */
+    suspend fun getArtistSongs(
+        request: ProviderCollectionPageRequest
+    ): ProviderCollectionPage<ProviderSong>? = null
 
-    /** 指定远程艺术家 ID 的专辑集合；null 表示未声明 capability。 */
-    suspend fun getArtistAlbums(artistId: String): List<ProviderAlbum>? = null
+    /** 指定远程艺术家 ID 的单页专辑集合；null 表示未声明 capability。 */
+    suspend fun getArtistAlbums(
+        request: ProviderCollectionPageRequest
+    ): ProviderCollectionPage<ProviderAlbum>? = null
 
-    /** 指定远程艺术家 ID 的公开歌单集合；null 表示未声明 capability。 */
-    suspend fun getArtistPlaylists(artistId: String): List<ProviderPlaylist>? = null
+    /** 指定远程艺术家 ID 的单页公开歌单集合；null 表示未声明 capability。 */
+    suspend fun getArtistPlaylists(
+        request: ProviderCollectionPageRequest
+    ): ProviderCollectionPage<ProviderPlaylist>? = null
 
     /** 可选的只读歌单曲目接口；未声明 capability 时保持 null。 */
     suspend fun getPlaylistSongs(playlistId: String): List<ProviderSong>? = null

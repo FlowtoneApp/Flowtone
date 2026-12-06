@@ -4,7 +4,9 @@ import android.util.Log
 import ink.tenqui.flowtone.data.online.ProviderSearchCallResult
 import ink.tenqui.flowtone.data.online.ProviderSearchCategory
 import ink.tenqui.flowtone.data.online.ProviderSearchFailure
+import ink.tenqui.flowtone.data.online.ProviderSearchLandingState
 import ink.tenqui.flowtone.data.online.ProviderSearchRequest
+import ink.tenqui.flowtone.data.online.normalizeProviderPaginationCursor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
@@ -32,6 +34,19 @@ class ProviderSearchCoordinator(
         loadInitial()
     }
 
+    fun invalidateAccountContext() {
+        state.update { current ->
+            current.copy(
+                providerCategoryStates = ProviderSearchCategory.entries.associateWith {
+                    ProviderSearchCategoryState()
+                },
+                landingState = ProviderSearchLandingState.Idle,
+                isSearching = false,
+                searchGeneration = current.searchGeneration + 1L
+            )
+        }
+    }
+
     suspend fun selectCategory(category: ProviderSearchCategory) {
         state.update { it.copy(selectedProviderCategory = category) }
         loadInitial()
@@ -46,19 +61,24 @@ class ProviderSearchCoordinator(
         load(category, null, current.searchGeneration, requestWasPrepared)
     }
 
-    suspend fun loadMore(category: ProviderSearchCategory = state.value.selectedProviderCategory) {
+    suspend fun loadMore(
+        category: ProviderSearchCategory = state.value.selectedProviderCategory,
+        manualRetry: Boolean = false
+    ) {
         val current = state.value
         val categoryState = current.providerCategoryState(category)
-        val cursor = categoryState.nextCursor ?: return
-        if (current.scope == SearchScope.Local || categoryState.isInitialLoading || categoryState.isLoadingMore) return
-        load(category, cursor, current.searchGeneration)
+        val allowed = if (manualRetry) categoryState.canRetryLoadMore else categoryState.canAutoLoadMore
+        if (current.scope == SearchScope.Local || !allowed) return
+        val cursor = normalizeProviderPaginationCursor(categoryState.nextCursor) ?: return
+        load(category, cursor, current.searchGeneration, manualRetry = manualRetry)
     }
 
     private suspend fun load(
         category: ProviderSearchCategory,
         cursor: String?,
         generation: Long,
-        requestWasPrepared: Boolean = false
+        requestWasPrepared: Boolean = false,
+        manualRetry: Boolean = false
     ) {
         val before = state.value
         val keyword = before.query.text
@@ -66,7 +86,10 @@ class ProviderSearchCoordinator(
         if (keyword.isBlank() || scope == SearchScope.Local) return
         val categoryState = before.providerCategoryState(category)
         if (cursor == null && (categoryState.hasLoaded || (categoryState.isInitialLoading && !requestWasPrepared))) return
-        if (cursor != null && (categoryState.isLoadingMore || categoryState.nextCursor != cursor)) return
+        if (cursor != null) {
+            val allowed = if (manualRetry) categoryState.canRetryLoadMore else categoryState.canAutoLoadMore
+            if (!allowed || normalizeProviderPaginationCursor(categoryState.nextCursor) != cursor) return
+        }
         if (!requestWasPrepared) {
             state.update { current ->
                 if (!current.matches(generation, keyword, scope)) current
@@ -112,7 +135,17 @@ class ProviderSearchCoordinator(
                             "nextCursorLength=${result.page.nextCursor?.length ?: 0} " +
                             "allowNextPage=${scope != SearchScope.All}"
                     )
-                    previous.acceptPage(result.page, scope != SearchScope.All)
+                    previous.acceptPage(result.page, scope != SearchScope.All).also { accepted ->
+                        if (accepted.invalidCursorTerminated && !previous.invalidCursorTerminated) {
+                            runCatching {
+                                Log.w(
+                                    "FlowtoneExtension",
+                                    "extension.music.search.page.invalid_cursor category=$category " +
+                                        "cursorLength=${result.page.nextCursor?.length ?: 0}"
+                                )
+                            }
+                        }
+                    }
                 }
                 is ProviderSearchCallResult.Failure -> previous.acceptFailure(
                     result.exception.stackTraceToString()

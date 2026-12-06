@@ -6,6 +6,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import ink.tenqui.flowtone.data.online.ProviderAlbum
 import ink.tenqui.flowtone.data.online.ProviderArtist
+import ink.tenqui.flowtone.data.online.ProviderCollectionPageRequest
 import ink.tenqui.flowtone.data.online.ProviderSearchCategory
 import ink.tenqui.flowtone.data.online.ProviderSearchRequest
 import ink.tenqui.flowtone.data.online.ProviderSong
@@ -132,8 +133,8 @@ class JavaScriptMusicProviderTest {
         assertNull(provider.getSearchLanding())
         assertNull(provider.getSongs())
         assertNull(provider.getAlbums())
-        assertNull(provider.getArtistSongs("artist-1"))
-        assertNull(provider.getArtistAlbums("artist-1"))
+        assertNull(provider.getArtistSongs(ProviderCollectionPageRequest("artist-1", 20)))
+        assertNull(provider.getArtistAlbums(ProviderCollectionPageRequest("artist-1", 12)))
         assertNull(provider.getPlaylistSongs("playlist-1"))
         assertNull(provider.getLikedSongs())
         assertNull(provider.resolvePersistentSong("persistent-1"))
@@ -232,8 +233,12 @@ class JavaScriptMusicProviderTest {
                   async getSearchLanding() { return {blocks:[]}; },
                   async getSongs() { return [{id:'song-1',title:'Song',artist:'Artist'}]; },
                   async getAlbums() { return [{id:'album-1',title:'Album',artist:'Artist'}]; },
-                  async getArtistSongs({id}) { return [{id:'artist-song:' + id,title:'Artist Song',artist:'Artist'}]; },
-                  async getArtistAlbums({id}) { return [{id:'artist-album:' + id,title:'Artist Album',artist:'Artist'}]; },
+                  async getArtistSongs({id, limit, cursor}) {
+                    return {items:[{id:'artist-song:' + id,title:'Artist Song',artist:'Artist'}],nextCursor:null};
+                  },
+                  async getArtistAlbums({id, limit, cursor}) {
+                    return {items:[{id:'artist-album:' + id,title:'Artist Album',artist:'Artist'}],nextCursor:null};
+                  },
                   async getPlaylistSongs() { return [{id:'song-2',title:'Playlist Song',artist:'Artist'}]; },
                   async resolvePersistentSong() { return {id:'song-3',title:'Persistent Song',artist:'Artist'}; },
                   async getPlaybackResource() { return {type:'progressive',url:'https://example.com/song.mp3'}; }
@@ -254,8 +259,14 @@ class JavaScriptMusicProviderTest {
         assertNotNull(provider.getSearchLanding())
         assertEquals("song-1", provider.getSongs()?.single()?.id)
         assertEquals("album-1", provider.getAlbums()?.single()?.id)
-        assertEquals("artist-song:opaque:user:42", provider.getArtistSongs(" opaque:user:42 ")?.single()?.id)
-        assertEquals("artist-album:opaque:user:42", provider.getArtistAlbums(" opaque:user:42 ")?.single()?.id)
+        assertEquals(
+            "artist-song:opaque:user:42",
+            provider.getArtistSongs(ProviderCollectionPageRequest(" opaque:user:42 ", 20))?.items?.single()?.id
+        )
+        assertEquals(
+            "artist-album:opaque:user:42",
+            provider.getArtistAlbums(ProviderCollectionPageRequest(" opaque:user:42 ", 12))?.items?.single()?.id
+        )
         assertEquals("song-2", provider.getPlaylistSongs("playlist-1")?.single()?.id)
         assertEquals("song-3", provider.resolvePersistentSong("persistent-1")?.id)
         assertNotNull(provider.getPlaybackResource(testSong()))

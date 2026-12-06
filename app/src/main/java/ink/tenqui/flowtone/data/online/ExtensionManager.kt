@@ -142,9 +142,6 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
     private val songCollectionCache = ProviderCollectionSessionCache<ProviderSong>()
     private val albumCollectionCache = ProviderCollectionSessionCache<ProviderAlbum>()
     private val albumSongCollectionCache = ProviderCollectionSessionCache<ProviderSong>()
-    private val artistSongCollectionCache = ProviderCollectionSessionCache<ProviderSong>()
-    private val artistAlbumCollectionCache = ProviderCollectionSessionCache<ProviderAlbum>()
-    private val artistPlaylistCollectionCache = ProviderCollectionSessionCache<ProviderPlaylist>()
     @Volatile
     private var cachedInstalledSnapshot: List<InstalledExtension>? = null
     @Volatile
@@ -327,9 +324,6 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
     /** Invalidates account-scoped in-memory results after a credential source or grant changes. */
     internal fun invalidateCredentialContext() {
         albumSongCollectionCache.clearAll()
-        artistSongCollectionCache.clearAll()
-        artistAlbumCollectionCache.clearAll()
-        artistPlaylistCollectionCache.clearAll()
         synchronized(accountContextGeneration) {
             val nextGeneration = accountContextGeneration.incrementAndGet()
             _runtimeState.update { it.copy(accountContextGeneration = nextGeneration) }
@@ -661,134 +655,98 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
 
     internal suspend fun getProviderArtistSongs(
         extensionId: String,
-        artistId: String,
-        refresh: Boolean = false
-    ): List<ProviderSong>? = runtimeLifecycle.execute {
-        val normalizedExtensionId = extensionId.trim().takeIf(String::isNotEmpty) ?: return@execute null
-        val normalizedArtistId = artistId.trim().takeIf(String::isNotEmpty) ?: return@execute null
-        val runtimeSnapshot = _runtimeState.value
-        if (runtimeSnapshot.isReloading) return@execute null
-        val provider = musicProviders[normalizedExtensionId] ?: return@execute null
-        if (AtomicCapabilityId.ArtistSongsList !in provider.capabilities) return@execute null
-        val cacheKey = buildArtistCollectionCacheKey(
-            extensionId = normalizedExtensionId,
-            generation = runtimeSnapshot.generation,
-            accountContextGeneration = runtimeSnapshot.accountContextGeneration,
-            artistId = normalizedArtistId
-        )
-        val loadCurrent: suspend () -> List<ProviderSong>? = {
-            val loaded = provider.getArtistSongs(normalizedArtistId)
-                ?.let { providerScopedArtistSongs(it, normalizedExtensionId) }
-            val currentRuntime = _runtimeState.value
-            if (!currentRuntime.isReloading &&
-                currentRuntime.generation == runtimeSnapshot.generation &&
-                currentRuntime.accountContextGeneration == runtimeSnapshot.accountContextGeneration
-            ) {
-                loaded
-            } else {
-                null
-            }
-        }
-        try {
-            if (refresh) {
-                artistSongCollectionCache.refresh(cacheKey, loadCurrent)
-            } else {
-                artistSongCollectionCache.getOrLoad(cacheKey, loadCurrent)
-            }
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: Throwable) {
-            Log.w(LogTag, "extension.music.artist_songs.failed extension=$normalizedExtensionId", error)
-            throw error
-        }
-    }
+        request: ProviderCollectionPageRequest
+    ): ProviderCollectionPage<ProviderSong>? = loadProviderArtistPage(
+        extensionId = extensionId,
+        request = request,
+        capability = AtomicCapabilityId.ArtistSongsList,
+        logEvent = "artist_songs",
+        load = { provider, normalized -> provider.getArtistSongs(normalized) },
+        providerIdOf = ProviderSong::providerId,
+        sanitize = ::providerScopedArtistSongs
+    )
 
     internal suspend fun getProviderArtistAlbums(
         extensionId: String,
-        artistId: String,
-        refresh: Boolean = false
-    ): List<ProviderAlbum>? = runtimeLifecycle.execute {
-        val normalizedExtensionId = extensionId.trim().takeIf(String::isNotEmpty) ?: return@execute null
-        val normalizedArtistId = artistId.trim().takeIf(String::isNotEmpty) ?: return@execute null
-        val runtimeSnapshot = _runtimeState.value
-        if (runtimeSnapshot.isReloading) return@execute null
-        val provider = musicProviders[normalizedExtensionId] ?: return@execute null
-        if (AtomicCapabilityId.ArtistAlbumsList !in provider.capabilities) return@execute null
-        val cacheKey = buildArtistCollectionCacheKey(
-            extensionId = normalizedExtensionId,
-            generation = runtimeSnapshot.generation,
-            accountContextGeneration = runtimeSnapshot.accountContextGeneration,
-            artistId = normalizedArtistId
-        )
-        val loadCurrent: suspend () -> List<ProviderAlbum>? = {
-            val loaded = provider.getArtistAlbums(normalizedArtistId)
-                ?.let { providerScopedArtistAlbums(it, normalizedExtensionId) }
-            val currentRuntime = _runtimeState.value
-            if (!currentRuntime.isReloading &&
-                currentRuntime.generation == runtimeSnapshot.generation &&
-                currentRuntime.accountContextGeneration == runtimeSnapshot.accountContextGeneration
-            ) {
-                loaded
-            } else {
-                null
-            }
-        }
-        try {
-            if (refresh) {
-                artistAlbumCollectionCache.refresh(cacheKey, loadCurrent)
-            } else {
-                artistAlbumCollectionCache.getOrLoad(cacheKey, loadCurrent)
-            }
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: Throwable) {
-            Log.w(LogTag, "extension.music.artist_albums.failed extension=$normalizedExtensionId", error)
-            throw error
-        }
-    }
+        request: ProviderCollectionPageRequest
+    ): ProviderCollectionPage<ProviderAlbum>? = loadProviderArtistPage(
+        extensionId = extensionId,
+        request = request,
+        capability = AtomicCapabilityId.ArtistAlbumsList,
+        logEvent = "artist_albums",
+        load = { provider, normalized -> provider.getArtistAlbums(normalized) },
+        providerIdOf = ProviderAlbum::providerId,
+        sanitize = ::providerScopedArtistAlbums
+    )
 
     internal suspend fun getProviderArtistPlaylists(
         extensionId: String,
-        artistId: String,
-        refresh: Boolean = false
-    ): List<ProviderPlaylist>? = runtimeLifecycle.execute {
+        request: ProviderCollectionPageRequest
+    ): ProviderCollectionPage<ProviderPlaylist>? = loadProviderArtistPage(
+        extensionId = extensionId,
+        request = request,
+        capability = AtomicCapabilityId.ArtistPlaylistsList,
+        logEvent = "artist_playlists",
+        load = { provider, normalized -> provider.getArtistPlaylists(normalized) },
+        providerIdOf = { playlist -> playlist.identity.providerId },
+        sanitize = ::providerScopedArtistPlaylists
+    )
+
+    private suspend fun <T> loadProviderArtistPage(
+        extensionId: String,
+        request: ProviderCollectionPageRequest,
+        capability: AtomicCapabilityId,
+        logEvent: String,
+        load: suspend (MusicProvider, ProviderCollectionPageRequest) -> ProviderCollectionPage<T>?,
+        providerIdOf: (T) -> String,
+        sanitize: (List<T>, String) -> List<T>
+    ): ProviderCollectionPage<T>? = runtimeLifecycle.execute {
         val normalizedExtensionId = extensionId.trim().takeIf(String::isNotEmpty) ?: return@execute null
-        val normalizedArtistId = artistId.trim().takeIf(String::isNotEmpty) ?: return@execute null
+        val normalizedArtistId = request.id.trim().takeIf(String::isNotEmpty) ?: return@execute null
         val runtimeSnapshot = _runtimeState.value
         if (runtimeSnapshot.isReloading) return@execute null
         val provider = musicProviders[normalizedExtensionId] ?: return@execute null
-        if (AtomicCapabilityId.ArtistPlaylistsList !in provider.capabilities) return@execute null
-        val cacheKey = buildArtistCollectionCacheKey(
-            extensionId = normalizedExtensionId,
-            generation = runtimeSnapshot.generation,
-            accountContextGeneration = runtimeSnapshot.accountContextGeneration,
-            artistId = normalizedArtistId
+        if (capability !in provider.capabilities) return@execute null
+        val coercedLimit = coerceProviderCollectionPageLimit(request.limit)
+        val normalizedRequest = ProviderCollectionPageRequest(
+            id = normalizedArtistId,
+            limit = coercedLimit,
+            cursor = normalizeProviderPaginationCursor(request.cursor)
         )
-        val loadCurrent: suspend () -> List<ProviderPlaylist>? = {
-            val loaded = provider.getArtistPlaylists(normalizedArtistId)
-                ?.let { providerScopedArtistPlaylists(it, normalizedExtensionId) }
-            val currentRuntime = _runtimeState.value
-            if (!currentRuntime.isReloading &&
-                currentRuntime.generation == runtimeSnapshot.generation &&
-                currentRuntime.accountContextGeneration == runtimeSnapshot.accountContextGeneration
-            ) {
-                loaded
-            } else {
-                null
-            }
-        }
-        try {
-            if (refresh) {
-                artistPlaylistCollectionCache.refresh(cacheKey, loadCurrent)
-            } else {
-                artistPlaylistCollectionCache.getOrLoad(cacheKey, loadCurrent)
-            }
+        val startedAtNanos = System.nanoTime()
+        val loaded = try {
+            load(provider, normalizedRequest)
         } catch (error: CancellationException) {
             throw error
         } catch (error: Throwable) {
-            Log.w(LogTag, "extension.music.artist_playlists.failed extension=$normalizedExtensionId", error)
+            Log.w(LogTag, "extension.music.$logEvent.failed extension=$normalizedExtensionId", error)
             throw error
+        } ?: return@execute null
+        val elapsedMs = ((System.nanoTime() - startedAtNanos) / 1_000_000L).coerceAtLeast(0L)
+        val currentRuntime = _runtimeState.value
+        if (currentRuntime.isReloading ||
+            currentRuntime.generation != runtimeSnapshot.generation ||
+            currentRuntime.accountContextGeneration != runtimeSnapshot.accountContextGeneration
+        ) {
+            return@execute null
         }
+        val ownershipMatchedCount = loaded.items.count { item ->
+            providerIdOf(item) == normalizedExtensionId
+        }
+        val sanitizedItems = sanitize(loaded.items, normalizedExtensionId)
+        val baseDiag = loaded.diagnostics ?: ProviderCollectionPageDiagnostics(
+            requestedLimit = coercedLimit,
+            hostReceivedCount = loaded.items.size
+        )
+        val updatedDiag = baseDiag.copy(
+            hostOwnershipDroppedCount = (loaded.items.size - ownershipMatchedCount).coerceAtLeast(0),
+            hostScopedDedupeDroppedCount = (ownershipMatchedCount - sanitizedItems.size).coerceAtLeast(0),
+            elapsedMs = elapsedMs
+        )
+        ProviderCollectionPage(
+            items = sanitizedItems,
+            nextCursor = normalizeProviderPaginationCursor(loaded.nextCursor)
+        ).withDiagnostics(updatedDiag)
     }
 
     internal suspend fun getProviderPlaylistSongs(
@@ -1086,9 +1044,6 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
         albumCollectionCache.clear(id)
         val entityPrefix = "$id\u0000"
         albumSongCollectionCache.clearMatching { it.startsWith(entityPrefix) }
-        artistSongCollectionCache.clearMatching { it.startsWith(entityPrefix) }
-        artistAlbumCollectionCache.clearMatching { it.startsWith(entityPrefix) }
-        artistPlaylistCollectionCache.clearMatching { it.startsWith(entityPrefix) }
         if (clearExtensionData) {
             disposeStep(id, "privateCache") { privateCache.deleteForUninstall(id) }
         }

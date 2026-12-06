@@ -40,9 +40,9 @@ data class MusicUiState(
     val providerSongs: Map<String, List<ProviderSong>> = emptyMap(),
     val providerAlbums: Map<String, List<ProviderAlbum>> = emptyMap(),
     val providerAlbumSongs: Map<ProviderEntityIdentity, List<ProviderSong>> = emptyMap(),
-    val providerArtistSongs: Map<ProviderEntityIdentity, List<ProviderSong>> = emptyMap(),
-    val providerArtistAlbums: Map<ProviderEntityIdentity, List<ProviderAlbum>> = emptyMap(),
-    val providerArtistPlaylists: Map<ProviderEntityIdentity, List<ProviderPlaylist>> = emptyMap(),
+    val providerArtistSongPages: Map<ProviderEntityIdentity, ProviderPaginatedCollectionState<ProviderSong>> = emptyMap(),
+    val providerArtistAlbumPages: Map<ProviderEntityIdentity, ProviderPaginatedCollectionState<ProviderAlbum>> = emptyMap(),
+    val providerArtistPlaylistPages: Map<ProviderEntityIdentity, ProviderPaginatedCollectionState<ProviderPlaylist>> = emptyMap(),
     val providerUserPlaylists: Map<String, List<ProviderPlaylist>> = emptyMap(),
     val providerPlaylistDetails: Map<String, ProviderPlaylistDetailState> = emptyMap(),
     val providerLikedSongs: Map<ProviderLikedSongs, ProviderLikedSongsState> = emptyMap(),
@@ -54,9 +54,6 @@ data class MusicUiState(
     val providerSongCatalogLoadStates: Map<String, ProviderCatalogLoadState> = emptyMap(),
     val providerAlbumCatalogLoadStates: Map<String, ProviderCatalogLoadState> = emptyMap(),
     val providerAlbumSongLoadStates: Map<ProviderEntityIdentity, ProviderCatalogLoadState> = emptyMap(),
-    val providerArtistSongLoadStates: Map<ProviderEntityIdentity, ProviderCatalogLoadState> = emptyMap(),
-    val providerArtistAlbumLoadStates: Map<ProviderEntityIdentity, ProviderCatalogLoadState> = emptyMap(),
-    val providerArtistPlaylistLoadStates: Map<ProviderEntityIdentity, ProviderCatalogLoadState> = emptyMap(),
     val providerUserPlaylistLoadStates: Map<String, ProviderCatalogLoadState> = emptyMap(),
     val extensionContentFailures: List<ExtensionContentFailure> = emptyList(),
     val libraryRefreshingSources: Set<String> = emptySet(),
@@ -77,6 +74,72 @@ enum class ProviderCatalogLoadState {
     Loaded,
     Failed,
     Unavailable
+}
+
+enum class ProviderPaginationAppendState {
+    Idle,
+    Loading,
+    Failed,
+    PausedAfterEmptyPages,
+    TerminatedByInvalidCursor
+}
+
+data class ProviderPaginatedCollectionState<T>(
+    val items: List<T> = emptyList(),
+    val nextCursor: String? = null,
+    val initialLoadState: ProviderCatalogLoadState = ProviderCatalogLoadState.Loading,
+    val appendState: ProviderPaginationAppendState = ProviderPaginationAppendState.Idle
+) {
+    init {
+        if (initialLoadState != ProviderCatalogLoadState.Loaded) {
+            require(appendState == ProviderPaginationAppendState.Idle) {
+                "appendState must be Idle when initialLoadState is $initialLoadState"
+            }
+        }
+        if (appendState == ProviderPaginationAppendState.TerminatedByInvalidCursor) {
+            require(nextCursor == null) {
+                "nextCursor must be null when appendState is TerminatedByInvalidCursor"
+            }
+        }
+        if (appendState == ProviderPaginationAppendState.Loading ||
+            appendState == ProviderPaginationAppendState.Failed ||
+            appendState == ProviderPaginationAppendState.PausedAfterEmptyPages
+        ) {
+            require(nextCursor != null) {
+                "nextCursor must be non-null when appendState is $appendState"
+            }
+        }
+    }
+
+    val hasMore: Boolean
+        get() = initialLoadState == ProviderCatalogLoadState.Loaded &&
+            nextCursor != null &&
+            appendState != ProviderPaginationAppendState.TerminatedByInvalidCursor
+
+    val canAutoLoadMore: Boolean
+        get() = hasMore && appendState == ProviderPaginationAppendState.Idle
+
+    val canManualLoadMore: Boolean
+        get() = hasMore && (
+            appendState == ProviderPaginationAppendState.Idle ||
+                appendState == ProviderPaginationAppendState.Failed ||
+                appendState == ProviderPaginationAppendState.PausedAfterEmptyPages
+            )
+
+    val isLoadingMore: Boolean
+        get() = initialLoadState == ProviderCatalogLoadState.Loaded &&
+            appendState == ProviderPaginationAppendState.Loading
+
+    val isEndReached: Boolean
+        get() = initialLoadState == ProviderCatalogLoadState.Loaded &&
+            nextCursor == null &&
+            appendState == ProviderPaginationAppendState.Idle
+
+    val isTrulyEmpty: Boolean
+        get() = isEndReached && items.isEmpty()
+
+    val hasProtocolError: Boolean
+        get() = appendState == ProviderPaginationAppendState.TerminatedByInvalidCursor
 }
 
 data class ProviderPlaylistDetailState(
@@ -123,9 +186,9 @@ internal fun assembleMusicUiState(
     providerSongs = provider.providerSongs,
     providerAlbums = provider.providerAlbums,
     providerAlbumSongs = provider.providerAlbumSongs,
-    providerArtistSongs = provider.providerArtistSongs,
-    providerArtistAlbums = provider.providerArtistAlbums,
-    providerArtistPlaylists = provider.providerArtistPlaylists,
+    providerArtistSongPages = provider.providerArtistSongPages,
+    providerArtistAlbumPages = provider.providerArtistAlbumPages,
+    providerArtistPlaylistPages = provider.providerArtistPlaylistPages,
     providerUserPlaylists = provider.providerUserPlaylists,
     providerPlaylistDetails = provider.providerPlaylistDetails,
     providerLikedSongs = provider.providerLikedSongs,
@@ -137,9 +200,6 @@ internal fun assembleMusicUiState(
     providerSongCatalogLoadStates = provider.providerSongCatalogLoadStates,
     providerAlbumCatalogLoadStates = provider.providerAlbumCatalogLoadStates,
     providerAlbumSongLoadStates = provider.providerAlbumSongLoadStates,
-    providerArtistSongLoadStates = provider.providerArtistSongLoadStates,
-    providerArtistAlbumLoadStates = provider.providerArtistAlbumLoadStates,
-    providerArtistPlaylistLoadStates = provider.providerArtistPlaylistLoadStates,
     providerUserPlaylistLoadStates = provider.providerUserPlaylistLoadStates,
     extensionContentFailures = feedback.extensionContentFailures,
     libraryRefreshingSources = feedback.libraryRefreshingSources,

@@ -12,6 +12,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -108,6 +109,7 @@ class ProviderSearchCoordinatorTest {
         assertEquals(listOf("a", "b"), state.value.providerCategoryState(ProviderSearchCategory.Single).items.map { it.id })
         assertEquals(listOf("p"), state.value.providerCategoryState(ProviderSearchCategory.Playlist).items.map { it.id })
     }
+
     @Test fun initialSearchRequestsOnlySelectedCategoryAndSwitchingIsLazy() = runBlocking {
         val fake = FakeGateway(); val state = kotlinx.coroutines.flow.MutableStateFlow(GlobalSearchUiState())
         val coordinator = ProviderSearchCoordinator(state, fake)
@@ -121,18 +123,73 @@ class ProviderSearchCoordinatorTest {
         assertEquals(2, fake.calls.size)
     }
 
-    @Test fun loadMoreUsesOpaqueCursorDeduplicatesAndRetriesAfterFailure() = runBlocking {
+    @Test fun loadMoreBlocksAutoRetryOnFailureAndRetriesSameCursorOnlyOnManualRetry() = runBlocking {
         val fake = FakeGateway(); val state = kotlinx.coroutines.flow.MutableStateFlow(GlobalSearchUiState())
         val coordinator = ProviderSearchCoordinator(state, fake)
         val initial = async { coordinator.startSearch("miku", SearchScope.Provider("a"), ProviderSearchCategory.Single) }
         yield(); fake.complete(0, page("a", "b", cursor = "opaque-2")); initial.await()
+
         val more = async { coordinator.loadMore() }; yield(); coordinator.loadMore(); coordinator.loadMore()
         assertEquals(2, fake.calls.size); assertEquals("opaque-2", fake.calls[1].request.cursor)
         fake.fail(1); more.await()
         assertEquals("opaque-2", state.value.providerCategoryState(ProviderSearchCategory.Single).nextCursor)
-        val retry = async { coordinator.loadMore() }; yield(); assertEquals(3, fake.calls.size)
+
+        // Auto scroll trigger must NOT automatically loop on failed cursor
+        coordinator.loadMore()
+        coordinator.loadMore()
+        assertEquals(2, fake.calls.size)
+
+        // User manual retry re-requests the exact failed cursor
+        val retry = async { coordinator.loadMore(manualRetry = true) }; yield()
+        assertEquals(3, fake.calls.size)
+        assertEquals("opaque-2", fake.calls[2].request.cursor)
         fake.complete(2, page("b", "c")); retry.await()
         assertEquals(listOf("a", "b", "c"), state.value.providerCategoryState(ProviderSearchCategory.Single).items.map { it.id })
+    }
+
+    @Test fun duplicateCursorStopsFurtherAutoAndManualSearchPagination() = runBlocking {
+        val fake = FakeGateway(); val state = kotlinx.coroutines.flow.MutableStateFlow(GlobalSearchUiState())
+        val coordinator = ProviderSearchCoordinator(state, fake)
+        val initial = async { coordinator.startSearch("miku", SearchScope.Provider("a"), ProviderSearchCategory.Single) }
+        yield(); fake.complete(0, page("a", cursor = "same-cursor")); initial.await()
+
+        val second = async { coordinator.loadMore() }
+        yield(); fake.complete(1, page("b", cursor = "same-cursor")); second.await()
+
+        val categoryState = state.value.providerCategoryState(ProviderSearchCategory.Single)
+        assertEquals(listOf("a", "b"), categoryState.items.map { it.id })
+        assertNull(categoryState.nextCursor)
+        assertTrue(categoryState.invalidCursorTerminated)
+
+        coordinator.loadMore()
+        coordinator.loadMore(manualRetry = true)
+        assertEquals(2, fake.calls.size)
+    }
+
+    @Test fun accountContextInvalidationClearsSavedCursorsAndIsolatesInFlightRequests() = runBlocking {
+        val fake = FakeGateway(); val state = kotlinx.coroutines.flow.MutableStateFlow(GlobalSearchUiState())
+        val coordinator = ProviderSearchCoordinator(state, fake)
+        val first = async { coordinator.startSearch("miku", SearchScope.Provider("a"), ProviderSearchCategory.Single) }
+        yield(); fake.complete(0, page("old-page-1", cursor = "old-cursor-2")); first.await()
+
+        // Start an in-flight loadMore under old account context
+        val inFlightAppend = async { coordinator.loadMore() }
+        yield()
+        assertEquals(2, fake.calls.size)
+
+        // Account context changes while append is in flight
+        coordinator.invalidateAccountContext()
+        assertNull(state.value.providerCategoryState(ProviderSearchCategory.Single).nextCursor)
+        assertTrue(state.value.providerCategoryState(ProviderSearchCategory.Single).items.isEmpty())
+
+        // Late completion from old account context must be discarded
+        fake.complete(1, page("stale-account-item", cursor = "stale-cursor-3"))
+        inFlightAppend.await()
+
+        val afterLate = state.value.providerCategoryState(ProviderSearchCategory.Single)
+        assertTrue(afterLate.items.isEmpty())
+        assertNull(afterLate.nextCursor)
+        assertFalse(afterLate.hasLoaded)
     }
 
     @Test fun keywordScopeAndCategoryRacesOnlyUpdateTheirOwnValidState() = runBlocking {

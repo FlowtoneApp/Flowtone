@@ -77,6 +77,9 @@ internal data class FlowtoneAppCallbacks(
     val onRetryProviderArtistSongs: (String, String) -> Unit,
     val onRetryProviderArtistAlbums: (String, String) -> Unit,
     val onRetryProviderArtistPlaylists: (String, String) -> Unit,
+    val onLoadMoreProviderArtistSongs: (String, String, Boolean) -> Unit,
+    val onLoadMoreProviderArtistAlbums: (String, String, Boolean) -> Unit,
+    val onLoadMoreProviderArtistPlaylists: (String, String, Boolean) -> Unit,
     val onOpenArtist: (String) -> Unit,
     val onOpenProviderArtist: (ProviderArtist) -> Unit,
     val onOpenListeningRecords: (ListeningRecordTab) -> Unit,
@@ -120,6 +123,7 @@ internal data class FlowtoneAppCallbacks(
     val onSearchScopeChange: (SearchScope) -> Unit,
     val onSearchCategoryChange: (ProviderSearchCategory) -> Unit,
     val onLoadMoreSearchResults: () -> Unit,
+    val onRetrySearchLoadMore: () -> Unit = onLoadMoreSearchResults,
     val onRefreshSearchSources: () -> Unit,
     val onClearSearch: () -> Unit,
     val onSearchFocusRequestConsumed: () -> Unit,
@@ -159,6 +163,9 @@ internal fun flowtoneAppCallbacks(
     onRetryProviderArtistSongs: (String, String) -> Unit,
     onRetryProviderArtistAlbums: (String, String) -> Unit,
     onRetryProviderArtistPlaylists: (String, String) -> Unit,
+    onLoadMoreProviderArtistSongs: (String, String, Boolean) -> Unit = { _, _, _ -> },
+    onLoadMoreProviderArtistAlbums: (String, String, Boolean) -> Unit = { _, _, _ -> },
+    onLoadMoreProviderArtistPlaylists: (String, String, Boolean) -> Unit = { _, _, _ -> },
     onExitMiniPlayerFullscreen: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onPlayPrevious: () -> Unit,
@@ -182,6 +189,7 @@ internal fun flowtoneAppCallbacks(
     onSearchScopeChange: (SearchScope) -> Unit,
     onSearchCategoryChange: (ProviderSearchCategory) -> Unit,
     onLoadMoreSearchResults: () -> Unit,
+    onRetrySearchLoadMore: () -> Unit = onLoadMoreSearchResults,
     onRefreshSearchSources: () -> Unit,
     onClearSearch: () -> Unit
 ): FlowtoneAppCallbacks {
@@ -404,6 +412,9 @@ internal fun flowtoneAppCallbacks(
         onRetryProviderArtistSongs = onRetryProviderArtistSongs,
         onRetryProviderArtistAlbums = onRetryProviderArtistAlbums,
         onRetryProviderArtistPlaylists = onRetryProviderArtistPlaylists,
+        onLoadMoreProviderArtistSongs = onLoadMoreProviderArtistSongs,
+        onLoadMoreProviderArtistAlbums = onLoadMoreProviderArtistAlbums,
+        onLoadMoreProviderArtistPlaylists = onLoadMoreProviderArtistPlaylists,
         onOpenArtist = onOpenArtist,
         onOpenProviderArtist = onOpenProviderArtist,
         onOpenListeningRecords = { initialTab ->
@@ -501,6 +512,7 @@ internal fun flowtoneAppCallbacks(
         onSearchScopeChange = onSearchScopeChange,
         onSearchCategoryChange = onSearchCategoryChange,
         onLoadMoreSearchResults = onLoadMoreSearchResults,
+        onRetrySearchLoadMore = onRetrySearchLoadMore,
         onRefreshSearchSources = onRefreshSearchSources,
         onClearSearch = onClearSearch,
         onSearchFocusRequestConsumed = {

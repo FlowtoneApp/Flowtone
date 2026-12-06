@@ -239,6 +239,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (runtimeState.accountContextGeneration != observedAccountContextGeneration) {
                     observedAccountContextGeneration = runtimeState.accountContextGeneration
+                    searchSession.invalidateAccountContext(reloadActiveQuery = !runtimeState.isReloading)
                     providerLibraryCatalogCoordinator.invalidateProviderLikedSongStates()
                 }
             }
@@ -299,8 +300,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun clearSearchQuery() = searchSession.clearSearchQuery()
     fun selectSearchScope(scope: SearchScope) = searchSession.selectSearchScope(scope)
     fun selectProviderSearchCategory(category: ProviderSearchCategory) = searchSession.selectProviderSearchCategory(category)
-    fun loadMoreProviderSearchResults(category: ProviderSearchCategory = searchUiState.value.selectedProviderCategory) =
-        searchSession.loadMoreProviderSearchResults(category)
+    fun loadMoreProviderSearchResults(
+        category: ProviderSearchCategory = searchUiState.value.selectedProviderCategory,
+        manualRetry: Boolean = false
+    ) = searchSession.loadMoreProviderSearchResults(category, manualRetry = manualRetry)
+
+    fun retryProviderSearchLoadMore(
+        category: ProviderSearchCategory = searchUiState.value.selectedProviderCategory
+    ) = searchSession.loadMoreProviderSearchResults(category, manualRetry = true)
 
     fun setLyricsDirectory(treeUri: Uri) = lyricsSession.setLyricsDirectory(treeUri)
     fun addLyricsFolder(treeUri: Uri): Boolean = lyricsSession.addLyricsFolder(treeUri)
@@ -421,6 +428,30 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun retryProviderArtistPlaylists(providerId: String, artistId: String) {
         providerLibraryCatalogCoordinator.retryProviderArtistPlaylists(providerId, artistId)
+    }
+
+    fun loadMoreProviderArtistSongs(
+        providerId: String,
+        artistId: String,
+        manual: Boolean = false
+    ) {
+        providerLibraryCatalogCoordinator.loadMoreProviderArtistSongs(providerId, artistId, manual)
+    }
+
+    fun loadMoreProviderArtistAlbums(
+        providerId: String,
+        artistId: String,
+        manual: Boolean = false
+    ) {
+        providerLibraryCatalogCoordinator.loadMoreProviderArtistAlbums(providerId, artistId, manual)
+    }
+
+    fun loadMoreProviderArtistPlaylists(
+        providerId: String,
+        artistId: String,
+        manual: Boolean = false
+    ) {
+        providerLibraryCatalogCoordinator.loadMoreProviderArtistPlaylists(providerId, artistId, manual)
     }
 
     fun loadProviderUserPlaylists(providerId: String) {
