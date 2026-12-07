@@ -3,6 +3,14 @@ package ink.tenqui.flowtone.ui.library
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.Color
 import ink.tenqui.flowtone.core.online.ArtistMetadata
+import ink.tenqui.flowtone.data.online.DefaultArtistAlbumsPageSize
+import ink.tenqui.flowtone.data.online.DefaultArtistAlbumsPreviewCount
+import ink.tenqui.flowtone.data.online.DefaultArtistPlaylistsPageSize
+import ink.tenqui.flowtone.data.online.DefaultArtistPlaylistsPreviewCount
+import ink.tenqui.flowtone.data.online.DefaultArtistSongsPageSize
+import ink.tenqui.flowtone.data.online.DefaultArtistSongsPreviewCount
+import ink.tenqui.flowtone.data.online.MaxProviderCollectionPageSize
+import ink.tenqui.flowtone.data.online.MinProviderCollectionPageSize
 import ink.tenqui.flowtone.ui.components.PageMotion
 import ink.tenqui.flowtone.ui.components.PageTransitionPhase
 import ink.tenqui.flowtone.ui.components.pageElementVisualState
@@ -687,8 +695,15 @@ class ArtistPageContentTest {
             artistSongsSectionPresentation(hasLocalContent = false, hasSongs = false, pageState = autoFollowLoading)
         )
 
-        // 3. Loaded with items (regardless of appendState) -> Ready (overview visible, preserves loaded items)
+        // 3. Loaded with items (including progressive preview top-up appendState = Loading, or Failed / Terminated)
+        //    -> Ready (overview visible immediately, never resets back to skeleton Loading!)
         for (state in listOf(
+            ProviderPaginatedCollectionState(
+                items = listOf("a"),
+                nextCursor = "c1",
+                initialLoadState = ProviderCatalogLoadState.Loaded,
+                appendState = ProviderPaginationAppendState.Loading
+            ),
             ProviderPaginatedCollectionState(
                 items = listOf("a"),
                 nextCursor = "c1",
@@ -1183,6 +1198,22 @@ class ArtistPageContentTest {
                 )
             )
         }
+    }
+
+    @Test
+    fun artistDefaultPageSizesAndPreviewLimitsStayAlignedWithSpecification() {
+        assertEquals(50, DefaultArtistSongsPageSize)
+        assertEquals(30, DefaultArtistAlbumsPageSize)
+        assertEquals(30, DefaultArtistPlaylistsPageSize)
+        assertEquals(1, MinProviderCollectionPageSize)
+        assertEquals(100, MaxProviderCollectionPageSize)
+
+        assertEquals(10, DefaultArtistSongsPreviewCount)
+        assertEquals(6, DefaultArtistAlbumsPreviewCount)
+        assertEquals(6, DefaultArtistPlaylistsPreviewCount)
+        assertEquals(DefaultArtistSongsPreviewCount, ArtistSongPreviewLimit)
+        assertEquals(DefaultArtistAlbumsPreviewCount, ArtistAlbumPreviewLimit)
+        assertEquals(DefaultArtistPlaylistsPreviewCount, ArtistPlaylistPreviewLimit)
     }
 
     @Test

@@ -374,6 +374,7 @@ fun FlowtoneApp(
             appState.extensionInstallBusy = false
             appState.pendingExtensionPreview = null
             closeFlowtoneSecondaryPage(appState)
+            syncActiveProviderDemands(appState.secondaryNavigation.currentEntry)
         }
     }
     fun clearFrozenSearchColors() {

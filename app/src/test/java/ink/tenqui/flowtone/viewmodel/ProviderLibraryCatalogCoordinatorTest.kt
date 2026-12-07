@@ -8,8 +8,11 @@ import ink.tenqui.flowtone.app.activeProviderAlbumDemand
 import ink.tenqui.flowtone.app.activeProviderArtistDemand
 import ink.tenqui.flowtone.core.online.ExtensionTrackRef
 import ink.tenqui.flowtone.data.online.DefaultArtistAlbumsPageSize
+import ink.tenqui.flowtone.data.online.DefaultArtistAlbumsPreviewCount
 import ink.tenqui.flowtone.data.online.DefaultArtistPlaylistsPageSize
+import ink.tenqui.flowtone.data.online.DefaultArtistPlaylistsPreviewCount
 import ink.tenqui.flowtone.data.online.DefaultArtistSongsPageSize
+import ink.tenqui.flowtone.data.online.DefaultArtistSongsPreviewCount
 import ink.tenqui.flowtone.data.online.ExtensionRuntimeState
 import ink.tenqui.flowtone.data.online.ProviderAlbum
 import ink.tenqui.flowtone.data.online.ProviderCollectionPage
@@ -23,6 +26,7 @@ import ink.tenqui.flowtone.data.online.ProviderSongLikedStateIdentity
 import ink.tenqui.flowtone.data.online.ProviderSongLikedStatus
 import ink.tenqui.flowtone.data.online.capability.AtomicCapabilityId
 import ink.tenqui.flowtone.data.online.capability.CanonicalAtomicCapabilitySet
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -1383,24 +1387,29 @@ class ProviderLibraryCatalogCoordinatorTest {
             coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
             yield()
 
+            assertEquals(50, DefaultArtistSongsPageSize)
+            assertEquals(30, DefaultArtistAlbumsPageSize)
+            assertEquals(30, DefaultArtistPlaylistsPageSize)
             assertEquals(DefaultArtistSongsPageSize, gateway.artistSongCalls.single().request.limit)
             assertEquals(DefaultArtistAlbumsPageSize, gateway.artistAlbumCalls.single().request.limit)
             assertEquals(DefaultArtistPlaylistsPageSize, gateway.artistPlaylistCalls.single().request.limit)
             assertNull(gateway.artistSongCalls.single().request.cursor)
 
-            // Songs return fewer than limit (3 < 20) WITH padded non-blank cursor;
-            // Albums return exact limit (12 == 12) WITH null cursor (already ended!)
+            // Songs return fewer than limit (10 < 50, reaching preview target 10) WITH padded non-blank cursor;
+            // Albums return exact limit (30 == 30) WITH null cursor (already ended!)
+            val initialTenSongs = listOf(song("s3"), song("s1"), song("s2")) +
+                (6..12).map { song("s$it") }
             gateway.artistSongCalls[0].result.complete(
                 ProviderCollectionPage(
-                    items = listOf(song("s3"), song("s1"), song("s2")),
+                    items = initialTenSongs,
                     nextCursor = "  cursor:page-2  "
                 )
             )
-            val exactTwelveAlbums = (1..DefaultArtistAlbumsPageSize).map { index ->
+            val exactLimitAlbums = (1..DefaultArtistAlbumsPageSize).map { index ->
                 ProviderAlbum(ProviderEntityIdentity("a", "al-$index"), "Album $index", "User 1")
             }
             gateway.artistAlbumCalls[0].result.complete(
-                ProviderCollectionPage(items = exactTwelveAlbums, nextCursor = null)
+                ProviderCollectionPage(items = exactLimitAlbums, nextCursor = null)
             )
             gateway.artistPlaylistCalls[0].result.complete(
                 ProviderCollectionPage(items = emptyList(), nextCursor = "   ")
@@ -1415,7 +1424,7 @@ class ProviderLibraryCatalogCoordinatorTest {
             val albumPage1 = coordinator.state.value.providerArtistAlbumPages.getValue(key)
             assertFalse(albumPage1.hasMore)
             assertTrue(albumPage1.isEndReached)
-            assertEquals(12, albumPage1.items.size)
+            assertEquals(DefaultArtistAlbumsPageSize, albumPage1.items.size)
 
             val playlistPage1 = coordinator.state.value.providerArtistPlaylistPages.getValue(key)
             assertTrue(playlistPage1.isTrulyEmpty)
@@ -1449,7 +1458,10 @@ class ProviderLibraryCatalogCoordinatorTest {
             yield()
 
             val finalSongs = coordinator.state.value.providerArtistSongPages.getValue(key)
-            assertEquals(listOf("s3", "s1", "s2", "s4", "s5"), finalSongs.items.map { it.id })
+            assertEquals(
+                listOf("s3", "s1", "s2") + (6..12).map { "s$it" } + listOf("s4", "s5"),
+                finalSongs.items.map { it.id }
+            )
             assertTrue(finalSongs.isEndReached)
             assertFalse(finalSongs.hasMore)
             assertFalse(finalSongs.isLoadingMore)
@@ -1701,11 +1713,14 @@ class ProviderLibraryCatalogCoordinatorTest {
             assertEquals(2, gateway.artistSongCalls.size)
             assertEquals("c1", gateway.artistSongCalls[1].request.cursor)
             gateway.artistSongCalls[1].result.complete(
-                ProviderCollectionPage(listOf(song("s1")), nextCursor = "c2")
+                ProviderCollectionPage(
+                    items = (1..DefaultArtistSongsPreviewCount).map { song("s$it") },
+                    nextCursor = "c2"
+                )
             )
             yield()
 
-            // 2. Overview page (All) refuses auto loadMore once preview items exist
+            // 2. Overview page (All) refuses auto loadMore once preview target items exist
             coordinator.loadMoreProviderArtistSongs("a", "user-nav")
             yield()
             assertEquals(2, gateway.artistSongCalls.size)
@@ -1832,52 +1847,510 @@ class ProviderLibraryCatalogCoordinatorTest {
     }
 
     @Test
-    fun `artist pagination diagnostic summary formats all required counts without leaking cursors or credentials`() {
-        val summary = formatArtistPaginationDiagnosticSummary(
+    fun `pagination failure log redacts urls cursors and credentials`() {
+        val failure = formatArtistPaginationFailure(
+            stage = "coordinator",
             providerId = "soundcloud.music",
-            collectionKind = "songs",
-            requestedLimit = 20,
+            collectionKind = "artist-songs",
+            requestedLimit = DefaultArtistSongsPageSize,
             isFirstPage = true,
-            diagnostics = ink.tenqui.flowtone.data.online.ProviderCollectionPageDiagnostics(
-                requestedLimit = 20,
-                sentLimit = 20,
-                rawCount = 20,
-                extensionConvertedCount = 4,
-                extensionFilterInvalidKind = 0,
-                extensionFilterAlbumSet = 0,
-                extensionFilterUnplayable = 15,
-                extensionFilterMissingIdOrTitle = 1,
-                extensionFilterPageDuplicate = 0,
-                hostParseDroppedCount = 0,
-                hostParseDedupeDroppedCount = 0,
-                hostReceivedCount = 4,
-                hostOwnershipDroppedCount = 0,
-                hostScopedDedupeDroppedCount = 0,
-                elapsedMs = 312L
-            ),
-            sanitizedPageCount = 4,
-            addedCount = 4,
-            totalLoadedCount = 4,
-            hasNext = true,
-            stateLabel = "Loaded/Idle",
-            fallbackElapsedMs = 320L
+            errorType = "EvaluationFailedException",
+            message = "Failed GET https://api-v2.soundcloud.com/users/7/tracks?client_id=secret123&cursor=tok999 token=bearer_xyz",
+            totalLoadedCount = 0,
+            hasNext = false,
+            stateLabel = "Failed/Idle"
         )
-        assertTrue(summary.contains("kind=songs"))
-        assertTrue(summary.contains("limit=20"))
-        assertTrue(summary.contains("firstPage=true"))
-        assertTrue(summary.contains("raw=20"))
-        assertTrue(summary.contains("extConverted=4"))
-        assertTrue(summary.contains("unplayable=15"))
-        assertTrue(summary.contains("hostRecv=4"))
-        assertTrue(summary.contains("ownership=0"))
-        assertTrue(summary.contains("added=4"))
-        assertTrue(summary.contains("total=4"))
-        assertTrue(summary.contains("hasNext=true"))
-        assertTrue(summary.contains("state=Loaded/Idle"))
-        assertTrue(summary.contains("elapsedMs=312"))
-        assertFalse(summary.contains("https://"))
-        assertFalse(summary.contains("client_id"))
-        assertFalse(summary.contains("cursor="))
+        assertTrue(failure.startsWith("artist.pagination.failed stage=coordinator"))
+        assertTrue(failure.contains("errorType=EvaluationFailedException"))
+        assertFalse(failure.contains("https://"))
+        assertFalse(failure.contains("secret123"))
+        assertFalse(failure.contains("tok999"))
+        assertFalse(failure.contains("bearer_xyz"))
+    }
+
+    @Test
+    fun `foreign runtime CancellationException transitions active session to Failed instead of stranding Loading or faking empty page`() {
+        runBlocking {
+            val gateway = FakeGateway(AtomicCapabilityId.ArtistSongsList)
+            val coordinator = ProviderLibraryCatalogCoordinator(this, gateway, { _, _, _ -> })
+            val key = ProviderEntityIdentity("a", "soundcloud:users:7")
+
+            coordinator.setActiveProviderArtistDemand(
+                ActiveProviderArtistDemand(key, ProviderArtistWorkRequirement.SongsOnly)
+            )
+            yield()
+            assertEquals(1, gateway.artistSongCalls.size)
+
+            // Simulate foreign CancellationException thrown by ExtensionRuntimeLifecycle while coordinator scope stays active
+            gateway.artistSongCalls[0].result.completeExceptionally(
+                CancellationException("Extension runtime cancelled request")
+            )
+            yield()
+
+            val failedPage = coordinator.state.value.providerArtistSongPages.getValue(key)
+            assertEquals(ProviderCatalogLoadState.Failed, failedPage.initialLoadState)
+            assertFalse(failedPage.isTrulyEmpty)
+
+            // Manual retry recovers cleanly
+            coordinator.retryProviderArtistSongs("a", "soundcloud:users:7")
+            yield()
+            assertEquals(2, gateway.artistSongCalls.size)
+            gateway.artistSongCalls[1].result.complete(
+                ProviderCollectionPage(listOf(song("recovered-1")), nextCursor = null)
+            )
+            yield()
+
+            val recoveredPage = coordinator.state.value.providerArtistSongPages.getValue(key)
+            assertEquals(ProviderCatalogLoadState.Loaded, recoveredPage.initialLoadState)
+            assertEquals(listOf("recovered-1"), recoveredPage.items.map { it.id })
+        }
+    }
+
+    @Test
+    fun artistPreviewTopUp_stopsOnFirstPageAtTargetAndReusesAllCachedItemsInFullList() = runBlocking {
+        withTimeout(5_000) {
+            val gateway = FakeGateway(
+                AtomicCapabilityId.ArtistSongsList,
+                AtomicCapabilityId.ArtistAlbumsList,
+                AtomicCapabilityId.ArtistPlaylistsList
+            )
+            val coordinator = ProviderLibraryCatalogCoordinator(this, gateway, { _, _, _ -> })
+            val artist = ArtistDestinationIdentity.Provider("a", "user-target-1", "Artist Target 1", null)
+            val key = ProviderEntityIdentity("a", "user-target-1")
+
+            var nav = SecondaryNavigationState().push(SecondaryDestination.Artist(artist))
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            yield()
+
+            // Songs Page 1 already reaches >= 10 (14 songs), Albums >= 6 (8 albums), Playlists == 6
+            gateway.artistSongCalls[0].result.complete(
+                ProviderCollectionPage((1..14).map { song("s-$it") }, nextCursor = "songs-p2")
+            )
+            gateway.artistAlbumCalls[0].result.complete(
+                ProviderCollectionPage(
+                    (1..8).map { ProviderAlbum(ProviderEntityIdentity("a", "al-$it"), "Album $it", "Artist") },
+                    nextCursor = "albums-p2"
+                )
+            )
+            gateway.artistPlaylistCalls[0].result.complete(
+                ProviderCollectionPage(
+                    (1..DefaultArtistPlaylistsPreviewCount).map {
+                        ProviderPlaylist(ProviderEntityIdentity("a", "pl-$it"), "Playlist $it")
+                    },
+                    nextCursor = "playlists-p2"
+                )
+            )
+            yield()
+
+            // Must stop immediately at 1 page each without initiating preview top-up
+            assertEquals(1, gateway.artistSongCalls.size)
+            assertEquals(1, gateway.artistAlbumCalls.size)
+            assertEquals(1, gateway.artistPlaylistCalls.size)
+
+            val songsState = coordinator.state.value.providerArtistSongPages.getValue(key)
+            assertEquals(14, songsState.items.size)
+            assertEquals("songs-p2", songsState.nextCursor)
+            assertEquals(ProviderCatalogLoadState.Loaded, songsState.initialLoadState)
+            assertEquals(ProviderPaginationAppendState.Idle, songsState.appendState)
+
+            // Entering full list reuses all 14 cached songs & cursor without duplicate initial request,
+            // and scroll-to-bottom loadMore continues from "songs-p2"
+            nav = nav.push(SecondaryDestination.ArtistSongs(artist))
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            yield()
+            assertEquals(1, gateway.artistSongCalls.size)
+
+            coordinator.loadMoreProviderArtistSongs("a", "user-target-1", manual = false)
+            yield()
+            assertEquals(2, gateway.artistSongCalls.size)
+            assertEquals("songs-p2", gateway.artistSongCalls[1].request.cursor)
+            gateway.artistSongCalls[1].result.complete(
+                ProviderCollectionPage((15..18).map { song("s-$it") }, nextCursor = null)
+            )
+            yield()
+            assertEquals(18, coordinator.state.value.providerArtistSongPages.getValue(key).items.size)
+            assertTrue(coordinator.state.value.providerArtistSongPages.getValue(key).isEndReached)
+        }
+    }
+
+    @Test
+    fun artistPreviewTopUp_progressivelyCommitsItemsAndStopsAtPageTwoOncePreviewTargetReached() = runBlocking {
+        withTimeout(5_000) {
+            val gateway = FakeGateway(
+                AtomicCapabilityId.ArtistSongsList,
+                AtomicCapabilityId.ArtistAlbumsList
+            )
+            val coordinator = ProviderLibraryCatalogCoordinator(this, gateway, { _, _, _ -> })
+            val artist = ArtistDestinationIdentity.Provider("a", "user-prog", "Artist Prog", null)
+            val key = ProviderEntityIdentity("a", "user-prog")
+
+            val nav = SecondaryNavigationState().push(SecondaryDestination.Artist(artist))
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            yield()
+
+            // Songs Page 1 returns only 2 songs (< 10) WITH nextCursor -> immediately visible in state while Page 2 loads!
+            gateway.artistSongCalls[0].result.complete(
+                ProviderCollectionPage(listOf(song("s1"), song("s2")), nextCursor = "s-c2")
+            )
+            // Albums Page 1 returns 2 albums (< 6) WITH nextCursor
+            gateway.artistAlbumCalls[0].result.complete(
+                ProviderCollectionPage(
+                    (1..2).map { ProviderAlbum(ProviderEntityIdentity("a", "al-$it"), "Album $it", "Artist") },
+                    nextCursor = "al-c2"
+                )
+            )
+            yield()
+
+            val progressiveSongs = coordinator.state.value.providerArtistSongPages.getValue(key)
+            assertEquals(listOf("s1", "s2"), progressiveSongs.items.map { it.id })
+            assertEquals(ProviderCatalogLoadState.Loaded, progressiveSongs.initialLoadState)
+            assertEquals(ProviderPaginationAppendState.Loading, progressiveSongs.appendState)
+            assertEquals(2, gateway.artistSongCalls.size)
+            assertEquals("s-c2", gateway.artistSongCalls[1].request.cursor)
+            assertEquals(2, gateway.artistAlbumCalls.size)
+            assertEquals("al-c2", gateway.artistAlbumCalls[1].request.cursor)
+
+            // Songs Page 2 adds 9 songs -> total 11 >= 10 (with s-c3 still available!) -> stops at 2 pages (does NOT use 3rd page budget)
+            gateway.artistSongCalls[1].result.complete(
+                ProviderCollectionPage((3..11).map { song("s$it") }, nextCursor = "s-c3")
+            )
+            // Albums Page 2 adds 4 albums -> total 6 == 6 (with al-c3 still available!) -> stops at 2 pages
+            gateway.artistAlbumCalls[1].result.complete(
+                ProviderCollectionPage(
+                    (3..6).map { ProviderAlbum(ProviderEntityIdentity("a", "al-$it"), "Album $it", "Artist") },
+                    nextCursor = "al-c3"
+                )
+            )
+            yield()
+
+            assertEquals(2, gateway.artistSongCalls.size)
+            assertEquals(2, gateway.artistAlbumCalls.size)
+
+            val settledSongs = coordinator.state.value.providerArtistSongPages.getValue(key)
+            assertEquals(11, settledSongs.items.size)
+            assertEquals("s-c3", settledSongs.nextCursor)
+            assertEquals(ProviderCatalogLoadState.Loaded, settledSongs.initialLoadState)
+            assertEquals(ProviderPaginationAppendState.Idle, settledSongs.appendState)
+
+            val settledAlbums = coordinator.state.value.providerArtistAlbumPages.getValue(key)
+            assertEquals(DefaultArtistAlbumsPreviewCount, settledAlbums.items.size)
+            assertEquals("al-c3", settledAlbums.nextCursor)
+            assertEquals(ProviderPaginationAppendState.Idle, settledAlbums.appendState)
+        }
+    }
+
+    @Test
+    fun artistPreviewTopUp_sharedThreePageBudgetDistinguishesPartialLoadedIdleFromZeroValidPausedAndCountsOnlyDeduplicatedOwnedEntities() = runBlocking {
+        withTimeout(5_000) {
+            val gateway = FakeGateway(
+                AtomicCapabilityId.ArtistSongsList,
+                AtomicCapabilityId.ArtistAlbumsList,
+                AtomicCapabilityId.ArtistPlaylistsList
+            )
+            val coordinator = ProviderLibraryCatalogCoordinator(this, gateway, { _, _, _ -> })
+            val artist = ArtistDestinationIdentity.Provider("a", "user-budget", "Artist Budget", null)
+            val key = ProviderEntityIdentity("a", "user-budget")
+
+            val nav = SecondaryNavigationState().push(SecondaryDestination.Artist(artist))
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            yield()
+
+            // 1. Songs: all 3 pages add small counts (2 + 3 + 2 = 7 < 10) + nextCursor -> stops after 3 pages in Loaded / Idle (Situation B)
+            gateway.artistSongCalls[0].result.complete(
+                ProviderCollectionPage(listOf(song("s1"), song("s2")), nextCursor = "s-c2")
+            )
+            // 2. Albums: 3 pages yield 0 valid owned items (foreign provider items rejected by Host ownership check!) + nextCursor
+            //    -> enters PausedAfterEmptyPages (Situation C)
+            val foreignAlbum = ProviderAlbum(ProviderEntityIdentity("foreign-provider", "al-foreign"), "Foreign", "Other")
+            gateway.artistAlbumCalls[0].result.complete(
+                ProviderCollectionPage(listOf(foreignAlbum), nextCursor = "al-c2")
+            )
+            // 3. Playlists: Page 1 = 0 items, Page 2 = 1 item (+ 10 foreign items), Page 3 = 2 new items (+ duplicate p1)
+            //    -> shares the SAME 2-auto-follow budget (3 total pages), counts ONLY valid owned deduplicated items (3 < 6),
+            //    and stops in Loaded / Idle (NOT PausedAfterEmptyPages, and does NOT reset budget when Page 2 added 1 item!)
+            gateway.artistPlaylistCalls[0].result.complete(
+                ProviderCollectionPage(emptyList(), nextCursor = "pl-c2")
+            )
+            yield()
+
+            gateway.artistSongCalls[1].result.complete(
+                ProviderCollectionPage(listOf(song("s3"), song("s4"), song("s5")), nextCursor = "s-c3")
+            )
+            gateway.artistAlbumCalls[1].result.complete(
+                ProviderCollectionPage(emptyList(), nextCursor = "al-c3")
+            )
+            val foreignPlaylists = (1..10).map {
+                ProviderPlaylist(ProviderEntityIdentity("foreign-provider", "fp-$it"), "Foreign $it")
+            }
+            val p1 = ProviderPlaylist(ProviderEntityIdentity("a", "p1"), "Playlist 1")
+            val p2 = ProviderPlaylist(ProviderEntityIdentity("a", "p2"), "Playlist 2")
+            val p3 = ProviderPlaylist(ProviderEntityIdentity("a", "p3"), "Playlist 3")
+            gateway.artistPlaylistCalls[1].result.complete(
+                ProviderCollectionPage(listOf(p1) + foreignPlaylists, nextCursor = "pl-c3")
+            )
+            yield()
+
+            // Verify progressive state after Page 2: Songs has 5, Playlists has 1 (foreign items excluded!)
+            assertEquals(5, coordinator.state.value.providerArtistSongPages.getValue(key).items.size)
+            assertEquals(listOf(p1), coordinator.state.value.providerArtistPlaylistPages.getValue(key).items)
+            assertEquals(3, gateway.artistSongCalls.size)
+            assertEquals(3, gateway.artistAlbumCalls.size)
+            assertEquals(3, gateway.artistPlaylistCalls.size)
+
+            gateway.artistSongCalls[2].result.complete(
+                ProviderCollectionPage(listOf(song("s6"), song("s7")), nextCursor = "s-c4")
+            )
+            gateway.artistAlbumCalls[2].result.complete(
+                ProviderCollectionPage(listOf(foreignAlbum), nextCursor = "al-c4")
+            )
+            gateway.artistPlaylistCalls[2].result.complete(
+                ProviderCollectionPage(listOf(p1, p2, p3), nextCursor = "pl-c4")
+            )
+            yield()
+
+            // Budget exhausted at 1 + 2 = 3 pages each
+            assertEquals(3, gateway.artistSongCalls.size)
+            assertEquals(3, gateway.artistAlbumCalls.size)
+            assertEquals(3, gateway.artistPlaylistCalls.size)
+
+            val finalSongs = coordinator.state.value.providerArtistSongPages.getValue(key)
+            assertEquals(7, finalSongs.items.size)
+            assertEquals("s-c4", finalSongs.nextCursor)
+            assertEquals(ProviderCatalogLoadState.Loaded, finalSongs.initialLoadState)
+            assertEquals(ProviderPaginationAppendState.Idle, finalSongs.appendState)
+            assertTrue(finalSongs.hasMore)
+
+            val finalAlbums = coordinator.state.value.providerArtistAlbumPages.getValue(key)
+            assertTrue(finalAlbums.items.isEmpty())
+            assertEquals("al-c4", finalAlbums.nextCursor)
+            assertEquals(ProviderCatalogLoadState.Loaded, finalAlbums.initialLoadState)
+            assertEquals(ProviderPaginationAppendState.PausedAfterEmptyPages, finalAlbums.appendState)
+            assertTrue(finalAlbums.canManualLoadMore)
+
+            val finalPlaylists = coordinator.state.value.providerArtistPlaylistPages.getValue(key)
+            assertEquals(listOf(p1, p2, p3), finalPlaylists.items)
+            assertEquals("pl-c4", finalPlaylists.nextCursor)
+            assertEquals(ProviderCatalogLoadState.Loaded, finalPlaylists.initialLoadState)
+            assertEquals(ProviderPaginationAppendState.Idle, finalPlaylists.appendState)
+            assertTrue(finalPlaylists.hasMore)
+        }
+    }
+
+    @Test
+    fun artistPreviewTopUp_handlesMidTopUpNormalEndFailureAndDuplicateOrCyclicCursors() = runBlocking {
+        withTimeout(5_000) {
+            val gateway = FakeGateway(
+                AtomicCapabilityId.ArtistSongsList,
+                AtomicCapabilityId.ArtistAlbumsList,
+                AtomicCapabilityId.ArtistPlaylistsList
+            )
+            val modalFailures = mutableListOf<Throwable>()
+            val coordinator = ProviderLibraryCatalogCoordinator(
+                scope = this,
+                gateway = gateway,
+                onFailure = { _, _, error -> modalFailures += error }
+            )
+            val artist = ArtistDestinationIdentity.Provider("a", "user-term", "Artist Term", null)
+            val key = ProviderEntityIdentity("a", "user-term")
+
+            var nav = SecondaryNavigationState().push(SecondaryDestination.Artist(artist))
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            yield()
+
+            // 1. Songs: Page 1 = 3 songs + "s-c2", Page 2 = 2 songs + null -> normal end at 5 songs (Situation D)
+            gateway.artistSongCalls[0].result.complete(
+                ProviderCollectionPage((1..3).map { song("s$it") }, nextCursor = "s-c2")
+            )
+            // 2. Albums: Page 1 = 2 albums + "al-c2", Page 2 throws network error -> preserves 2 albums & failed cursor "al-c2" (Situation E)
+            val al1 = ProviderAlbum(ProviderEntityIdentity("a", "al1"), "Album 1", "Artist")
+            val al2 = ProviderAlbum(ProviderEntityIdentity("a", "al2"), "Album 2", "Artist")
+            gateway.artistAlbumCalls[0].result.complete(
+                ProviderCollectionPage(listOf(al1, al2), nextCursor = "al-c2")
+            )
+            // 3. Playlists: Page 1 = 1 playlist + "pl-c1", Page 2 = 1 playlist + "pl-c2", Page 3 returns cyclic "pl-c1"
+            //    -> terminates immediately with TerminatedByInvalidCursor (Situation F)
+            val pl1 = ProviderPlaylist(ProviderEntityIdentity("a", "pl1"), "PL 1")
+            val pl2 = ProviderPlaylist(ProviderEntityIdentity("a", "pl2"), "PL 2")
+            val pl3 = ProviderPlaylist(ProviderEntityIdentity("a", "pl3"), "PL 3")
+            gateway.artistPlaylistCalls[0].result.complete(
+                ProviderCollectionPage(listOf(pl1), nextCursor = "pl-c1")
+            )
+            yield()
+
+            gateway.artistSongCalls[1].result.complete(
+                ProviderCollectionPage(listOf(song("s4"), song("s5")), nextCursor = null)
+            )
+            gateway.artistAlbumCalls[1].result.completeExceptionally(IllegalStateException("HTTP 503"))
+            gateway.artistPlaylistCalls[1].result.complete(
+                ProviderCollectionPage(listOf(pl2), nextCursor = "pl-c2")
+            )
+            yield()
+
+            gateway.artistPlaylistCalls[2].result.complete(
+                ProviderCollectionPage(listOf(pl3), nextCursor = "pl-c1")
+            )
+            yield()
+
+            // Situation D: Songs ended normally at 5 items after 2 requests
+            assertEquals(2, gateway.artistSongCalls.size)
+            val endedSongs = coordinator.state.value.providerArtistSongPages.getValue(key)
+            assertEquals(5, endedSongs.items.size)
+            assertNull(endedSongs.nextCursor)
+            assertTrue(endedSongs.isEndReached)
+            assertFalse(endedSongs.hasMore)
+
+            // Situation E: Albums preserved al1, al2 + failed cursor "al-c2", hasMore = true keeps "查看更多" visible on Artist Home!
+            assertEquals(2, gateway.artistAlbumCalls.size)
+            assertTrue(modalFailures.isEmpty())
+            val failedTopUpAlbums = coordinator.state.value.providerArtistAlbumPages.getValue(key)
+            assertEquals(listOf(al1, al2), failedTopUpAlbums.items)
+            assertEquals("al-c2", failedTopUpAlbums.nextCursor)
+            assertEquals(ProviderCatalogLoadState.Loaded, failedTopUpAlbums.initialLoadState)
+            assertEquals(ProviderPaginationAppendState.Failed, failedTopUpAlbums.appendState)
+            assertTrue(failedTopUpAlbums.hasMore)
+            assertFalse(failedTopUpAlbums.canAutoLoadMore)
+            assertTrue(failedTopUpAlbums.canManualLoadMore)
+
+            // Entering full album list does NOT auto-loop failed cursor, and manual retry recovers from "al-c2"
+            nav = nav.push(SecondaryDestination.ArtistAlbums(artist))
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            coordinator.loadMoreProviderArtistAlbums("a", "user-term", manual = false)
+            yield()
+            assertEquals(2, gateway.artistAlbumCalls.size)
+
+            coordinator.loadMoreProviderArtistAlbums("a", "user-term", manual = true)
+            yield()
+            assertEquals(3, gateway.artistAlbumCalls.size)
+            assertEquals("al-c2", gateway.artistAlbumCalls[2].request.cursor)
+            val al3 = ProviderAlbum(ProviderEntityIdentity("a", "al3"), "Album 3", "Artist")
+            gateway.artistAlbumCalls[2].result.complete(ProviderCollectionPage(listOf(al3), nextCursor = null))
+            yield()
+            assertEquals(listOf(al1, al2, al3), coordinator.state.value.providerArtistAlbumPages.getValue(key).items)
+
+            // Situation F: Playlists terminated by cyclic cursor "pl-c1", preserving pl1..pl3
+            assertEquals(3, gateway.artistPlaylistCalls.size)
+            val cycledPlaylists = coordinator.state.value.providerArtistPlaylistPages.getValue(key)
+            assertEquals(listOf(pl1, pl2, pl3), cycledPlaylists.items)
+            assertNull(cycledPlaylists.nextCursor)
+            assertEquals(ProviderPaginationAppendState.TerminatedByInvalidCursor, cycledPlaylists.appendState)
+            assertTrue(cycledPlaylists.hasProtocolError)
+        }
+    }
+
+    @Test
+    fun artistPreviewTopUp_stopsOnArtistExitDiscardsStaleGenerationsAndNeverRestartsOnRecompositionOrReturn() = runBlocking {
+        withTimeout(5_000) {
+            val gateway = FakeGateway(AtomicCapabilityId.ArtistSongsList)
+            val coordinator = ProviderLibraryCatalogCoordinator(this, gateway, { _, _, _ -> })
+            val artistA = ArtistDestinationIdentity.Provider("a", "artist-a", "Artist A", null)
+            val artistB = ArtistDestinationIdentity.Provider("a", "artist-b", "Artist B", null)
+            val keyA = ProviderEntityIdentity("a", "artist-a")
+            val keyB = ProviderEntityIdentity("a", "artist-b")
+
+            // 1. Enter Artist A; duplicate active-demand syncs (recomposition) during top-up do NOT duplicate requests or reset budget
+            var nav = SecondaryNavigationState().push(SecondaryDestination.Artist(artistA))
+            val demandA = activeProviderArtistDemand(nav.currentEntry)
+            repeat(4) { coordinator.setActiveProviderArtistDemand(demandA) }
+            yield()
+            assertEquals(1, gateway.artistSongCalls.size)
+
+            gateway.artistSongCalls[0].result.complete(
+                ProviderCollectionPage(listOf(song("a1"), song("a2")), nextCursor = "a-c2")
+            )
+            yield()
+            assertEquals(2, gateway.artistSongCalls.size)
+            repeat(4) { coordinator.setActiveProviderArtistDemand(demandA) }
+            yield()
+            assertEquals(2, gateway.artistSongCalls.size)
+
+            // 2. Leave Artist A (switch to Artist B) while Artist A Page 2 ("a-c2") is in-flight
+            nav = nav.push(SecondaryDestination.Artist(artistB))
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            yield()
+            assertEquals(3, gateway.artistSongCalls.size)
+            assertEquals("artist-b", gateway.artistSongCalls[2].artistId)
+
+            // Artist A Page 2 completes with 2 more songs (total 4 < 10) + "a-c3" -> commits to A cache, MUST NOT request "a-c3"!
+            gateway.artistSongCalls[1].result.complete(
+                ProviderCollectionPage(listOf(song("a3"), song("a4")), nextCursor = "a-c3")
+            )
+            yield()
+            assertEquals(3, gateway.artistSongCalls.size)
+            assertEquals(4, coordinator.state.value.providerArtistSongPages.getValue(keyA).items.size)
+            assertEquals("a-c3", coordinator.state.value.providerArtistSongPages.getValue(keyA).nextCursor)
+
+            // Complete Artist B across 3 pages (2 + 2 + 2 = 6 < 10) + "b-c4" to exhaust B's budget
+            gateway.artistSongCalls[2].result.complete(
+                ProviderCollectionPage(listOf(song("b1"), song("b2")), nextCursor = "b-c2")
+            )
+            yield()
+            gateway.artistSongCalls[3].result.complete(
+                ProviderCollectionPage(listOf(song("b3"), song("b4")), nextCursor = "b-c3")
+            )
+            yield()
+            gateway.artistSongCalls[4].result.complete(
+                ProviderCollectionPage(listOf(song("b5"), song("b6")), nextCursor = "b-c4")
+            )
+            yield()
+            assertEquals(5, gateway.artistSongCalls.size)
+            assertEquals(6, coordinator.state.value.providerArtistSongPages.getValue(keyB).items.size)
+
+            // Duplicate active-demand syncs on Artist B after budget exhaustion do NOT trigger Page 4
+            val demandB = activeProviderArtistDemand(nav.currentEntry)
+            repeat(3) { coordinator.setActiveProviderArtistDemand(demandB) }
+            yield()
+            assertEquals(5, gateway.artistSongCalls.size)
+
+            // 3. Pop back to already-loaded Artist A (4 < 10 songs, cursor "a-c3") AND push back to Artist B (6 < 10 songs, cursor "b-c4")
+            //    -> neither starts a new round of automatic preview top-up!
+            nav = nav.pop()
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            yield()
+            assertEquals(5, gateway.artistSongCalls.size)
+
+            nav = nav.push(SecondaryDestination.Artist(artistB))
+            coordinator.setActiveProviderArtistDemand(activeProviderArtistDemand(nav.currentEntry))
+            yield()
+            assertEquals(5, gateway.artistSongCalls.size)
+
+            // 4. Runtime generation / account context change mid-top-up discards stale top-up response
+            gateway.runtimeState.value = ExtensionRuntimeState(generation = 2, accountContextGeneration = 0)
+            coordinator.invalidateRuntime()
+            coordinator.reloadRequestedProviderData()
+            yield()
+            assertEquals(6, gateway.artistSongCalls.size)
+            assertNull(gateway.artistSongCalls[5].request.cursor)
+
+            // Gen 2 Page 1 returns 2 songs -> triggers Gen 2 Page 2 ("g2-c2")
+            gateway.artistSongCalls[5].result.complete(
+                ProviderCollectionPage(listOf(song("g2-1"), song("g2-2")), nextCursor = "g2-c2")
+            )
+            yield()
+            assertEquals(7, gateway.artistSongCalls.size)
+            assertEquals("g2-c2", gateway.artistSongCalls[6].request.cursor)
+
+            // Account context changes while Gen 2 Page 2 is in-flight!
+            gateway.runtimeState.value = ExtensionRuntimeState(generation = 2, accountContextGeneration = 1)
+            coordinator.invalidateProviderLikedSongStates()
+            yield()
+            assertEquals(8, gateway.artistSongCalls.size)
+            assertNull(gateway.artistSongCalls[7].request.cursor)
+
+            // Stale Gen 2 / Account 0 Page 2 completes -> MUST be discarded!
+            gateway.artistSongCalls[6].result.complete(
+                ProviderCollectionPage(listOf(song("stale-topup")), nextCursor = "stale-c3")
+            )
+            yield()
+            assertNull(coordinator.state.value.providerArtistSongPages[keyB]?.nextCursor)
+
+            gateway.artistSongCalls[7].result.complete(
+                ProviderCollectionPage((1..10).map { song("fresh-$it") }, nextCursor = "fresh-c2")
+            )
+            yield()
+            val freshPage = coordinator.state.value.providerArtistSongPages.getValue(keyB)
+            assertEquals((1..10).map { "fresh-$it" }, freshPage.items.map { it.id })
+            assertEquals("fresh-c2", freshPage.nextCursor)
+        }
     }
 
     private fun song(id: String) = ProviderSong(ExtensionTrackRef("a", id), id, "artist")

@@ -13,7 +13,6 @@ import ink.tenqui.flowtone.data.online.ProviderAlbumRef
 import ink.tenqui.flowtone.data.online.ProviderArtist
 import ink.tenqui.flowtone.data.online.ProviderArtistRef
 import ink.tenqui.flowtone.data.online.ProviderCollectionPage
-import ink.tenqui.flowtone.data.online.ProviderCollectionPageDiagnostics
 import ink.tenqui.flowtone.data.online.ProviderCollectionPageRequest
 import ink.tenqui.flowtone.data.online.ProviderEntityIdentity
 import ink.tenqui.flowtone.data.online.ProviderPlaylist
@@ -26,7 +25,9 @@ import ink.tenqui.flowtone.data.online.ProviderSearchCategory
 import ink.tenqui.flowtone.data.online.ProviderSong
 import ink.tenqui.flowtone.data.online.coerceProviderCollectionPageLimit
 import ink.tenqui.flowtone.data.online.normalizeProviderPaginationCursor
+import ink.tenqui.flowtone.data.online.sanitizePaginationDiagnosticText
 import ink.tenqui.flowtone.data.online.sanitizedFor
+import kotlinx.coroutines.CancellationException
 import ink.tenqui.flowtone.data.online.providerSearchCategoryFromWire
 import ink.tenqui.flowtone.data.online.toWireValue
 import ink.tenqui.flowtone.data.online.ProviderSearchLanding
@@ -41,6 +42,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
+
+private const val ExtensionLogTag = "FlowtoneExtension"
 
 internal fun isValidPlaybackResourceUrl(url: String): Boolean =
     url.startsWith("https://") && runCatching {
@@ -175,22 +178,61 @@ class JavaScriptMusicProvider internal constructor(
         parseItem: (JSONObject) -> T?,
         identitySelector: (T) -> K
     ): ProviderCollectionPage<T>? {
-        if (capability !in capabilities) return null
+        if (capability !in capabilities) {
+            runCatching {
+                Log.w(
+                    ExtensionLogTag,
+                    "extension.music.collection.capability_missing extension=${runtime.extensionId} " +
+                        "method=$method capability=${capability.value}"
+                )
+            }
+            return null
+        }
         val normalizedId = request.id.trim().takeIf(String::isNotEmpty) ?: return null
         val coercedLimit = coerceProviderCollectionPageLimit(request.limit)
         val normalizedCursor = normalizeProviderPaginationCursor(request.cursor)
+        val isFirstPage = normalizedCursor == null
         val payload = JSONObject()
             .put("id", normalizedId)
             .put("limit", coercedLimit)
             .put("cursor", normalizedCursor ?: JSONObject.NULL)
-        val raw = runtime.invokeJson(method, payload)
-        return parseCollectionPage(method, raw, coercedLimit, parseItem, identitySelector)
+        val raw = try {
+            runtime.invokeJson(method, payload)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            logCollectionBridgeFailure("js_failed", method, coercedLimit, isFirstPage, error)
+            throw error
+        }
+        return try {
+            parseCollectionPage(method, raw, parseItem, identitySelector)
+        } catch (error: Throwable) {
+            logCollectionBridgeFailure("protocol_invalid", method, coercedLimit, isFirstPage, error)
+            throw error
+        }
+    }
+
+    private fun logCollectionBridgeFailure(
+        event: String,
+        method: String,
+        limit: Int,
+        isFirstPage: Boolean,
+        error: Throwable
+    ) {
+        val safeMessage = sanitizePaginationDiagnosticText(error.message)
+        runCatching {
+            Log.w(
+                ExtensionLogTag,
+                "extension.music.collection.$event extension=${runtime.extensionId} method=$method " +
+                    "limit=$limit firstPage=$isFirstPage type=${error.javaClass.simpleName} " +
+                    "message=\"$safeMessage\""
+            )
+        }
     }
 
     private fun <T, K> parseCollectionPage(
         method: String,
         raw: String,
-        requestedLimit: Int,
         parseItem: (JSONObject) -> T?,
         identitySelector: (T) -> K
     ): ProviderCollectionPage<T> {
@@ -226,23 +268,7 @@ class JavaScriptMusicProvider internal constructor(
             }
         }
         val items = parsedItems.distinctBy(identitySelector)
-        val extDiag = response.optJSONObject("diagnostics")
-        val diagnostics = ProviderCollectionPageDiagnostics(
-            requestedLimit = requestedLimit,
-            sentLimit = extDiag?.optNonNegativeInt("sentLimit"),
-            rawCount = extDiag?.optNonNegativeInt("rawCount"),
-            extensionConvertedCount = extDiag?.optNonNegativeInt("convertedCount"),
-            extensionFilterInvalidKind = extDiag?.optNonNegativeInt("filteredInvalidKind") ?: 0,
-            extensionFilterAlbumSet = extDiag?.optNonNegativeInt("filteredAlbumSet") ?: 0,
-            extensionFilterUnplayable = extDiag?.optNonNegativeInt("filteredUnplayable") ?: 0,
-            extensionFilterMissingIdOrTitle = extDiag?.optNonNegativeInt("filteredMissingIdOrTitle") ?: 0,
-            extensionFilterPageDuplicate = extDiag?.optNonNegativeInt("filteredPageDuplicate") ?: 0,
-            hostParseDroppedCount = (values.length() - parsedItems.size).coerceAtLeast(0),
-            hostParseDedupeDroppedCount = (parsedItems.size - items.size).coerceAtLeast(0),
-            hostReceivedCount = items.size
-        )
         return ProviderCollectionPage(items = items, nextCursor = nextCursor)
-            .withDiagnostics(diagnostics)
     }
 
     private fun parseAlbumList(raw: String): List<ProviderAlbum> {

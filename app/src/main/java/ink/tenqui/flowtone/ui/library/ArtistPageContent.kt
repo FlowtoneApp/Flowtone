@@ -2,6 +2,9 @@ package ink.tenqui.flowtone.ui.library
 
 import ink.tenqui.flowtone.core.model.LocalAlbum
 import ink.tenqui.flowtone.data.local.localArtistStableId
+import ink.tenqui.flowtone.data.online.DefaultArtistAlbumsPreviewCount
+import ink.tenqui.flowtone.data.online.DefaultArtistPlaylistsPreviewCount
+import ink.tenqui.flowtone.data.online.DefaultArtistSongsPreviewCount
 import ink.tenqui.flowtone.ui.components.PageTransitionPhase
 import ink.tenqui.flowtone.ui.player.parseArtistCandidates
 import ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState
@@ -91,9 +94,9 @@ internal sealed interface ArtistPaginationFooterModel {
 internal const val ArtistLoadingSkeletonCount = 7
 internal const val ArtistAlbumLoadingSkeletonCount = 4
 internal const val ArtistPlaylistLoadingSkeletonCount = 4
-internal const val ArtistSongPreviewLimit = 10
-internal const val ArtistAlbumPreviewLimit = 6
-internal const val ArtistPlaylistPreviewLimit = 6
+internal const val ArtistSongPreviewLimit = DefaultArtistSongsPreviewCount
+internal const val ArtistAlbumPreviewLimit = DefaultArtistAlbumsPreviewCount
+internal const val ArtistPlaylistPreviewLimit = DefaultArtistPlaylistsPreviewCount
 internal const val ArtistSongsPrefetchRemainingCount = 5
 internal const val ArtistGridPrefetchRemainingCount = 6
 

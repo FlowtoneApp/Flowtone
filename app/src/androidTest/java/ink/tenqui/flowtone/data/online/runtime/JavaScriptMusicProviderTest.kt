@@ -4,9 +4,19 @@ import android.content.Context
 import androidx.javascriptengine.JavaScriptSandbox
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import ink.tenqui.flowtone.data.online.DefaultArtistAlbumsPageSize
+import ink.tenqui.flowtone.data.online.DefaultArtistPlaylistsPageSize
+import ink.tenqui.flowtone.data.online.DefaultArtistSongsPageSize
+import ink.tenqui.flowtone.data.online.ExtensionRuntimeState
+import ink.tenqui.flowtone.data.online.buildCompletedExtensionRuntimeState
+import ink.tenqui.flowtone.data.online.createRegisteredMusicProvider
 import ink.tenqui.flowtone.data.online.ProviderAlbum
 import ink.tenqui.flowtone.data.online.ProviderArtist
+import ink.tenqui.flowtone.data.online.ProviderCollectionPage
 import ink.tenqui.flowtone.data.online.ProviderCollectionPageRequest
+import ink.tenqui.flowtone.data.online.ProviderEntityIdentity
+import ink.tenqui.flowtone.data.online.ProviderLikedSongs
+import ink.tenqui.flowtone.data.online.ProviderPlaylist
 import ink.tenqui.flowtone.data.online.ProviderSearchCategory
 import ink.tenqui.flowtone.data.online.ProviderSearchRequest
 import ink.tenqui.flowtone.data.online.ProviderSong
@@ -22,14 +32,26 @@ import ink.tenqui.flowtone.data.online.network.ExtensionHttpResponse
 import ink.tenqui.flowtone.data.online.network.ExtensionNetworkClient
 import ink.tenqui.flowtone.data.online.packageformat.ExtensionManifestParser
 import ink.tenqui.flowtone.data.online.packageformat.InstalledExtension
+import ink.tenqui.flowtone.viewmodel.ActiveProviderArtistDemand
+import ink.tenqui.flowtone.viewmodel.ProviderArtistWorkRequirement
+import ink.tenqui.flowtone.viewmodel.ProviderCatalogLoadState
+import ink.tenqui.flowtone.viewmodel.ProviderLibraryCatalogCoordinator
+import ink.tenqui.flowtone.viewmodel.ProviderLibraryCatalogGateway
 import java.io.File
+import java.net.URI
 import java.nio.file.Files
+import java.util.Collections
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
@@ -425,6 +447,233 @@ class JavaScriptMusicProviderTest {
         assertEquals(9876L, collectionSong.durationMs)
     }
 
+    @Test fun artistOverviewConcurrentCollectionPagesDispatchHttpOverRealAndroidIsolateAndLoadIntoCoordinator() = runBlocking {
+        val observedPaths = Collections.synchronizedList(mutableListOf<String>())
+        val network = object : ExtensionNetworkClient {
+            override suspend fun execute(request: ExtensionHttpRequest): ExtensionHttpResponse {
+                val uri = URI(request.url)
+                observedPaths += "${uri.path}?${uri.rawQuery.orEmpty()}"
+                val body = when (uri.path) {
+                    "/search/users" -> """
+                        {"collection":[{
+                          "kind":"user",
+                          "id":7,
+                          "urn":"soundcloud:users:7",
+                          "username":"seven-artist",
+                          "avatar_url":"https://example.com/avatar-7-large.jpg",
+                          "visuals":{"visuals":[{"visual_url":"https://example.com/banner-7.jpg"}]}
+                        }],"next_href":null}
+                    """.trimIndent()
+                    "/users/7/tracks" -> {
+                        if (uri.rawQuery.orEmpty().contains("offset=p2")) {
+                            """
+                                {"collection":[
+                                  ${
+                                (703..711).joinToString(",") { id ->
+                                    """{"kind":"track","id":$id,"title":"Song $id","streamable":true,"duration":180000}"""
+                                }
+                            }
+                                ],"next_href":"https://example.com/users/7/tracks?offset=p3&limit=50"}
+                            """.trimIndent()
+                        } else {
+                            """
+                                {"collection":[
+                                  {"kind":"track","id":701,"title":"Real Isolate Song","streamable":true,"duration":180000},
+                                  {"kind":"track","id":702,"title":"Blocked Song","streamable":true,"policy":"BLOCK"}
+                                ],"next_href":"https://example.com/users/7/tracks?offset=p2&limit=50"}
+                            """.trimIndent()
+                        }
+                    }
+                    "/users/7/albums" -> """
+                        {"collection":[
+                          {"kind":"album","urn":"soundcloud:albums:801","title":"Real Isolate Album","track_count":6}
+                        ],"next_href":null}
+                    """.trimIndent()
+                    "/users/7/playlists" -> """
+                        {"collection":[
+                          {"kind":"playlist","is_album":true,"id":801,"title":"Album Filtered Out","track_count":6},
+                          {"kind":"playlist","is_album":false,"id":901,"title":"Real Public Playlist","track_count":4}
+                        ],"next_href":null}
+                    """.trimIndent()
+                    else -> error("Unexpected HTTP path: ${uri.path}")
+                }
+                return ExtensionHttpResponse(
+                    200,
+                    mapOf("Content-Type" to listOf("application/json")),
+                    body.encodeToByteArray()
+                )
+            }
+        }
+
+        val capabilities = CanonicalAtomicCapabilitySet.of(
+            AtomicCapabilityId.SearchArtistPage,
+            AtomicCapabilityId.ArtistSongsList,
+            AtomicCapabilityId.ArtistAlbumsList,
+            AtomicCapabilityId.ArtistPlaylistsList
+        )
+        val provider = provider(
+            script = """
+                (() => {
+                  "use strict";
+                  const API_BASE = "https://example.com";
+                  const cachedUsers = new Map();
+
+                  function nonEmptyString(v) { return typeof v === "string" && v.trim() ? v.trim() : null; }
+                  function numericId(v, entity) {
+                    const text = nonEmptyString(v);
+                    if (!text) return null;
+                    const m = new RegExp("^soundcloud:" + entity + ":(\\d+)$").exec(text);
+                    return m ? m[1] : (/^\d+$/.test(text) ? text : null);
+                  }
+                  async function apiGet(url) {
+                    const res = await flowtone.http.request({ method: "GET", url });
+                    if (res.status < 200 || res.status >= 300) throw new Error("HTTP_" + res.status);
+                    return JSON.parse(res.body);
+                  }
+                  async function fetchArtistCollectionPage(request, endpoint, defaultLimit, mapItem) {
+                    const userNumeric = numericId(request && request.id, "users");
+                    if (!userNumeric) throw new Error("SoundCloud artist ID rejected");
+                    const limit = Number.isFinite(Number(request && request.limit)) ? Number(request.limit) : defaultLimit;
+                    const cursor = nonEmptyString(request && request.cursor);
+                    const path = "/users/" + encodeURIComponent(userNumeric) + "/" + endpoint;
+                    const url = cursor || (API_BASE + path + "?limit=" + limit + "&linked_partitioning=1");
+                    const data = await apiGet(url);
+                    const owner = cachedUsers.get(userNumeric) || { username: "Unknown" };
+                    const items = [];
+                    for (const entry of (data.collection || [])) {
+                      const mapped = mapItem(entry, owner);
+                      if (mapped) items.push(mapped);
+                    }
+                    return { items, nextCursor: nonEmptyString(data.next_href) };
+                  }
+
+                  globalThis.flowtoneExtension = Object.freeze({
+                    async searchPage(request) {
+                      const data = await apiGet(API_BASE + "/search/users?q=" + encodeURIComponent(request.keyword) + "&limit=" + request.limit);
+                      const results = (data.collection || []).map(u => {
+                        cachedUsers.set(String(u.id), u);
+                        return {
+                          id: "soundcloud:users:" + u.id,
+                          title: u.username,
+                          artist: u.username,
+                          category: "user",
+                          artworkUrl: u.avatar_url,
+                          bannerUrl: u.visuals && u.visuals.visuals[0] && u.visuals.visuals[0].visual_url
+                        };
+                      });
+                      return { results, nextCursor: null };
+                    },
+                    getArtistSongs: (req) => fetchArtistCollectionPage(req, "tracks", 50, (t, owner) => {
+                      if (t.policy === "BLOCK" || t.streamable === false) return null;
+                      return { id: "soundcloud:tracks:" + t.id, title: t.title, artist: owner.username, sourceHost: "example.com" };
+                    }),
+                    getArtistAlbums: (req) => fetchArtistCollectionPage(req, "albums", 30, (a, owner) => {
+                      const num = numericId(a.urn, "albums") || String(a.id || "");
+                      return num ? { id: "soundcloud:albums:" + num, title: a.title, artist: owner.username, songCount: a.track_count } : null;
+                    }),
+                    getArtistPlaylists: (req) => fetchArtistCollectionPage(req, "playlists", 30, (p, owner) => {
+                      if (p.is_album === true) return null;
+                      return { id: "soundcloud:playlists:" + p.id, title: p.title, creator: owner.username, songCount: p.track_count };
+                    })
+                  });
+                })();
+            """.trimIndent(),
+            capabilities = capabilities,
+            network = network
+        )
+
+        val searchPage = provider.searchPage(
+            ProviderSearchRequest("seven", ProviderSearchCategory.User, limit = 20)
+        )
+        val artist = searchPage.results.single() as ProviderArtist
+        assertEquals("soundcloud:users:7", artist.id)
+
+        val gateway = RealRuntimeTestGateway(provider)
+        val coordinator = ProviderLibraryCatalogCoordinator(this, gateway, { _, _, _ -> })
+        coordinator.setActiveProviderArtistDemand(
+            ActiveProviderArtistDemand(artist.identity, ProviderArtistWorkRequirement.All)
+        )
+
+        val settled = withTimeout(5_000L) {
+            coordinator.state.first { state ->
+                val songs = state.providerArtistSongPages[artist.identity]
+                val albums = state.providerArtistAlbumPages[artist.identity]
+                val playlists = state.providerArtistPlaylistPages[artist.identity]
+                songs?.initialLoadState == ProviderCatalogLoadState.Loaded &&
+                    !songs.isLoadingMore &&
+                    albums?.initialLoadState == ProviderCatalogLoadState.Loaded &&
+                    !albums.isLoadingMore &&
+                    playlists?.initialLoadState == ProviderCatalogLoadState.Loaded &&
+                    !playlists.isLoadingMore
+            }
+        }
+
+        assertEquals(
+            listOf("soundcloud:tracks:701") + (703..711).map { "soundcloud:tracks:$it" },
+            settled.providerArtistSongPages.getValue(artist.identity).items.map { it.id }
+        )
+        assertEquals(
+            "https://example.com/users/7/tracks?offset=p3&limit=50",
+            settled.providerArtistSongPages.getValue(artist.identity).nextCursor
+        )
+        assertEquals(listOf("soundcloud:albums:801"), settled.providerArtistAlbumPages.getValue(artist.identity).items.map { it.id })
+        assertEquals(
+            listOf("soundcloud:playlists:901"),
+            settled.providerArtistPlaylistPages.getValue(artist.identity).items.map { it.identity.remoteId }
+        )
+        assertTrue(observedPaths.contains("/users/7/tracks?limit=50&linked_partitioning=1"))
+        assertTrue(observedPaths.contains("/users/7/tracks?offset=p2&limit=50"))
+        assertTrue(observedPaths.contains("/users/7/albums?limit=30&linked_partitioning=1"))
+        assertTrue(observedPaths.contains("/users/7/playlists?limit=30&linked_partitioning=1"))
+    }
+
+    @Test fun preHttpJavaScriptErrorsPropagateAsFailedStateInsteadOfDisguisingAsEmptyCollection() = runBlocking {
+        val capabilities = CanonicalAtomicCapabilitySet.of(
+            AtomicCapabilityId.ArtistSongsList,
+            AtomicCapabilityId.ArtistAlbumsList
+        )
+        val provider = provider(
+            script = """
+                globalThis.flowtoneExtension = {
+                  async getArtistSongs(request) {
+                    if (!/^soundcloud:users:\d+$/.test(String(request && request.id || ""))) {
+                      throw new Error("SoundCloud artist ID rejected");
+                    }
+                    return { items: [], nextCursor: null };
+                  },
+                  async getArtistAlbums() {
+                    // Simulate referencing an unprovided global in Android bare V8 isolate before HTTP
+                    return nonExistentNodeOrBrowserGlobal.parse("https://example.com");
+                  }
+                };
+            """.trimIndent(),
+            capabilities = capabilities
+        )
+
+        try {
+            provider.getArtistSongs(ProviderCollectionPageRequest("soundcloud:albums:42", DefaultArtistSongsPageSize))
+            fail("Expected invalid artist ID error from real JS isolate")
+        } catch (_: Throwable) {
+            // Expected
+        }
+
+        val gateway = RealRuntimeTestGateway(provider)
+        val coordinator = ProviderLibraryCatalogCoordinator(this, gateway, { _, _, _ -> })
+        val invalidIdentity = ProviderEntityIdentity("example.music", "soundcloud:albums:42")
+        coordinator.setActiveProviderArtistDemand(
+            ActiveProviderArtistDemand(invalidIdentity, ProviderArtistWorkRequirement.All)
+        )
+
+        val settled = withTimeout(5_000L) {
+            coordinator.state.first { state ->
+                state.providerArtistSongPages[invalidIdentity]?.initialLoadState == ProviderCatalogLoadState.Failed &&
+                    state.providerArtistAlbumPages[invalidIdentity]?.initialLoadState == ProviderCatalogLoadState.Failed
+            }
+        }
+        assertFalse(settled.providerArtistSongPages.getValue(invalidIdentity).isTrulyEmpty)
+        assertFalse(settled.providerArtistAlbumPages.getValue(invalidIdentity).isTrulyEmpty)
+    }
+
     private fun request(category: ProviderSearchCategory) =
         ProviderSearchRequest(keyword = "query", category = category)
 
@@ -436,7 +685,8 @@ class JavaScriptMusicProviderTest {
 
     private suspend fun provider(
         script: String,
-        capabilities: CanonicalAtomicCapabilitySet = DefaultCapabilities
+        capabilities: CanonicalAtomicCapabilitySet = DefaultCapabilities,
+        network: ExtensionNetworkClient = unusedNetwork()
     ): JavaScriptMusicProvider {
         val directory = Files.createTempDirectory(context.cacheDir.toPath(), "js-music-provider").toFile()
         directory.resolve("main.js").writeText(script)
@@ -448,14 +698,58 @@ class JavaScriptMusicProviderTest {
                 "permissions":{"network":{"origins":["https://example.com"]}}}
             """.trimIndent()
         )
-        val runtime = JavaScriptExtensionRuntime(InstalledExtension(descriptor, directory, true), requireNotNull(host.createIsolate()), unusedNetwork(), ExtensionPrivateCache(cacheRoot))
+        val installed = InstalledExtension(descriptor, directory, true)
+        val runtime = JavaScriptExtensionRuntime(installed, requireNotNull(host.createIsolate()), network, ExtensionPrivateCache(cacheRoot))
         runtime.start()
         runtimes += runtime
-        return JavaScriptMusicProvider(
-            runtime = runtime,
-            musicSources = descriptor.manifest.musicSources.toSet(),
-            capabilities = capabilities
+        return requireNotNull(createRegisteredMusicProvider(installed, runtime))
+    }
+
+    private class RealRuntimeTestGateway(
+        private val provider: JavaScriptMusicProvider
+    ) : ProviderLibraryCatalogGateway {
+        override val runtimeState = MutableStateFlow(
+            buildCompletedExtensionRuntimeState(
+                generation = 1L,
+                accountContextGeneration = 0L,
+                installedExtensionCount = 1,
+                providers = mapOf("example.music" to provider)
+            )
         )
+        override fun providerCapabilities(extensionId: String): CanonicalAtomicCapabilitySet =
+            runtimeState.value.capabilitiesFor(extensionId) ?: CanonicalAtomicCapabilitySet.Empty
+        override fun providerCapabilitiesSnapshot(
+            extensionId: String,
+            runtime: ExtensionRuntimeState
+        ): CanonicalAtomicCapabilitySet? = runtime.capabilitiesFor(extensionId)
+        override fun isMusicProviderRuntimeAvailable(extensionId: String): Boolean =
+            runtimeState.value.isProviderAvailable(extensionId)
+        override fun isMusicProviderRuntimeAvailable(
+            extensionId: String,
+            runtime: ExtensionRuntimeState
+        ): Boolean = runtime.isProviderAvailable(extensionId)
+        override suspend fun getProviderSongs(extensionId: String, refresh: Boolean): List<ProviderSong>? =
+            provider.getSongs()
+        override suspend fun getProviderAlbums(extensionId: String, refresh: Boolean): List<ProviderAlbum>? =
+            provider.getAlbums()
+        override suspend fun getProviderArtistSongs(
+            extensionId: String,
+            request: ProviderCollectionPageRequest
+        ): ProviderCollectionPage<ProviderSong>? = provider.getArtistSongs(request)
+        override suspend fun getProviderArtistAlbums(
+            extensionId: String,
+            request: ProviderCollectionPageRequest
+        ): ProviderCollectionPage<ProviderAlbum>? = provider.getArtistAlbums(request)
+        override suspend fun getProviderArtistPlaylists(
+            extensionId: String,
+            request: ProviderCollectionPageRequest
+        ): ProviderCollectionPage<ProviderPlaylist>? = provider.getArtistPlaylists(request)
+        override suspend fun getProviderUserPlaylists(extensionId: String): List<ProviderPlaylist>? =
+            provider.getUserPlaylists()
+        override suspend fun getProviderLikedSongs(collection: ProviderLikedSongs): List<ProviderSong>? =
+            provider.getLikedSongs()
+        override suspend fun getProviderPlaylistSongs(extensionId: String, playlistId: String): List<ProviderSong>? =
+            provider.getPlaylistSongs(playlistId)
     }
 
     private fun unusedNetwork() = object : ExtensionNetworkClient {

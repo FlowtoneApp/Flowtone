@@ -18,6 +18,7 @@ import ink.tenqui.flowtone.data.online.configuration.ConfigurationValue
 import ink.tenqui.flowtone.data.online.configuration.ExtensionConfigStore
 import ink.tenqui.flowtone.data.online.configuration.extensionRuntimeConfigurationSnapshot
 import ink.tenqui.flowtone.data.online.packageformat.InstalledExtension
+import ink.tenqui.flowtone.data.online.sanitizePaginationDiagnosticText
 import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -75,12 +76,18 @@ class JavaScriptExtensionRuntime(
 
     override suspend fun invokeJson(method: String, request: JSONObject): String {
         require(MethodName.matches(method)) { "非法扩展方法" }
-        return evaluateExpression("JSON.stringify(await globalThis.flowtoneExtension.$method(${request}))")
+        return evaluateExpression(
+            expression = "JSON.stringify(await globalThis.flowtoneExtension.$method(${request}))",
+            method = method
+        )
     }
 
     override suspend fun invokeJson(method: String): String {
         require(MethodName.matches(method)) { "非法扩展方法" }
-        return evaluateExpression("JSON.stringify(await globalThis.flowtoneExtension.$method())")
+        return evaluateExpression(
+            expression = "JSON.stringify(await globalThis.flowtoneExtension.$method())",
+            method = method
+        )
     }
 
     /** 更新闭包中的配置，并等待对应的 JS 确认。 */
@@ -193,13 +200,21 @@ class JavaScriptExtensionRuntime(
     private inline fun cacheRequest(id: String, block: () -> JSONObject): JSONObject = try { block() } catch (error: Exception) { failure(id, "CACHE_ERROR", error.javaClass.simpleName) }
     private fun JSONObject.stringOrNull(name: String): String? = opt(name) as? String
 
-    private suspend fun evaluateStatements(script: String): String = evaluateWrapped("(async()=>{$script})()")
-    private suspend fun evaluateExpression(expression: String): String = evaluateWrapped("(async()=>{return ($expression);})()")
-    private suspend fun evaluateWrapped(script: String): String = withContext(Dispatchers.IO) {
+    private suspend fun evaluateStatements(script: String): String =
+        evaluateWrapped("(async()=>{$script})()", method = "bootstrap")
+    private suspend fun evaluateExpression(expression: String, method: String? = null): String =
+        evaluateWrapped("(async()=>{return ($expression);})()", method = method)
+    private suspend fun evaluateWrapped(script: String, method: String? = null): String = withContext(Dispatchers.IO) {
         try { isolate.evaluateJavaScriptAsync(script).get(EvaluationTimeoutSeconds, TimeUnit.SECONDS) }
         catch (error: Exception) {
             val cause = error.cause ?: error
-            if (cause is JavaScriptException) Log.w(LogTag, "extension.js.failed extension=$extensionId type=${cause.javaClass.simpleName}")
+            if (cause !is kotlinx.coroutines.CancellationException) {
+                val methodDetail = method?.let { " method=$it" }.orEmpty()
+                val safeMessage = sanitizePaginationDiagnosticText(cause.message)
+                runCatching {
+                    Log.w(LogTag, "extension.js.failed extension=$extensionId$methodDetail type=${cause.javaClass.simpleName} message=\"$safeMessage\"")
+                }
+            }
             throw cause
         }
     }

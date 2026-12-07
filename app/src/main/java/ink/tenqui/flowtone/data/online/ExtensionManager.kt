@@ -91,8 +91,51 @@ data class ExtensionRuntimeState(
     val isReloading: Boolean = false,
     val installedExtensionCount: Int = 0,
     val providerIds: Set<String> = emptySet(),
+    val providerCapabilities: Map<String, CanonicalAtomicCapabilitySet> = emptyMap(),
     val lastReloadErrorType: String? = null
-)
+) {
+    val isInitialized: Boolean
+        get() = generation > 0L && !isReloading
+
+    fun isProviderAvailable(extensionId: String): Boolean =
+        isInitialized && extensionId in providerIds
+
+    fun capabilitiesFor(extensionId: String): CanonicalAtomicCapabilitySet? =
+        if (!isInitialized) null else providerCapabilities[extensionId]
+}
+
+internal fun createRegisteredMusicProvider(
+    installed: InstalledExtension,
+    runtime: ink.tenqui.flowtone.data.online.runtime.JavaScriptJsonInvoker
+): JavaScriptMusicProvider? {
+    val capabilities = installed.descriptor.canonicalCapabilities
+    val requirements = ExtensionRuntimeCapabilityPolicy.registrationRequirements(capabilities)
+    if (!requirements.musicProvider) return null
+    return JavaScriptMusicProvider(
+        runtime = runtime,
+        musicSources = installed.manifest.musicSources.toSet(),
+        capabilities = capabilities
+    )
+}
+
+internal fun buildCompletedExtensionRuntimeState(
+    generation: Long,
+    accountContextGeneration: Long,
+    installedExtensionCount: Int,
+    providers: Map<String, MusicProvider>
+): ExtensionRuntimeState {
+    val snapshotCapabilities = providers.entries.associate { (extensionId, provider) ->
+        extensionId to provider.capabilities
+    }
+    return ExtensionRuntimeState(
+        generation = generation,
+        accountContextGeneration = accountContextGeneration,
+        isReloading = false,
+        installedExtensionCount = installedExtensionCount,
+        providerIds = snapshotCapabilities.keys.toSet(),
+        providerCapabilities = snapshotCapabilities
+    )
+}
 
 /** 安装、扫描、运行和卸载外部脚本扩展的应用级所有者。 */
 class ExtensionManager private constructor(context: Context) : AutoCloseable {
@@ -570,8 +613,7 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
         }
 
     internal fun providerCapabilities(extensionId: String): CanonicalAtomicCapabilitySet =
-        if (_runtimeState.value.isReloading) CanonicalAtomicCapabilitySet.Empty
-        else musicProviders[extensionId]?.capabilities ?: CanonicalAtomicCapabilitySet.Empty
+        _runtimeState.value.capabilitiesFor(extensionId) ?: CanonicalAtomicCapabilitySet.Empty
 
     internal suspend fun getProviderSongs(extensionId: String, refresh: Boolean = false): List<ProviderSong>? =
         runtimeLifecycle.execute {
@@ -662,7 +704,6 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
         capability = AtomicCapabilityId.ArtistSongsList,
         logEvent = "artist_songs",
         load = { provider, normalized -> provider.getArtistSongs(normalized) },
-        providerIdOf = ProviderSong::providerId,
         sanitize = ::providerScopedArtistSongs
     )
 
@@ -675,7 +716,6 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
         capability = AtomicCapabilityId.ArtistAlbumsList,
         logEvent = "artist_albums",
         load = { provider, normalized -> provider.getArtistAlbums(normalized) },
-        providerIdOf = ProviderAlbum::providerId,
         sanitize = ::providerScopedArtistAlbums
     )
 
@@ -688,7 +728,6 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
         capability = AtomicCapabilityId.ArtistPlaylistsList,
         logEvent = "artist_playlists",
         load = { provider, normalized -> provider.getArtistPlaylists(normalized) },
-        providerIdOf = { playlist -> playlist.identity.providerId },
         sanitize = ::providerScopedArtistPlaylists
     )
 
@@ -698,31 +737,43 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
         capability: AtomicCapabilityId,
         logEvent: String,
         load: suspend (MusicProvider, ProviderCollectionPageRequest) -> ProviderCollectionPage<T>?,
-        providerIdOf: (T) -> String,
         sanitize: (List<T>, String) -> List<T>
     ): ProviderCollectionPage<T>? = runtimeLifecycle.execute {
-        val normalizedExtensionId = extensionId.trim().takeIf(String::isNotEmpty) ?: return@execute null
-        val normalizedArtistId = request.id.trim().takeIf(String::isNotEmpty) ?: return@execute null
+        val normalizedExtensionId = extensionId.trim().takeIf(String::isNotEmpty)
+            ?: throw IllegalArgumentException("Extension ID must not be blank")
+        val normalizedArtistId = request.id.trim().takeIf(String::isNotEmpty)
+            ?: throw IllegalArgumentException("Artist ID must not be blank")
         val runtimeSnapshot = _runtimeState.value
         if (runtimeSnapshot.isReloading) return@execute null
-        val provider = musicProviders[normalizedExtensionId] ?: return@execute null
-        if (capability !in provider.capabilities) return@execute null
+        val provider = musicProviders[normalizedExtensionId]
+            ?: throw IllegalStateException("MusicProvider runtime unavailable: $normalizedExtensionId")
+        if (capability !in provider.capabilities) {
+            Log.w(
+                LogTag,
+                "extension.music.$logEvent.capability_missing extension=$normalizedExtensionId " +
+                    "capability=${capability.value}"
+            )
+            return@execute null
+        }
         val coercedLimit = coerceProviderCollectionPageLimit(request.limit)
         val normalizedRequest = ProviderCollectionPageRequest(
             id = normalizedArtistId,
             limit = coercedLimit,
             cursor = normalizeProviderPaginationCursor(request.cursor)
         )
-        val startedAtNanos = System.nanoTime()
         val loaded = try {
             load(provider, normalizedRequest)
         } catch (error: CancellationException) {
             throw error
         } catch (error: Throwable) {
-            Log.w(LogTag, "extension.music.$logEvent.failed extension=$normalizedExtensionId", error)
+            val safeMessage = sanitizePaginationDiagnosticText(error.message)
+            Log.w(
+                LogTag,
+                "extension.music.$logEvent.failed extension=$normalizedExtensionId " +
+                    "type=${error.javaClass.simpleName} message=\"$safeMessage\""
+            )
             throw error
         } ?: return@execute null
-        val elapsedMs = ((System.nanoTime() - startedAtNanos) / 1_000_000L).coerceAtLeast(0L)
         val currentRuntime = _runtimeState.value
         if (currentRuntime.isReloading ||
             currentRuntime.generation != runtimeSnapshot.generation ||
@@ -730,23 +781,10 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
         ) {
             return@execute null
         }
-        val ownershipMatchedCount = loaded.items.count { item ->
-            providerIdOf(item) == normalizedExtensionId
-        }
-        val sanitizedItems = sanitize(loaded.items, normalizedExtensionId)
-        val baseDiag = loaded.diagnostics ?: ProviderCollectionPageDiagnostics(
-            requestedLimit = coercedLimit,
-            hostReceivedCount = loaded.items.size
-        )
-        val updatedDiag = baseDiag.copy(
-            hostOwnershipDroppedCount = (loaded.items.size - ownershipMatchedCount).coerceAtLeast(0),
-            hostScopedDedupeDroppedCount = (ownershipMatchedCount - sanitizedItems.size).coerceAtLeast(0),
-            elapsedMs = elapsedMs
-        )
         ProviderCollectionPage(
-            items = sanitizedItems,
+            items = sanitize(loaded.items, normalizedExtensionId),
             nextCursor = normalizeProviderPaginationCursor(loaded.nextCursor)
-        ).withDiagnostics(updatedDiag)
+        )
     }
 
     internal suspend fun getProviderPlaylistSongs(
@@ -907,11 +945,11 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
             cachedInstalledSnapshot = snapshot
             cachedLoginPlatforms = ExtensionLoginMethodCatalog.aggregatePlatforms(snapshot)
             runtimeLifecycle.completeReload(generation)
-            _runtimeState.value = ExtensionRuntimeState(
+            _runtimeState.value = buildCompletedExtensionRuntimeState(
                 generation = generation,
                 accountContextGeneration = accountContextGeneration.get(),
                 installedExtensionCount = installed.size,
-                providerIds = musicProviders.keys.toSet()
+                providers = musicProviders
             )
             Log.i(
                 LogTag,
@@ -1004,12 +1042,8 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
                 if (requirements.artistMetadata) {
                     artistMetadataRegistry.install(JavaScriptArtistMetadataExtension(runtime))
                 }
-                if (requirements.musicProvider) {
-                    musicProviders[installed.manifest.id] = JavaScriptMusicProvider(
-                        runtime = runtime,
-                        musicSources = installed.manifest.musicSources.toSet(),
-                        capabilities = capabilities
-                    )
+                createRegisteredMusicProvider(installed, runtime)?.let { provider ->
+                    musicProviders[installed.manifest.id] = provider
                 }
             }
             .onFailure { error ->
@@ -1101,7 +1135,7 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
 
     /** Runtime provider 引用只能在所属扩展仍运行时复用。 */
     internal fun isMusicProviderRuntimeAvailable(extensionId: String): Boolean =
-        !_runtimeState.value.isReloading && musicProviders.containsKey(extensionId)
+        _runtimeState.value.isProviderAvailable(extensionId)
 
     private suspend fun <T> providerCall(block: suspend () -> T): Result<T> = try {
         Result.success(block())
