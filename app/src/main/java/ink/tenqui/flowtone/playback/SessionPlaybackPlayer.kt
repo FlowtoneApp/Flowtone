@@ -52,6 +52,7 @@ internal class SessionPlaybackPlayer(
     private var resolvedQueueId: String? = null
     private var currentArtworkData: ByteArray? = null
     private val preloadedMediaItems = mutableMapOf<String, PreloadedOnlineItem>()
+    private var activePreloadTargetIds: List<String> = emptyList()
 
     val currentLogicalItem: PlaybackQueueItem?
         get() = queue.currentItem
@@ -73,6 +74,17 @@ internal class SessionPlaybackPlayer(
             desiredPlayWhenReady = true
             activateCurrentTarget("add-provider-next")
         }
+        return true
+    }
+
+    fun appendLogicalItemsForSession(
+        expectedSessionId: Long,
+        items: List<PlaybackQueueItem>
+    ): Boolean {
+        val addedCount = queue.appendForSession(expectedSessionId, items)
+        if (addedCount <= 0) return false
+        invalidateState()
+        schedulePreload()
         return true
     }
 
@@ -202,9 +214,11 @@ internal class SessionPlaybackPlayer(
             ?: return Futures.immediateFailedFuture<Void>(
                 IllegalArgumentException("MediaSession queue contains an unknown item format")
             )
+        val queueSessionId = PlaybackQueueMediaItemCodec.decodeQueueSessionId(mediaItems.firstOrNull())
         queue.replace(
             items = logicalItems,
-            selectedIndex = startIndex.coerceIn(0, logicalItems.lastIndex.coerceAtLeast(0))
+            selectedIndex = startIndex.coerceIn(0, logicalItems.lastIndex.coerceAtLeast(0)),
+            queueSessionId = queueSessionId
         )
         pendingSeek = null
         desiredPlayWhenReady = false
@@ -522,15 +536,27 @@ internal class SessionPlaybackPlayer(
     }
 
     private fun schedulePreload() {
-        preloadJob?.cancel()
-        val start = queue.currentIndex + 1
-        val targets = queue.playbackItems
-            .drop(start.coerceAtLeast(0))
-            .filter(PlaybackQueueItem::isOnline)
-            .take(appPreferences.getOnlinePlaybackPreloadCount().coerceAtLeast(0))
-        val validIds = targets.mapTo(mutableSetOf(), PlaybackQueueItem::queueId)
+        val targets = selectOnlinePreloadTargets(
+            playbackItems = queue.playbackItems,
+            currentIndex = queue.currentIndex,
+            preloadCount = appPreferences.getOnlinePlaybackPreloadCount()
+        )
+        val targetIds = targets.map(PlaybackQueueItem::queueId)
+        val validIds = targetIds.toHashSet()
         preloadedMediaItems.keys.retainAll(validIds)
-        if (targets.isEmpty()) return
+        if (targets.isEmpty()) {
+            preloadJob?.cancel()
+            preloadJob = null
+            activePreloadTargetIds = emptyList()
+            return
+        }
+        if (targetIds == activePreloadTargetIds &&
+            (preloadJob?.isActive == true || targetIds.all { it in preloadedMediaItems })
+        ) {
+            return
+        }
+        preloadJob?.cancel()
+        activePreloadTargetIds = targetIds
         preloadJob = scope.launch {
             extensionManager.initialize()
             for (target in targets) {
@@ -562,6 +588,7 @@ internal class SessionPlaybackPlayer(
         resolveJob = null
         artworkJob = null
         preloadJob = null
+        activePreloadTargetIds = emptyList()
         preloadedMediaItems.clear()
         resolving = false
         resolvingQueueId = null
@@ -650,3 +677,24 @@ internal fun sessionAvailableCommands(
         }
     }
     .build()
+
+/** 仅扫描紧邻当前播放项后的有限预加载窗口，避免为完整队列扫描或提前解析全部音频资源。 */
+internal fun selectOnlinePreloadTargets(
+    playbackItems: List<PlaybackQueueItem>,
+    currentIndex: Int,
+    preloadCount: Int
+): List<PlaybackQueueItem> {
+    val count = preloadCount.coerceAtLeast(0)
+    if (count == 0) return emptyList()
+    val start = (currentIndex + 1).coerceAtLeast(0)
+    if (start >= playbackItems.size) return emptyList()
+    val targets = ArrayList<PlaybackQueueItem>(count)
+    for (index in start until playbackItems.size) {
+        val item = playbackItems[index]
+        if (item.isOnline) {
+            targets += item
+            if (targets.size >= count) break
+        }
+    }
+    return targets
+}

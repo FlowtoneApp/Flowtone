@@ -436,7 +436,7 @@ private fun currentSongTargetScrollOffset(viewportHeightPx: Int): Int {
     return -(viewportHeightPx * CurrentSongViewportFraction).toInt()
 }
 
-private fun buildQueueDisplayCache(
+internal fun buildQueueDisplayCache(
     playbackQueue: List<PlaybackQueueItem>,
     sourceQueue: List<PlaybackQueueItem>
 ): QueueDisplayCache {
@@ -526,11 +526,11 @@ private data class QueueDisplaySnapshot(
     val listState: LazyListState
 )
 
-private data class QueueDisplayCache(
+internal data class QueueDisplayCache(
     val playbackOrderQueue: List<PlaybackQueueItem>,
     val listOrderQueue: List<PlaybackQueueItem>,
-    val playbackOrderIndexLookup: QueueIndexLookup,
-    val listOrderIndexLookup: QueueIndexLookup
+    internal val playbackOrderIndexLookup: QueueIndexLookup,
+    internal val listOrderIndexLookup: QueueIndexLookup
 ) {
     fun queueFor(displayOrder: QueueDisplayOrder): List<PlaybackQueueItem> {
         return when (displayOrder) {
@@ -539,7 +539,7 @@ private data class QueueDisplayCache(
         }
     }
 
-    fun indexOf(
+    internal fun indexOf(
         displayOrder: QueueDisplayOrder,
         currentSongKey: QueueSongKey?,
         currentQueueIndex: Int
@@ -568,16 +568,16 @@ private data class QueueDisplayCache(
     }
 }
 
-private data class QueueIndexLookup(
+internal data class QueueIndexLookup(
     val indicesById: Map<Long, Int>,
     val indicesByUri: Map<String, Int>
 ) {
-    fun indexOf(songKey: QueueSongKey): Int? {
+    internal fun indexOf(songKey: QueueSongKey): Int? {
         return indicesById[songKey.id] ?: indicesByUri[songKey.uri]
     }
 }
 
-private data class QueueSongKey(
+internal data class QueueSongKey(
     val id: Long,
     val uri: String
 )

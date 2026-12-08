@@ -42,8 +42,13 @@ object PlaybackQueueMediaItemCodec {
     private const val EXTRA_SOURCE_KEY = "flowtone.logical.context_key"
     private const val EXTRA_SOURCE_ID = "flowtone.logical.context_id"
     private const val EXTRA_SOURCE_NAME = "flowtone.logical.context_name"
+    private const val EXTRA_QUEUE_SESSION_ID = "flowtone.logical.queue_session_id"
 
-    fun encode(item: PlaybackQueueItem, artworkData: ByteArray? = null): MediaItem {
+    fun encode(
+        item: PlaybackQueueItem,
+        artworkData: ByteArray? = null,
+        queueSessionId: Long = 0L
+    ): MediaItem {
         val song = item.presentation
         val extras = Bundle().apply {
             putInt(EXTRA_VERSION, VERSION)
@@ -64,6 +69,9 @@ object PlaybackQueueMediaItemCodec {
             putString(EXTRA_SOURCE_KEY, item.source.key)
             item.source.sourceId?.let { putString(EXTRA_SOURCE_ID, it) }
             putString(EXTRA_SOURCE_NAME, item.source.displayName)
+            if (queueSessionId > 0L) {
+                putLong(EXTRA_QUEUE_SESSION_ID, queueSessionId)
+            }
         }
         val metadata = MediaMetadata.Builder()
             .setTitle(song.title)
@@ -131,6 +139,12 @@ object PlaybackQueueMediaItemCodec {
 
     fun isLogicalQueue(mediaItems: List<MediaItem>): Boolean =
         mediaItems.isNotEmpty() && mediaItems.all(::isLogicalQueueItem)
+
+    fun decodeQueueSessionId(mediaItem: MediaItem?): Long {
+        val extras = mediaItem?.mediaMetadata?.extras ?: return 0L
+        if (extras.getInt(EXTRA_VERSION, 0) != VERSION) return 0L
+        return extras.getLong(EXTRA_QUEUE_SESSION_ID, 0L).coerceAtLeast(0L)
+    }
 
     private fun Bundle.putPersistentTrack(track: PersistentTrack?) {
         when (track) {

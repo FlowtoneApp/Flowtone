@@ -1,37 +1,40 @@
 package ink.tenqui.flowtone.viewmodel
 
-import ink.tenqui.flowtone.data.local.PlaybackSettingsStore
-import ink.tenqui.flowtone.data.online.ProviderSong
-import ink.tenqui.flowtone.data.online.toPresentationSong
-import ink.tenqui.flowtone.core.model.Song
 import ink.tenqui.flowtone.core.model.PersistentTrack
+import ink.tenqui.flowtone.core.model.Song
+import ink.tenqui.flowtone.core.model.SourceType
 import ink.tenqui.flowtone.core.model.toPersistentTrack
 import ink.tenqui.flowtone.core.model.toPresentationSong
-import ink.tenqui.flowtone.playback.PlaybackSource
-import ink.tenqui.flowtone.playback.PlaybackController
+import ink.tenqui.flowtone.data.online.ProviderSong
+import ink.tenqui.flowtone.data.online.toPresentationSong
 import ink.tenqui.flowtone.playback.PlaybackOrderMode
 import ink.tenqui.flowtone.playback.PlaybackQueueItem
+import ink.tenqui.flowtone.playback.PlaybackSessionController
+import ink.tenqui.flowtone.playback.PlaybackSource
 import ink.tenqui.flowtone.playback.toPlaybackSource
 import ink.tenqui.flowtone.playback.toSongOrNull
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.collect
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.CoroutineScope
 
 /** 应用侧播放意图和队列展示映射；确认的播放事实始终来自 PlaybackController。 */
 internal class MusicPlaybackSession(
     private val scope: CoroutineScope,
-    private val playbackController: PlaybackController,
-    private val playbackSettingsStore: PlaybackSettingsStore,
+    private val playbackController: PlaybackSessionController,
+    private val persistPlaybackOrderMode: (PlaybackOrderMode) -> Unit,
     private val localSongs: () -> List<Song>,
-    private val onQueueChanged: () -> Unit
+    private val onQueueChanged: () -> Unit,
+    private val presentProviderSong: (ProviderSong) -> Song = ProviderSong::toPresentationSong,
+    private val presentPersistentTrack: (PersistentTrack) -> Song? = {
+        it.toPresentationSong(emptyList())
+    }
 ) {
     private val playbackState = playbackController.playbackState
     private val _queueState = MutableStateFlow(PlaybackQueuePresentation())
@@ -40,10 +43,19 @@ internal class MusicPlaybackSession(
     private var playbackQueue: List<Song> = emptyList()
     private var sourceTrackQueue: List<QueueTrackEntry> = emptyList()
     private var playbackTrackQueue: List<QueueTrackEntry> = emptyList()
-    private var onlineQueueSongs: Map<String, ProviderSong> = emptyMap()
     private var currentQueueIndex = -1
     private var currentPlaybackSource: PlaybackSource = PlaybackSource.Unknown
     private var playbackOrderModeJob: Job? = null
+
+    private var queueSessionSequence = 0L
+    private var activeQueueSessionId = 0L
+    private var activeQueueManuallyEdited = false
+    private val activeQueueIdentities = HashSet<String>()
+    private var nextLogicalSourceIndex = 0
+    private val hydratedRuntimeSongs = HashMap<String, ProviderSong>()
+
+    val currentQueueSessionId: Long
+        get() = activeQueueSessionId
 
     fun start() {
         observeControllerConnection()
@@ -74,13 +86,55 @@ internal class MusicPlaybackSession(
 
     fun applyHydratedMetadata(hydratedByIdentity: Map<String, ProviderSong>) {
         if (hydratedByIdentity.isEmpty()) return
+        var anyUpdated = false
+        for ((identity, song) in hydratedByIdentity) {
+            val previous = hydratedRuntimeSongs[identity]
+            if (previous != song) {
+                val matchedWithoutSameRuntime = sourceTrackQueue.any { entry ->
+                    entry.stableIdentity == identity && entry.runtimeProviderSong != song
+                }
+                if (matchedWithoutSameRuntime) {
+                    hydratedRuntimeSongs[identity] = song
+                    anyUpdated = true
+                }
+            }
+        }
+        if (!anyUpdated) return
         sourceTrackQueue = sourceTrackQueue.map { entry ->
-            hydratedByIdentity[entry.stableIdentity]?.let { entry.copy(runtimeProviderSong = it) } ?: entry
+            hydratedRuntimeSongs[entry.stableIdentity]?.let { entry.copy(runtimeProviderSong = it) } ?: entry
         }
         playbackTrackQueue = playbackTrackQueue.map { entry ->
-            hydratedByIdentity[entry.stableIdentity]?.let { entry.copy(runtimeProviderSong = it) } ?: entry
+            hydratedRuntimeSongs[entry.stableIdentity]?.let { entry.copy(runtimeProviderSong = it) } ?: entry
         }
         publishPlaybackQueue()
+    }
+
+    fun isQueueSessionActive(expectedQueueSessionId: Long): Boolean =
+        expectedQueueSessionId > 0L &&
+            expectedQueueSessionId == activeQueueSessionId &&
+            !activeQueueManuallyEdited &&
+            sourceTrackQueue.isNotEmpty() &&
+            playbackController.isQueueSessionActive(expectedQueueSessionId)
+
+    fun markActiveQueueManuallyEdited() {
+        activeQueueManuallyEdited = true
+    }
+
+    fun clearQueue() {
+        activeQueueSessionId = 0L
+        activeQueueManuallyEdited = false
+        activeQueueIdentities.clear()
+        nextLogicalSourceIndex = 0
+        hydratedRuntimeSongs.clear()
+        playbackController.clearPlayback()
+        sourceQueue = emptyList()
+        sourceTrackQueue = emptyList()
+        playbackQueue = emptyList()
+        playbackTrackQueue = emptyList()
+        currentQueueIndex = -1
+        currentPlaybackSource = PlaybackSource.Unknown
+        publishPlaybackQueue()
+        onQueueChanged()
     }
 
     private fun beginPlaybackRequest() {
@@ -92,8 +146,25 @@ internal class MusicPlaybackSession(
         currentSong: Song?
     ) {
         playbackQueue = buildPlaybackQueueForMode(sourceQueue, mode, currentSong)
+        val entriesById = HashMap<Long, QueueTrackEntry>(sourceTrackQueue.size)
+        val entriesByUri = HashMap<String, QueueTrackEntry>(sourceTrackQueue.size)
+        for (entry in sourceTrackQueue) {
+            val song = entry.presentation
+            val uriKey = song.uri.toString()
+            if (!entriesByUri.containsKey(uriKey)) {
+                entriesByUri[uriKey] = entry
+            }
+            if (!entriesById.containsKey(song.id)) {
+                entriesById[song.id] = entry
+            }
+        }
         playbackTrackQueue = playbackQueue.mapNotNull { queuedSong ->
-            sourceTrackQueue.firstOrNull { isSameSong(it.presentation, queuedSong) }
+            val uriKey = queuedSong.uri.toString()
+            if (queuedSong.sourceType == SourceType.Online) {
+                entriesByUri[uriKey] ?: entriesById[queuedSong.id]
+            } else {
+                entriesById[queuedSong.id] ?: entriesByUri[uriKey]
+            }
         }
         currentQueueIndex = findSongIndex(playbackQueue, currentSong)
     }
@@ -128,35 +199,6 @@ internal class MusicPlaybackSession(
         }
     }
 
-    private fun buildPlaybackOrderIndices(
-        orderedQueue: List<Song>,
-        sourceQueue: List<Song>
-    ): IntArray? {
-        if (orderedQueue.size != sourceQueue.size) {
-            return null
-        }
-
-        val indicesBySongId = sourceQueue
-            .withIndex()
-            .groupBy(
-                keySelector = { it.value.id },
-                valueTransform = { it.index }
-            )
-            .mapValues { (_, indices) -> indices.toMutableList() }
-            .toMutableMap()
-        val orderedIndices = IntArray(orderedQueue.size)
-
-        orderedQueue.forEachIndexed { orderIndex, song ->
-            val availableIndices = indicesBySongId[song.id] ?: return null
-            if (availableIndices.isEmpty()) {
-                return null
-            }
-            orderedIndices[orderIndex] = availableIndices.removeAt(0)
-        }
-
-        return orderedIndices
-    }
-
     private fun findSong(queue: List<Song>, song: Song): Song? {
         return queue.firstOrNull { isSameSong(it, song) }
     }
@@ -167,27 +209,30 @@ internal class MusicPlaybackSession(
     }
 
     private fun isSameSong(first: Song, second: Song): Boolean {
-        return first.id == second.id || first.uri == second.uri
+        if (first.sourceType != second.sourceType) return false
+        val firstUri = first.uri.toString()
+        val secondUri = second.uri.toString()
+        if (first.sourceType == SourceType.Online) {
+            if (firstUri.isNotEmpty() && secondUri.isNotEmpty()) {
+                return firstUri == secondUri
+            }
+        }
+        return first.id == second.id || firstUri == secondUri
     }
 
-    fun handleLocalSongsDeleted(deletedSongs: List<Song>) {
+    fun handleLocalSongsDeleted(deletedSongs: List<Song>): Boolean {
         if (deletedSongs.isEmpty()) {
-            return
+            return false
         }
         val currentSong = playbackState.value.currentSong
         if (currentSong != null && deletedSongs.any { deletedSong ->
                 isSameSong(deletedSong, currentSong)
             }
         ) {
-            playbackController.clearPlayback()
-            sourceQueue = emptyList()
-            sourceTrackQueue = emptyList()
-            playbackQueue = emptyList()
-            playbackTrackQueue = emptyList()
-            currentQueueIndex = -1
-            currentPlaybackSource = PlaybackSource.Unknown
-            publishPlaybackQueue()
+            clearQueue()
+            return true
         }
+        return false
     }
 
     fun playSong(
@@ -195,7 +240,7 @@ internal class MusicPlaybackSession(
         source: PlaybackSource = PlaybackSource.LocalLibrary
     ) {
         val queue = localSongs()
-        val songIndex = queue.indexOfFirst { it.id == song.id || it.uri == song.uri }
+        val songIndex = queue.indexOfFirst { isSameSong(it, song) }
         if (songIndex == -1) {
             sourceQueue = listOf(song)
             sourceTrackQueue = listOf(QueueTrackEntry(song.toPersistentTrack(), song))
@@ -239,31 +284,83 @@ internal class MusicPlaybackSession(
         queue: List<ProviderSong>,
         startIndex: Int,
         source: PlaybackSource
-    ) {
-        val selected = queue.getOrNull(startIndex) ?: return
-        val displayQueue = queue.map(ProviderSong::toPresentationSong)
-        val selectedDisplaySong = selected.toPresentationSong()
+    ): Long? {
+        val selected = queue.getOrNull(startIndex) ?: return null
+        val displayQueue = queue.map(presentProviderSong)
+        val selectedDisplaySong = displayQueue[startIndex]
         sourceQueue = displayQueue
         sourceTrackQueue = queue.zip(displayQueue) { providerSong, presentation ->
             QueueTrackEntry(providerSong.toPersistentTrack(), presentation, providerSong)
-        }
-        onlineQueueSongs = queue.associateBy { providerSong ->
-            providerSong.toPresentationSong().uri.toString()
         }
         rebuildPlaybackQueueForMode(
             mode = playbackState.value.playbackOrderMode,
             currentSong = selectedDisplaySong
         )
         val selectedIndex = findSongIndex(playbackQueue, selectedDisplaySong)
-        if (selectedIndex == -1) return
-        playSongAt(index = selectedIndex, source = source)
+        if (selectedIndex == -1) return null
+        return playSongAt(index = selectedIndex, source = source)
+    }
+
+    fun appendProviderSongsToActiveQueue(
+        expectedQueueSessionId: Long,
+        incomingSongs: List<ProviderSong>,
+        source: PlaybackSource,
+        onSessionRejected: () -> Unit = {}
+    ): IncrementalQueueAppendResult {
+        if (!isQueueSessionActive(expectedQueueSessionId)) {
+            return IncrementalQueueAppendResult(
+                accepted = false,
+                addedCount = 0,
+                totalLogicalCount = sourceTrackQueue.size
+            )
+        }
+        if (incomingSongs.isEmpty()) {
+            return IncrementalQueueAppendResult(
+                accepted = true,
+                addedCount = 0,
+                totalLogicalCount = nextLogicalSourceIndex
+            )
+        }
+        val deltaLogicalItems = ArrayList<PlaybackQueueItem>(incomingSongs.size)
+        for (providerSong in incomingSongs) {
+            val presentation = presentProviderSong(providerSong)
+            val entry = QueueTrackEntry(providerSong.toPersistentTrack(), presentation, providerSong)
+            if (!activeQueueIdentities.add(entry.stableIdentity)) {
+                continue
+            }
+            val sourceIndex = nextLogicalSourceIndex++
+            deltaLogicalItems += entry.toPlaybackQueueItem(source, sourceIndex)
+        }
+        if (deltaLogicalItems.isEmpty()) {
+            return IncrementalQueueAppendResult(
+                accepted = true,
+                addedCount = 0,
+                totalLogicalCount = nextLogicalSourceIndex
+            )
+        }
+        val predictedTotalCount = nextLogicalSourceIndex
+        playbackController.appendLogicalQueueItems(
+            expectedQueueSessionId = expectedQueueSessionId,
+            items = deltaLogicalItems,
+            onResult = { accepted ->
+                if (!accepted && activeQueueSessionId == expectedQueueSessionId) {
+                    activeQueueManuallyEdited = true
+                    onSessionRejected()
+                }
+            }
+        )
+        return IncrementalQueueAppendResult(
+            accepted = true,
+            addedCount = deltaLogicalItems.size,
+            totalLogicalCount = predictedTotalCount
+        )
     }
 
     fun playQueueSong(song: Song) {
         val playbackIndex = findSongIndex(playbackQueue, song)
         if (playbackIndex != -1) {
             if (!playbackController.playAt(playbackIndex, playWhenReady = true)) {
-                playSongAt(playbackIndex, source = currentPlaybackSource)
+                playSongAt(playbackIndex, source = currentPlaybackSource, preserveQueueSession = true)
             }
         }
     }
@@ -275,6 +372,7 @@ internal class MusicPlaybackSession(
             playSongQueue(songs, 0, PlaybackSource.Unknown)
             return true
         }
+        markActiveQueueManuallyEdited()
         syncCurrentQueueIndex()
         val insertionIndex = (currentQueueIndex + 1).coerceIn(0, playbackQueue.size)
         if (!playbackController.addSongsNext(songs, currentPlaybackSource)) return false
@@ -293,8 +391,9 @@ internal class MusicPlaybackSession(
 
     fun addProviderSongsToNext(songs: List<ProviderSong>, onResult: (Boolean) -> Unit) {
         if (songs.isEmpty()) { onResult(false); return }
+        markActiveQueueManuallyEdited()
         val items = songs.mapIndexed { index, song ->
-            PlaybackQueueItem.provider(song, song.toPresentationSong(), PlaybackSource.Unknown, index)
+            PlaybackQueueItem.provider(song, presentProviderSong(song), PlaybackSource.Unknown, index)
                 .copy(queueId = java.util.UUID.randomUUID().toString())
         }
         playbackController.addProviderItemsNext(items, onResult)
@@ -306,6 +405,7 @@ internal class MusicPlaybackSession(
             playSongQueue(songs, 0, PlaybackSource.Unknown)
             return true
         }
+        markActiveQueueManuallyEdited()
         if (!playbackController.appendSongsToQueue(songs, currentPlaybackSource)) return false
         playbackQueue = playbackQueue + songs
         playbackTrackQueue = playbackTrackQueue + songs.map {
@@ -320,15 +420,16 @@ internal class MusicPlaybackSession(
 
     private fun playSongAt(
         index: Int,
-        source: PlaybackSource = currentPlaybackSource
-    ) {
+        source: PlaybackSource = currentPlaybackSource,
+        preserveQueueSession: Boolean = false
+    ): Long? {
         if (playbackQueue.isEmpty() || index !in playbackQueue.indices) {
             currentQueueIndex = -1
             publishPlaybackQueue()
-            return
+            return null
         }
 
-        val selectedEntry = playbackTrackQueue.getOrNull(index) ?: return
+        val selectedEntry = playbackTrackQueue.getOrNull(index) ?: return null
         beginPlaybackRequest()
         currentQueueIndex = index
         currentPlaybackSource = source
@@ -338,10 +439,31 @@ internal class MusicPlaybackSession(
         val selectedSourceIndex = sourceTrackQueue.indexOfFirst { entry ->
             entry.stableIdentity == selectedEntry.stableIdentity
         }
-        if (selectedSourceIndex == -1) return
-        playbackController.playLogicalQueue(logicalItems, selectedSourceIndex, playWhenReady = true)
+        if (selectedSourceIndex == -1) return null
+
+        val sessionId = if (preserveQueueSession && activeQueueSessionId > 0L && !activeQueueManuallyEdited) {
+            activeQueueSessionId
+        } else {
+            ++queueSessionSequence
+        }
+        activeQueueSessionId = sessionId
+        activeQueueManuallyEdited = false
+        hydratedRuntimeSongs.clear()
+        activeQueueIdentities.clear()
+        for (entry in sourceTrackQueue) {
+            activeQueueIdentities += entry.stableIdentity
+        }
+        nextLogicalSourceIndex = logicalItems.size
+
+        playbackController.playLogicalQueue(
+            items = logicalItems,
+            startIndex = selectedSourceIndex,
+            playWhenReady = true,
+            queueSessionId = sessionId
+        )
         publishPlaybackQueue()
         onQueueChanged()
+        return sessionId
     }
 
     private fun syncCurrentQueueIndex() {
@@ -447,23 +569,19 @@ internal class MusicPlaybackSession(
     fun reconcileCurrentSongWithLibrary() {
         val scannedSongs = localSongs()
         val currentSong = playbackState.value.currentSong ?: return
-        val officialSong = scannedSongs.firstOrNull {
-            it.id == currentSong.id || it.uri == currentSong.uri
-        } ?: return
+        val officialSong = scannedSongs.firstOrNull { isSameSong(it, currentSong) } ?: return
 
         sourceQueue = sourceQueue.map { queuedSong ->
-            scannedSongs.firstOrNull { it.id == queuedSong.id || it.uri == queuedSong.uri }
+            scannedSongs.firstOrNull { isSameSong(it, queuedSong) }
                 ?: queuedSong
         }.ifEmpty {
             scannedSongs
         }
         playbackQueue = playbackQueue.map { queuedSong ->
-            scannedSongs.firstOrNull { it.id == queuedSong.id || it.uri == queuedSong.uri }
+            scannedSongs.firstOrNull { isSameSong(it, queuedSong) }
                 ?: queuedSong
         }
-        currentQueueIndex = playbackQueue.indexOfFirst {
-            it.id == officialSong.id || it.uri == officialSong.uri
-        }
+        currentQueueIndex = playbackQueue.indexOfFirst { isSameSong(it, officialSong) }
         playbackController.updateFromSnapshot(
             currentSong = officialSong,
             isPlaying = playbackState.value.isPlaying,
@@ -480,24 +598,41 @@ internal class MusicPlaybackSession(
     }
 
     private fun publishPlaybackQueue() {
-        val hydratedByIdentity = (sourceTrackQueue + playbackTrackQueue)
-            .mapNotNull { entry -> entry.runtimeProviderSong?.let { entry.stableIdentity to it } }
-            .toMap()
         val controllerState = playbackState.value
         val sourceItems = controllerState.sourceQueue.takeIf { it.isNotEmpty() }
-            ?.map { item ->
-                hydratedByIdentity[item.stableIdentity]
-                    ?.let { item.copy(runtimeProviderSong = it) }
-                    ?: item
+            ?.let { items ->
+                if (hydratedRuntimeSongs.isEmpty()) {
+                    items
+                } else {
+                    items.map { item ->
+                        if (item.runtimeProviderSong != null) {
+                            item
+                        } else {
+                            hydratedRuntimeSongs[item.stableIdentity]
+                                ?.let { item.copy(runtimeProviderSong = it) }
+                                ?: item
+                        }
+                    }
+                }
             }
             ?: sourceTrackQueue.mapIndexed { index, entry ->
                 entry.toPlaybackQueueItem(currentPlaybackSource, index)
             }
         val playbackItems = controllerState.playbackQueue.takeIf { it.isNotEmpty() }
-            ?.map { item ->
-                hydratedByIdentity[item.stableIdentity]
-                    ?.let { item.copy(runtimeProviderSong = it) }
-                    ?: item
+            ?.let { items ->
+                if (hydratedRuntimeSongs.isEmpty()) {
+                    items
+                } else {
+                    items.map { item ->
+                        if (item.runtimeProviderSong != null) {
+                            item
+                        } else {
+                            hydratedRuntimeSongs[item.stableIdentity]
+                                ?.let { item.copy(runtimeProviderSong = it) }
+                                ?: item
+                        }
+                    }
+                }
             }
             ?: playbackTrackQueue.mapIndexed { index, entry ->
                 entry.toPlaybackQueueItem(currentPlaybackSource, index)
@@ -531,9 +666,6 @@ internal class MusicPlaybackSession(
                     sourceQueue = sourceTrackQueue.map(QueueTrackEntry::presentation)
                     playbackQueue = playbackTrackQueue.map(QueueTrackEntry::presentation)
                     currentQueueIndex = snapshot.currentIndex
-                    onlineQueueSongs = sourceTrackQueue.mapNotNull { entry ->
-                        entry.runtimeProviderSong?.let { entry.presentation.uri.toString() to it }
-                    }.toMap()
                     publishPlaybackQueue()
                     onQueueChanged()
                 }
@@ -579,7 +711,7 @@ internal class MusicPlaybackSession(
             ?.let { QueueTrackEntry(track, it) }
         is PersistentTrack.Online -> QueueTrackEntry(
             track,
-            requireNotNull(track.toPresentationSong(emptyList()))
+            requireNotNull(presentPersistentTrack(track))
         )
     }
 
@@ -611,12 +743,12 @@ internal class MusicPlaybackSession(
         }
     }
 
-    private suspend fun applyPlaybackOrderMode(mode: PlaybackOrderMode) {
+    private fun applyPlaybackOrderMode(mode: PlaybackOrderMode) {
         if (mode == playbackState.value.playbackOrderMode) {
             return
         }
         playbackController.setPlaybackOrderMode(mode)
-        playbackSettingsStore.setPlaybackOrderMode(mode)
+        persistPlaybackOrderMode(mode)
     }
 
     fun seekTo(positionMs: Long) {
@@ -658,7 +790,7 @@ internal class MusicPlaybackSession(
             return
         }
 
-        playSongAt(index = previousIndex)
+        playSongAt(index = previousIndex, preserveQueueSession = true)
     }
 
     private fun playNext(playWhenReady: Boolean) {
@@ -676,13 +808,19 @@ internal class MusicPlaybackSession(
             return
         }
 
-        playSongAt(index = nextIndex)
+        playSongAt(index = nextIndex, preserveQueueSession = true)
     }
 
     fun close() {
         playbackOrderModeJob?.cancel()
     }
 }
+
+internal data class IncrementalQueueAppendResult(
+    val accepted: Boolean,
+    val addedCount: Int,
+    val totalLogicalCount: Int
+)
 
 internal data class QueueTrackEntry(
     val persistentTrack: PersistentTrack?,

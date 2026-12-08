@@ -621,6 +621,7 @@ fun FlowtoneApp(
             onRefreshProviderLikedSongs = musicViewModel::refreshProviderLikedSongs,
             onRefreshLibrary = musicViewModel::refreshLibrary,
             onProviderSongQueueClick = musicViewModel::playProviderSongQueue,
+            onProviderArtistSongClick = musicViewModel::playProviderArtistSong,
             onPlaylistSongClick = { songs, startIndex, source ->
                 musicViewModel.playSongQueue(songs, startIndex, source)
             },

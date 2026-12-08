@@ -733,6 +733,7 @@ internal fun FlowtoneScaffoldContent(
                     onPlaylistSongClick = callbacks.onPlaylistSongClick,
                     onPersistentTrackQueueClick = callbacks.onPersistentTrackQueueClick,
                     onProviderSongQueueClick = callbacks.onProviderSongQueueClick,
+                    onProviderArtistSongClick = callbacks.onProviderArtistSongClick,
                     onOpenAlbum = callbacks.onOpenAlbum,
                     onOpenProviderAlbum = callbacks.onOpenProviderAlbum,
                     onOpenProviderPlaylist = callbacks.onOpenProviderPlaylist,

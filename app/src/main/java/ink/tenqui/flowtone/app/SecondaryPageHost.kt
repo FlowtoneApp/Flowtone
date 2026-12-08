@@ -191,6 +191,7 @@ internal fun SecondaryPageHost(
     onPlaylistSongClick: (List<Song>, Int, PlaybackSource) -> Unit,
     onPersistentTrackQueueClick: (List<PersistentTrack>, Int, PlaybackSource) -> Unit,
     onProviderSongQueueClick: (List<ProviderSong>, Int, PlaybackSource) -> Unit,
+    onProviderArtistSongClick: (String, String, String, ProviderSong) -> Unit,
     onOpenAlbum: (Long) -> Unit,
     onOpenProviderAlbum: (ProviderAlbum) -> Unit,
     onOpenProviderPlaylist: (ProviderPlaylistSearchItem) -> Unit = {},
@@ -770,17 +771,12 @@ internal fun SecondaryPageHost(
                                 )
                             },
                             onProviderSongClick = { songs, index ->
-                                providerIdentity?.let { identity ->
-                                    onProviderSongQueueClick(
-                                        songs,
-                                        index,
-                                        PlaybackSource.providerArtist(
-                                            identity.providerId,
-                                            identity.artistId,
-                                            identity.displayName
-                                        )
-                                    )
-                                }
+                                dispatchProviderArtistSongClick(
+                                    providerIdentity = providerIdentity,
+                                    songs = songs,
+                                    index = index,
+                                    onProviderArtistSongClick = onProviderArtistSongClick
+                                )
                             },
                             onOpenAlbum = onOpenAlbum,
                             onOpenProviderAlbum = onOpenProviderAlbum,
@@ -873,17 +869,12 @@ internal fun SecondaryPageHost(
                                 )
                             },
                             onProviderSongClick = { songs, index ->
-                                providerIdentity?.let { provider ->
-                                    onProviderSongQueueClick(
-                                        songs,
-                                        index,
-                                        PlaybackSource.providerArtist(
-                                            provider.providerId,
-                                            provider.artistId,
-                                            provider.displayName
-                                        )
-                                    )
-                                }
+                                dispatchProviderArtistSongClick(
+                                    providerIdentity = providerIdentity,
+                                    songs = songs,
+                                    index = index,
+                                    onProviderArtistSongClick = onProviderArtistSongClick
+                                )
                             },
                             onRetrySongs = {
                                 providerIdentity?.let { provider ->
@@ -1007,5 +998,22 @@ internal fun SecondaryPageHost(
             )
 
         }
+    }
+}
+
+internal fun dispatchProviderArtistSongClick(
+    providerIdentity: ArtistDestinationIdentity.Provider?,
+    songs: List<ProviderSong>,
+    index: Int,
+    onProviderArtistSongClick: (String, String, String, ProviderSong) -> Unit
+) {
+    val selectedSong = songs.getOrNull(index)
+    if (selectedSong != null && providerIdentity != null) {
+        onProviderArtistSongClick(
+            providerIdentity.providerId,
+            providerIdentity.artistId,
+            providerIdentity.displayName,
+            selectedSong
+        )
     }
 }

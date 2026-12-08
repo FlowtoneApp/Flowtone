@@ -51,6 +51,10 @@ class FlowtoneMediaSessionService : MediaSessionService() {
     )
     private val toggleLikedCommand = SessionCommand(ACTION_TOGGLE_LIKED, Bundle.EMPTY)
     private val addProviderNextCommand = SessionCommand(ACTION_ADD_PROVIDER_NEXT, Bundle.EMPTY)
+    private val appendLogicalQueueItemsCommand = SessionCommand(
+        ACTION_APPEND_LOGICAL_QUEUE_ITEMS,
+        Bundle.EMPTY
+    )
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) = logPlayerState("onIsPlayingChanged")
@@ -92,6 +96,7 @@ class FlowtoneMediaSessionService : MediaSessionService() {
                 .add(setPlaybackOrderCommand)
                 .add(toggleLikedCommand)
                 .add(addProviderNextCommand)
+                .add(appendLogicalQueueItemsCommand)
                 .build()
             return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                 .setAvailableSessionCommands(sessionCommands)
@@ -137,6 +142,33 @@ class FlowtoneMediaSessionService : MediaSessionService() {
                     return Futures.immediateFuture(SessionResult(
                         if (accepted) SessionResult.RESULT_SUCCESS else SessionResult.RESULT_ERROR_BAD_VALUE
                     ))
+                }
+                ACTION_APPEND_LOGICAL_QUEUE_ITEMS -> {
+                    if (controller.packageName != packageName) {
+                        return Futures.immediateFuture(SessionResult(SessionResult.RESULT_ERROR_PERMISSION_DENIED))
+                    }
+                    val expectedSessionId = args.getLong(EXTRA_QUEUE_SESSION_ID, 0L)
+                    @Suppress("DEPRECATION")
+                    val bundles = args.getParcelableArrayList<Bundle>(EXTRA_PROVIDER_QUEUE_ITEMS)
+                    val items = runCatching {
+                        bundles?.map { bundle ->
+                            PlaybackQueueMediaItemCodec.decode(
+                                androidx.media3.common.MediaItem.fromBundle(bundle)
+                            )
+                        }
+                    }.getOrNull()
+                    if (expectedSessionId <= 0L || items == null || items.isEmpty() || items.any { it == null }) {
+                        return Futures.immediateFuture(SessionResult(SessionResult.RESULT_ERROR_BAD_VALUE))
+                    }
+                    val accepted = player?.appendLogicalItemsForSession(
+                        expectedSessionId = expectedSessionId,
+                        items = items.filterNotNull()
+                    ) == true
+                    return Futures.immediateFuture(
+                        SessionResult(
+                            if (accepted) SessionResult.RESULT_SUCCESS else SessionResult.RESULT_INFO_SKIPPED
+                        )
+                    )
                 }
                 ACTION_TOGGLE_PLAYBACK_ORDER -> {
                     player?.let { sessionPlayer ->

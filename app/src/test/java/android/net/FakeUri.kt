@@ -33,6 +33,8 @@ private class FakeUri(
     override fun isHierarchical(): Boolean = false
     override fun isRelative(): Boolean = false
     override fun toString(): String = "file:///$value"
+    override fun equals(other: Any?): Boolean = other is Uri && other.toString() == toString()
+    override fun hashCode(): Int = toString().hashCode()
     override fun describeContents(): Int = 0
     override fun writeToParcel(dest: Parcel, flags: Int) = Unit
 }

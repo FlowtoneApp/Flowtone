@@ -33,6 +33,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -95,16 +96,17 @@ internal data class ActiveProviderAlbumDemand(
 
 internal const val ProviderLikedSongStatusBatchSize = 50
 internal const val MaxAutoEmptyPageFollows = 2
+internal const val MaxQueuePrepConsecutiveEmptyPages = 3
 private const val UnknownRetryCooldownMillis = 5_000L
 private const val MaxCachedLikedSongStatuses = 500
 
-private enum class ArtistCollectionKind(val wireKey: String) {
+internal enum class ArtistCollectionKind(val wireKey: String) {
     Songs("artist-songs"),
     Albums("artist-albums"),
     Playlists("artist-playlists")
 }
 
-private data class ArtistPaginationSessionKey(
+internal data class ArtistPaginationSessionKey(
     val runtimeGeneration: Long,
     val accountContextGeneration: Long,
     val kind: ArtistCollectionKind,
@@ -117,20 +119,51 @@ private data class ArtistPageCallKey(
     val cursor: String?
 )
 
+private class ActiveBrowseSessionState(
+    var autoFollowsUsed: Int,
+    val trackInitialAutoBudget: Boolean,
+    var sessionAddedCount: Int = 0
+)
+
+private class ActiveQueuePrepAttachment(
+    val listener: ArtistSongsQueuePrepListener,
+    var consecutiveEmptyPages: Int = 0
+)
+
 private sealed interface ArtistSinglePageOutcome<out T> {
     data class Success<T>(val page: ProviderCollectionPage<T>) : ArtistSinglePageOutcome<T>
     data class Failure(val error: Throwable?) : ArtistSinglePageOutcome<Nothing>
 }
 
-private sealed interface ArtistPageStepResult {
-    data object Completed : ArtistPageStepResult
-    data class AutoFollowNext(
-        val nextCursor: String,
-        val addedCount: Int
-    ) : ArtistPageStepResult
-    data object Failed : ArtistPageStepResult
-    data object InvalidCursor : ArtistPageStepResult
-    data object Stale : ArtistPageStepResult
+internal interface ArtistSongsQueuePrepListener {
+    fun onPageLoaded(
+        session: ArtistPaginationSessionKey,
+        items: List<ProviderSong>,
+        pageReceived: Int,
+        nextCursor: String?,
+        pausedAfterEmptyPages: Boolean
+    )
+
+    fun onInvalidCursor(
+        session: ArtistPaginationSessionKey,
+        items: List<ProviderSong>
+    )
+
+    fun onFailed(
+        session: ArtistPaginationSessionKey,
+        items: List<ProviderSong>
+    )
+
+    fun onStale(session: ArtistPaginationSessionKey)
+}
+
+internal sealed interface ArtistSongsQueueSessionInspection {
+    data class Ready(
+        val session: ArtistPaginationSessionKey,
+        val pageState: ProviderPaginatedCollectionState<ProviderSong>?
+    ) : ArtistSongsQueueSessionInspection
+
+    data class Unavailable(val message: String) : ArtistSongsQueueSessionInspection
 }
 
 private class ArtistCollectionSlot<T>(
@@ -168,7 +201,10 @@ internal class ProviderLibraryCatalogCoordinator(
     private val providerRefreshVersions = mutableMapOf<String, Long>()
     private val artistRequestVersions = mutableMapOf<String, Long>()
     private val artistBrowseLoads = mutableSetOf<ArtistPaginationSessionKey>()
-    private val artistPageCalls = mutableMapOf<ArtistPageCallKey, CompletableDeferred<ArtistSinglePageOutcome<*>>>()
+    private val activeBrowseSessions = mutableMapOf<ArtistPaginationSessionKey, ActiveBrowseSessionState>()
+    private val activeQueuePrepAttachments = mutableMapOf<ArtistPaginationSessionKey, ActiveQueuePrepAttachment>()
+    private val activeSessionRunners = mutableMapOf<ArtistPaginationSessionKey, Job>()
+    private val activeSessionInFlightCursors = mutableMapOf<ArtistPaginationSessionKey, String?>()
     private val artistCompletedCursors = mutableMapOf<ArtistPaginationSessionKey, MutableSet<String>>()
     private val artistInitialAutoFollowsUsed = mutableMapOf<ArtistPaginationSessionKey, Int>()
     private var activeArtistDemand: ActiveProviderArtistDemand? = null
@@ -220,8 +256,14 @@ internal class ProviderLibraryCatalogCoordinator(
             artistBrowseLoads.removeAll { session ->
                 session.runtimeGeneration != currentRuntime.generation
             }
-            artistPageCalls.keys.removeAll { callKey ->
-                callKey.session.runtimeGeneration != currentRuntime.generation
+            activeBrowseSessions.keys.removeAll { session ->
+                session.runtimeGeneration != currentRuntime.generation
+            }
+            activeQueuePrepAttachments.keys.removeAll { session ->
+                session.runtimeGeneration != currentRuntime.generation
+            }
+            cancelAndRemoveSessionRunnersWhere { session ->
+                session.runtimeGeneration != currentRuntime.generation
             }
             artistCompletedCursors.keys.removeAll { session ->
                 session.runtimeGeneration != currentRuntime.generation
@@ -236,7 +278,9 @@ internal class ProviderLibraryCatalogCoordinator(
             providerCollectionLoads.clear()
             artistRequestVersions.clear()
             artistBrowseLoads.clear()
-            artistPageCalls.clear()
+            activeBrowseSessions.clear()
+            activeQueuePrepAttachments.clear()
+            cancelAndClearAllSessionRunners()
             artistCompletedCursors.clear()
             artistInitialAutoFollowsUsed.clear()
         }
@@ -306,7 +350,9 @@ internal class ProviderLibraryCatalogCoordinator(
         providerCollectionLoads.removeAll { key -> ":album-songs:" in key }
         artistRequestVersions.clear()
         artistBrowseLoads.clear()
-        artistPageCalls.clear()
+        activeBrowseSessions.clear()
+        activeQueuePrepAttachments.clear()
+        cancelAndClearAllSessionRunners()
         artistCompletedCursors.clear()
         artistInitialAutoFollowsUsed.clear()
         _state.update { state ->
@@ -334,9 +380,17 @@ internal class ProviderLibraryCatalogCoordinator(
             session.runtimeGeneration != currentRuntime.generation ||
                 session.accountContextGeneration != currentRuntime.accountContextGeneration
         }
-        artistPageCalls.keys.removeAll { callKey ->
-            callKey.session.runtimeGeneration != currentRuntime.generation ||
-                callKey.session.accountContextGeneration != currentRuntime.accountContextGeneration
+        activeBrowseSessions.keys.removeAll { session ->
+            session.runtimeGeneration != currentRuntime.generation ||
+                session.accountContextGeneration != currentRuntime.accountContextGeneration
+        }
+        activeQueuePrepAttachments.keys.removeAll { session ->
+            session.runtimeGeneration != currentRuntime.generation ||
+                session.accountContextGeneration != currentRuntime.accountContextGeneration
+        }
+        cancelAndRemoveSessionRunnersWhere { session ->
+            session.runtimeGeneration != currentRuntime.generation ||
+                session.accountContextGeneration != currentRuntime.accountContextGeneration
         }
         artistCompletedCursors.keys.removeAll { session ->
             session.runtimeGeneration != currentRuntime.generation ||
@@ -1348,7 +1402,7 @@ internal class ProviderLibraryCatalogCoordinator(
         runtime: ExtensionRuntimeState
     ): Map<ProviderEntityIdentity, ProviderPaginatedCollectionState<T>> =
         pages.filter { (identity, pageState) ->
-            val inFlight = artistBrowseLoads.any { session ->
+            val inFlight = (artistBrowseLoads + activeQueuePrepAttachments.keys).any { session ->
                 session.runtimeGeneration == runtime.generation &&
                     session.accountContextGeneration == runtime.accountContextGeneration &&
                     session.kind == slot.kind &&
@@ -1359,6 +1413,22 @@ internal class ProviderLibraryCatalogCoordinator(
                     pageState.appendState == ProviderPaginationAppendState.Loading
                 )
         }
+
+    private fun cancelAndClearAllSessionRunners() {
+        val jobs = activeSessionRunners.values.toList()
+        activeSessionRunners.clear()
+        activeSessionInFlightCursors.clear()
+        jobs.forEach { it.cancel() }
+    }
+
+    private fun cancelAndRemoveSessionRunnersWhere(predicate: (ArtistPaginationSessionKey) -> Boolean) {
+        val toRemove = activeSessionRunners.entries.filter { predicate(it.key) }
+        toRemove.forEach { (session, job) ->
+            activeSessionRunners.remove(session, job)
+            activeSessionInFlightCursors.remove(session)
+            job.cancel()
+        }
+    }
 
     private fun artistVersionKey(
         runtimeGeneration: Long,
@@ -1678,20 +1748,24 @@ internal class ProviderLibraryCatalogCoordinator(
             previousAutoFollows + 1
         }
         if (!artistBrowseLoads.add(session)) return
+        activeBrowseSessions[session] = ActiveBrowseSessionState(
+            autoFollowsUsed = initialAutoFollowsUsed,
+            trackInitialAutoBudget = trackInitialAutoBudget
+        )
+        if (trackInitialAutoBudget) {
+            artistInitialAutoFollowsUsed[session] = initialAutoFollowsUsed
+        }
+        if (session in activeSessionRunners) {
+            return
+        }
         if (initialCursor == null) {
             artistCompletedCursors.remove(session)
-            if (trackInitialAutoBudget) {
-                artistInitialAutoFollowsUsed[session] = 0
-            }
             updateArtistPageState(
                 slot,
                 identity,
                 ProviderPaginatedCollectionState(initialLoadState = ProviderCatalogLoadState.Loading)
             )
         } else {
-            if (trackInitialAutoBudget) {
-                artistInitialAutoFollowsUsed[session] = initialAutoFollowsUsed
-            }
             val previous = slot.readPages(_state.value)[identity]
             val baseItems = if (previous?.initialLoadState == ProviderCatalogLoadState.Loaded) {
                 previous.items
@@ -1709,57 +1783,203 @@ internal class ProviderLibraryCatalogCoordinator(
                 )
             )
         }
+        launchArtistSessionRunner(slot, session, initialCursor)
+    }
 
-        scope.launch {
-            try {
-                var cursorToFetch: String? = initialCursor
-                var autoFollowsUsed = initialAutoFollowsUsed
-                var sessionAddedCount = 0
-                while (true) {
-                    when (
-                        val step = stepArtistCollectionPage(
-                            slot = slot,
-                            session = session,
-                            cursor = cursorToFetch,
-                            autoFollowsUsed = autoFollowsUsed,
-                            sessionAddedCount = sessionAddedCount
-                        )
-                    ) {
-                        ArtistPageStepResult.Completed,
-                        ArtistPageStepResult.Failed,
-                        ArtistPageStepResult.InvalidCursor,
-                        ArtistPageStepResult.Stale -> break
+    internal fun cancelArtistBrowseLoads(identity: ProviderEntityIdentity) {
+        val browseSessions = activeBrowseSessions.keys
+            .filter { it.identity == identity }
+            .toList()
+        browseSessions.forEach { session ->
+            artistBrowseLoads.remove(session)
+            activeBrowseSessions.remove(session)
+            abortSessionRunnerIfOrphaned(slotForKind(session.kind), session)
+        }
+    }
 
-                        is ArtistPageStepResult.AutoFollowNext -> {
-                            sessionAddedCount += step.addedCount
-                            autoFollowsUsed += 1
-                            if (trackInitialAutoBudget) {
-                                artistInitialAutoFollowsUsed[session] = autoFollowsUsed
-                            }
-                            cursorToFetch = step.nextCursor
-                        }
-                    }
-                }
-            } finally {
-                artistBrowseLoads.remove(session)
-            }
+    internal fun inspectArtistSongsForQueuePrep(
+        identity: ProviderEntityIdentity
+    ): ArtistSongsQueueSessionInspection {
+        val currentRuntime = gateway.runtimeState.value
+        if (currentRuntime.generation <= 0L || currentRuntime.isReloading) {
+            return ArtistSongsQueueSessionInspection.Unavailable("扩展运行时正在初始化或重载，请稍后重试")
+        }
+        syncEntityRuntimeGenerationIfNeeded(currentRuntime)
+        if (!gateway.isMusicProviderRuntimeAvailable(identity.providerId, currentRuntime)) {
+            return ArtistSongsQueueSessionInspection.Unavailable("当前在线音乐来源不可用")
+        }
+        val capabilities = gateway.providerCapabilitiesSnapshot(identity.providerId, currentRuntime)
+            ?: return ArtistSongsQueueSessionInspection.Unavailable("扩展能力状态尚未就绪，请稍后重试")
+        if (AtomicCapabilityId.ArtistSongsList !in capabilities) {
+            return ArtistSongsQueueSessionInspection.Unavailable("当前在线音乐来源不支持读取艺术家歌曲")
+        }
+        val version = currentArtistRequestVersion(
+            currentRuntime.generation,
+            currentRuntime.accountContextGeneration,
+            ArtistCollectionKind.Songs,
+            identity
+        )
+        val session = ArtistPaginationSessionKey(
+            runtimeGeneration = currentRuntime.generation,
+            accountContextGeneration = currentRuntime.accountContextGeneration,
+            kind = ArtistCollectionKind.Songs,
+            identity = identity,
+            requestVersion = version
+        )
+        return ArtistSongsQueueSessionInspection.Ready(
+            session = session,
+            pageState = _state.value.providerArtistSongPages[identity]
+        )
+    }
+
+    internal fun currentArtistSongsPageState(
+        identity: ProviderEntityIdentity
+    ): ProviderPaginatedCollectionState<ProviderSong>? =
+        _state.value.providerArtistSongPages[identity]
+
+    internal fun isArtistSongsSessionValid(session: ArtistPaginationSessionKey): Boolean =
+        isArtistSessionCurrent(session)
+
+    internal fun attachArtistSongsQueuePrep(
+        session: ArtistPaginationSessionKey,
+        listener: ArtistSongsQueuePrepListener
+    ): Boolean {
+        if (!isArtistSessionCurrent(session)) {
+            listener.onStale(session)
+            return false
+        }
+        activeQueuePrepAttachments[session] = ActiveQueuePrepAttachment(
+            listener = listener,
+            consecutiveEmptyPages = 0
+        )
+        if (session in activeSessionRunners) {
+            return true
+        }
+        val identity = session.identity
+        val existing = artistSongsSlot.readPages(_state.value)[identity]
+        val initialCursor = if (existing?.initialLoadState == ProviderCatalogLoadState.Loaded) {
+            existing.nextCursor
+        } else {
+            null
+        }
+        if (initialCursor == null) {
+            artistCompletedCursors.remove(session)
+            updateArtistPageState(
+                artistSongsSlot,
+                identity,
+                ProviderPaginatedCollectionState(initialLoadState = ProviderCatalogLoadState.Loading)
+            )
+        } else {
+            updateArtistPageState(
+                artistSongsSlot,
+                identity,
+                ProviderPaginatedCollectionState(
+                    items = existing?.items.orEmpty(),
+                    nextCursor = initialCursor,
+                    initialLoadState = ProviderCatalogLoadState.Loaded,
+                    appendState = ProviderPaginationAppendState.Loading
+                )
+            )
+        }
+        launchArtistSessionRunner(artistSongsSlot, session, initialCursor)
+        return false
+    }
+
+    internal fun detachArtistSongsQueuePrep(session: ArtistPaginationSessionKey) {
+        activeQueuePrepAttachments.remove(session)
+        abortSessionRunnerIfOrphaned(artistSongsSlot, session)
+    }
+
+    private fun slotForKind(kind: ArtistCollectionKind): ArtistCollectionSlot<*> = when (kind) {
+        ArtistCollectionKind.Songs -> artistSongsSlot
+        ArtistCollectionKind.Albums -> artistAlbumsSlot
+        ArtistCollectionKind.Playlists -> artistPlaylistsSlot
+    }
+
+    private fun <T> abortSessionRunnerIfOrphaned(
+        slot: ArtistCollectionSlot<T>,
+        session: ArtistPaginationSessionKey
+    ) {
+        if (session in activeBrowseSessions || session in activeQueuePrepAttachments) return
+        val runner = activeSessionRunners.remove(session)
+        val abortedCursor = activeSessionInFlightCursors.remove(session)
+        runner?.cancel()
+        if (runner != null) {
+            restoreArtistPageStateAfterAbortedStep(slot, session, abortedCursor)
         }
     }
 
     /**
-     * 单页执行与状态归约原语，不直接耦合可见页面门禁，
-     * 供当前按需浏览及后续主动触发的完整集合读取复用同一在途分页请求与状态真值。
+     * 单会话共享分页执行器：浏览与显式完整队列准备作为两个独立需求附加到同一会话协程上，
+     * 共享在途单页请求与单次归约；任一需求取消或离开页面都不会中断另一有效需求仍在使用的请求。
      */
-    private suspend fun <T> stepArtistCollectionPage(
+    private fun <T> launchArtistSessionRunner(
+        slot: ArtistCollectionSlot<T>,
+        session: ArtistPaginationSessionKey,
+        initialCursor: String?
+    ) {
+        lateinit var runnerJob: Job
+        activeSessionInFlightCursors[session] = initialCursor
+        runnerJob = scope.launch {
+            try {
+                var cursorToFetch: String? = initialCursor
+                while (true) {
+                    activeSessionInFlightCursors[session] = cursorToFetch
+                    val outcome = fetchSingleArtistPageOutcome(slot, session, cursorToFetch)
+                    val nextCursor = reduceAndAdvanceSessionStep(slot, session, cursorToFetch, outcome)
+                        ?: break
+                    cursorToFetch = nextCursor
+                }
+            } finally {
+                activeSessionRunners.remove(session, runnerJob)
+                if (activeSessionRunners[session] == null) {
+                    activeSessionInFlightCursors.remove(session)
+                    artistBrowseLoads.remove(session)
+                    activeBrowseSessions.remove(session)
+                }
+            }
+        }
+        if (runnerJob.isActive) {
+            activeSessionRunners[session] = runnerJob
+        }
+    }
+
+    private fun <T> restoreArtistPageStateAfterAbortedStep(
+        slot: ArtistCollectionSlot<T>,
+        session: ArtistPaginationSessionKey,
+        cursor: String?
+    ) {
+        if (!isArtistSessionCurrent(session)) return
+        val identity = session.identity
+        val current = slot.readPages(_state.value)[identity] ?: return
+        if (cursor == null) {
+            if (current.initialLoadState == ProviderCatalogLoadState.Loading) {
+                _state.update { state ->
+                    slot.writePages(state, slot.readPages(state) - identity)
+                }
+            }
+        } else if (
+            current.initialLoadState == ProviderCatalogLoadState.Loaded &&
+            current.appendState == ProviderPaginationAppendState.Loading
+        ) {
+            updateArtistPageState(
+                slot,
+                identity,
+                current.copy(appendState = ProviderPaginationAppendState.Idle)
+            )
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun <T> reduceAndAdvanceSessionStep(
         slot: ArtistCollectionSlot<T>,
         session: ArtistPaginationSessionKey,
         cursor: String?,
-        autoFollowsUsed: Int = 0,
-        sessionAddedCount: Int = 0
-    ): ArtistPageStepResult {
-        val outcome = fetchSingleArtistPageDeduplicated(slot, session, cursor)
+        outcome: ArtistSinglePageOutcome<T>
+    ): String? {
         if (!isArtistSessionCurrent(session)) {
-            return ArtistPageStepResult.Stale
+            activeQueuePrepAttachments.remove(session)?.listener?.onStale(session)
+            return null
         }
         val identity = session.identity
         return when (outcome) {
@@ -1796,7 +2016,11 @@ internal class ProviderLibraryCatalogCoordinator(
                         stateLabel = "${nextState.initialLoadState}/${nextState.appendState}"
                     )
                 )
-                ArtistPageStepResult.Failed
+                activeQueuePrepAttachments.remove(session)?.listener?.onFailed(
+                    session = session,
+                    items = nextState.items as List<ProviderSong>
+                )
+                null
             }
 
             is ArtistSinglePageOutcome.Success -> {
@@ -1812,85 +2036,109 @@ internal class ProviderLibraryCatalogCoordinator(
                     identitySelector = slot.entityIdentity
                 )
                 val addedCount = mergedItems.size - previousItems.size
-                val updatedSessionAddedCount = sessionAddedCount + addedCount
                 val nextCursor = normalizeProviderPaginationCursor(outcome.page.nextCursor)
                 val isInvalidCursor = nextCursor != null && (nextCursor == cursor || nextCursor in visited)
-                val wantsAutoFollow = !isInvalidCursor &&
-                    nextCursor != null &&
-                    shouldAutoFollowNextArtistPage(
-                        slot = slot,
-                        identity = identity,
-                        totalValidCount = mergedItems.size,
-                        addedValidCount = addedCount
+                if (isInvalidCursor) {
+                    logLibraryWarn(
+                        "artist.pagination.invalid_cursor provider=${identity.providerId} " +
+                            "kind=${slot.kind.wireKey} totalLoaded=${mergedItems.size} " +
+                            "cursorLength=${nextCursor.length}"
                     )
-                val willAutoFollow = wantsAutoFollow && autoFollowsUsed < MaxAutoEmptyPageFollows
-                val shouldPauseAfterEmptyBudget =
-                    wantsAutoFollow && !willAutoFollow && updatedSessionAddedCount == 0
-                when {
-                    isInvalidCursor -> {
-                        logLibraryWarn(
-                            "artist.pagination.invalid_cursor provider=${identity.providerId} " +
-                                "kind=${slot.kind.wireKey} totalLoaded=${mergedItems.size} " +
-                                "cursorLength=${nextCursor.length}"
+                    updateArtistPageState(
+                        slot,
+                        identity,
+                        ProviderPaginatedCollectionState(
+                            items = mergedItems,
+                            nextCursor = null,
+                            initialLoadState = ProviderCatalogLoadState.Loaded,
+                            appendState = ProviderPaginationAppendState.TerminatedByInvalidCursor
                         )
-                        updateArtistPageState(
-                            slot,
-                            identity,
-                            ProviderPaginatedCollectionState(
-                                items = mergedItems,
-                                nextCursor = null,
-                                initialLoadState = ProviderCatalogLoadState.Loaded,
-                                appendState = ProviderPaginationAppendState.TerminatedByInvalidCursor
-                            )
-                        )
-                        ArtistPageStepResult.InvalidCursor
-                    }
+                    )
+                    activeQueuePrepAttachments.remove(session)?.listener?.onInvalidCursor(
+                        session = session,
+                        items = mergedItems as List<ProviderSong>
+                    )
+                    return null
+                }
 
-                    willAutoFollow -> {
-                        updateArtistPageState(
-                            slot,
-                            identity,
-                            ProviderPaginatedCollectionState(
-                                items = mergedItems,
-                                nextCursor = requireNotNull(nextCursor),
-                                initialLoadState = ProviderCatalogLoadState.Loaded,
-                                appendState = ProviderPaginationAppendState.Loading
-                            )
-                        )
-                        ArtistPageStepResult.AutoFollowNext(
-                            nextCursor = nextCursor,
-                            addedCount = addedCount
-                        )
+                val queueAttachment = activeQueuePrepAttachments[session]
+                var queueContinues = false
+                var queuePaused = false
+                if (queueAttachment != null && nextCursor != null) {
+                    val nextEmptyRun = if (addedCount == 0) {
+                        queueAttachment.consecutiveEmptyPages + 1
+                    } else {
+                        0
                     }
-
-                    shouldPauseAfterEmptyBudget -> {
-                        updateArtistPageState(
-                            slot,
-                            identity,
-                            ProviderPaginatedCollectionState(
-                                items = mergedItems,
-                                nextCursor = requireNotNull(nextCursor),
-                                initialLoadState = ProviderCatalogLoadState.Loaded,
-                                appendState = ProviderPaginationAppendState.PausedAfterEmptyPages
-                            )
-                        )
-                        ArtistPageStepResult.Completed
-                    }
-
-                    else -> {
-                        updateArtistPageState(
-                            slot,
-                            identity,
-                            ProviderPaginatedCollectionState(
-                                items = mergedItems,
-                                nextCursor = nextCursor,
-                                initialLoadState = ProviderCatalogLoadState.Loaded,
-                                appendState = ProviderPaginationAppendState.Idle
-                            )
-                        )
-                        ArtistPageStepResult.Completed
+                    queueAttachment.consecutiveEmptyPages = nextEmptyRun
+                    if (nextEmptyRun >= MaxQueuePrepConsecutiveEmptyPages) {
+                        queuePaused = true
+                    } else {
+                        queueContinues = true
                     }
                 }
+
+                val browseState = activeBrowseSessions[session]
+                var browseContinues = false
+                var browsePaused = false
+                if (browseState != null) {
+                    browseState.sessionAddedCount += addedCount
+                    val wantsAutoFollow = nextCursor != null &&
+                        shouldAutoFollowNextArtistPage(
+                            slot = slot,
+                            identity = identity,
+                            totalValidCount = mergedItems.size,
+                            addedValidCount = addedCount
+                        )
+                    if (wantsAutoFollow && browseState.autoFollowsUsed < MaxAutoEmptyPageFollows) {
+                        browseState.autoFollowsUsed += 1
+                        if (browseState.trackInitialAutoBudget) {
+                            artistInitialAutoFollowsUsed[session] = browseState.autoFollowsUsed
+                        }
+                        browseContinues = true
+                    } else {
+                        if (wantsAutoFollow && browseState.sessionAddedCount == 0) {
+                            browsePaused = true
+                        }
+                        activeBrowseSessions.remove(session)
+                        artistBrowseLoads.remove(session)
+                    }
+                }
+
+                val nextAppendState = when {
+                    nextCursor == null -> ProviderPaginationAppendState.Idle
+                    queueContinues || browseContinues -> ProviderPaginationAppendState.Loading
+                    queuePaused || (browsePaused && queueAttachment == null) ->
+                        ProviderPaginationAppendState.PausedAfterEmptyPages
+                    else -> ProviderPaginationAppendState.Idle
+                }
+                updateArtistPageState(
+                    slot,
+                    identity,
+                    ProviderPaginatedCollectionState(
+                        items = mergedItems,
+                        nextCursor = nextCursor,
+                        initialLoadState = ProviderCatalogLoadState.Loaded,
+                        appendState = nextAppendState
+                    )
+                )
+
+                if (queueAttachment != null) {
+                    if (nextCursor == null || queuePaused) {
+                        activeQueuePrepAttachments.remove(session)
+                    }
+                    queueAttachment.listener.onPageLoaded(
+                        session = session,
+                        items = mergedItems as List<ProviderSong>,
+                        pageReceived = sanitizedIncoming.size,
+                        nextCursor = nextCursor,
+                        pausedAfterEmptyPages = queuePaused
+                    )
+                }
+
+                val stillWanted = nextCursor != null &&
+                    (session in activeQueuePrepAttachments || session in activeBrowseSessions)
+                if (stillWanted) nextCursor else null
             }
         }
     }
@@ -1907,58 +2155,42 @@ internal class ProviderLibraryCatalogCoordinator(
         }
     }
 
-    @Suppress("UNCHECKED_CAST")
-    private suspend fun <T> fetchSingleArtistPageDeduplicated(
+    private suspend fun <T> fetchSingleArtistPageOutcome(
         slot: ArtistCollectionSlot<T>,
         session: ArtistPaginationSessionKey,
         cursor: String?
-    ): ArtistSinglePageOutcome<T> {
-        val callKey = ArtistPageCallKey(session, cursor)
-        val existing = artistPageCalls[callKey] as? CompletableDeferred<ArtistSinglePageOutcome<T>>
-        if (existing != null) return existing.await()
-
-        val ours = CompletableDeferred<ArtistSinglePageOutcome<*>>()
-        artistPageCalls[callKey] = ours
-        return try {
-            val outcome: ArtistSinglePageOutcome<T> = try {
-                val page = slot.fetchPage(
-                    gateway,
-                    session.identity.providerId,
-                    ProviderCollectionPageRequest(
-                        id = session.identity.remoteId,
-                        limit = slot.defaultPageSize,
-                        cursor = cursor
-                    )
-                )
-                if (page == null) {
-                    ArtistSinglePageOutcome.Failure(
-                        IllegalStateException("Provider returned null collection page")
-                    )
-                } else {
-                    ArtistSinglePageOutcome.Success(page)
-                }
-            } catch (error: CancellationException) {
-                if (!currentCoroutineContext().isActive) {
-                    ours.cancel(error)
-                    throw error
-                }
-                logLibraryWarn(
-                    "artist.pagination.unexpected_cancel provider=${session.identity.providerId} " +
-                        "kind=${slot.kind.wireKey} firstPage=${cursor == null} " +
-                        "type=${error.javaClass.simpleName} " +
-                        "message=\"${sanitizePaginationDiagnosticText(error.message)}\""
-                )
-                ArtistSinglePageOutcome.Failure(
-                    IllegalStateException("Artist page request cancelled by runtime lifecycle", error)
-                )
-            } catch (error: Throwable) {
-                ArtistSinglePageOutcome.Failure(error)
-            }
-            ours.complete(outcome)
-            outcome
-        } finally {
-            artistPageCalls.remove(callKey, ours)
+    ): ArtistSinglePageOutcome<T> = try {
+        val page = slot.fetchPage(
+            gateway,
+            session.identity.providerId,
+            ProviderCollectionPageRequest(
+                id = session.identity.remoteId,
+                limit = slot.defaultPageSize,
+                cursor = cursor
+            )
+        )
+        if (page == null) {
+            ArtistSinglePageOutcome.Failure(
+                IllegalStateException("Provider returned null collection page")
+            )
+        } else {
+            ArtistSinglePageOutcome.Success(page)
         }
+    } catch (error: CancellationException) {
+        if (!currentCoroutineContext().isActive) {
+            throw error
+        }
+        logLibraryWarn(
+            "artist.pagination.unexpected_cancel provider=${session.identity.providerId} " +
+                "kind=${slot.kind.wireKey} firstPage=${cursor == null} " +
+                "type=${error.javaClass.simpleName} " +
+                "message=\"${sanitizePaginationDiagnosticText(error.message)}\""
+        )
+        ArtistSinglePageOutcome.Failure(
+            IllegalStateException("Artist page request cancelled by runtime lifecycle", error)
+        )
+    } catch (error: Throwable) {
+        ArtistSinglePageOutcome.Failure(error)
     }
 
     private fun isArtistSessionCurrent(session: ArtistPaginationSessionKey): Boolean {

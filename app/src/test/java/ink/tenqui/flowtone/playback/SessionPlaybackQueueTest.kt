@@ -304,6 +304,100 @@ class SessionPlaybackQueueTest {
         assertEquals(120_000L, pendingSeekForTarget(latestPendingSeek, "B"))
     }
 
+    @Test
+    fun `appendForSession in sequence mode preserves current song and deduplicates`() {
+        val queue = SessionPlaybackQueue()
+        queue.replace(
+            items = listOf(online("A", 0), online("B", 1), online("C", 2)),
+            selectedIndex = 1,
+            mode = PlaybackOrderMode.Sequence,
+            queueSessionId = 7L
+        )
+
+        val added = queue.appendForSession(
+            expectedSessionId = 7L,
+            items = listOf(online("B", 1), online("D", 3), online("E", 4))
+        )
+
+        assertEquals(2, added)
+        assertEquals(1, queue.currentIndex)
+        assertEquals("B", queue.currentItem?.presentation?.title)
+        assertEquals(listOf("A", "B", "C", "D", "E"), queue.sourceItems.map { it.presentation.title })
+        assertEquals(listOf("A", "B", "C", "D", "E"), queue.playbackItems.map { it.presentation.title })
+        assertEquals(listOf(0, 1, 2, 3, 4), queue.sourceItems.map { it.sourceIndex })
+    }
+
+    @Test
+    fun `appendForSession in shuffle mode preserves history current song and existing upcoming relative order`() {
+        val queue = SessionPlaybackQueue(
+            shuffle = { it.reversed() },
+            random = kotlin.random.Random(42)
+        )
+        queue.replace(
+            items = (1..8).map { online("S$it", it - 1) },
+            selectedIndex = 2,
+            mode = PlaybackOrderMode.Shuffle,
+            queueSessionId = 11L
+        )
+        // Advance two songs so indices 0..1 are already-played history and index 2 is current song
+        queue.select(1)
+        queue.select(2)
+        val historyAndCurrentBefore = queue.playbackItems.subList(0, 3).map { it.queueId }
+        val upcomingBefore = queue.playbackItems.subList(3, queue.playbackItems.size).map { it.queueId }
+
+        val added = queue.appendForSession(
+            expectedSessionId = 11L,
+            items = (9..14).map { online("S$it", it - 1) }
+        )
+
+        assertEquals(6, added)
+        assertEquals(2, queue.currentIndex)
+        assertEquals(historyAndCurrentBefore, queue.playbackItems.subList(0, 3).map { it.queueId })
+        val retainedUpcomingOrder = queue.playbackItems
+            .drop(3)
+            .map { it.queueId }
+            .filter { it in upcomingBefore.toSet() }
+        assertEquals(upcomingBefore, retainedUpcomingOrder)
+        assertEquals(14, queue.sourceItems.size)
+        assertEquals(14, queue.playbackItems.size)
+    }
+
+    @Test
+    fun `appendForSession rejects mismatched session manual edits and cleared queue`() {
+        val queue = SessionPlaybackQueue()
+        queue.replace(
+            items = listOf(online("A", 0), online("B", 1)),
+            selectedIndex = 0,
+            queueSessionId = 3L
+        )
+
+        // Wrong session ID is rejected
+        assertEquals(0, queue.appendForSession(expectedSessionId = 2L, items = listOf(online("C", 2))))
+        assertEquals(2, queue.playbackItems.size)
+
+        // Manual removal marks queue edited and blocks subsequent background session append
+        queue.removePlaybackRange(1, 2)
+        assertTrue(queue.isManuallyEdited)
+        assertEquals(0, queue.appendForSession(expectedSessionId = 3L, items = listOf(online("D", 3))))
+        assertEquals(listOf("A"), queue.playbackItems.map { it.presentation.title })
+
+        // Cleared queue blocks append
+        queue.clear()
+        assertEquals(0, queue.appendForSession(expectedSessionId = 3L, items = listOf(online("E", 4))))
+        assertTrue(queue.playbackItems.isEmpty())
+    }
+
+    @Test
+    fun `selectOnlinePreloadTargets stays bounded to preload window`() {
+        val items = (1..500).map { online("Track-$it", it - 1) }
+        val targets = selectOnlinePreloadTargets(
+            playbackItems = items,
+            currentIndex = 0,
+            preloadCount = 2
+        )
+        assertEquals(listOf("Track-2", "Track-3"), targets.map { it.presentation.title })
+    }
+
     private fun local(title: String, index: Int): PlaybackQueueItem {
         val song = song(title, SourceType.Local)
         return PlaybackQueueItem.local(song, PlaybackSource.LocalLibrary, index)

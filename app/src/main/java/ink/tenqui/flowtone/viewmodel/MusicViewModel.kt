@@ -81,9 +81,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         onScanCompleted = ::onLocalScanCompleted
     )
     private val playbackSession: MusicPlaybackSession = MusicPlaybackSession(
-        viewModelScope,
-        playbackController,
-        playbackSettingsStore,
+        scope = viewModelScope,
+        playbackController = playbackController,
+        persistPlaybackOrderMode = playbackSettingsStore::setPlaybackOrderMode,
         localSongs = { localLibrarySession.state.value.songs },
         onQueueChanged = ::scheduleNextSongsPreload
     )
@@ -106,6 +106,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         onFailure = ::reportExtensionContentFailure,
         isRefreshing = { it in _feedbackState.value.libraryRefreshingSources }
     )
+    private val artistPlaybackQueueCompleter: ArtistPlaybackQueueCompleter = ArtistPlaybackQueueCompleter(
+        coordinator = providerLibraryCatalogCoordinator,
+        startInitialPlayback = ::startProviderSongQueuePlayback,
+        appendToActiveQueue = playbackSession::appendProviderSongsToActiveQueue,
+        isQueueSessionActive = playbackSession::isQueueSessionActive
+    )
 
     val playbackState: StateFlow<PlaybackState> = playbackController.playbackState
     val searchUiState: StateFlow<GlobalSearchUiState> = searchSession.state
@@ -122,7 +128,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         _feedbackState,
         likedTracksRepository.tracks
     ) { local, provider, queue, feedback, liked ->
-        assembleMusicUiState(local, provider, queue, feedback, liked, listeningStatsRepository.stats.value)
+        assembleMusicUiState(
+            local = local,
+            provider = provider,
+            queue = queue,
+            feedback = feedback,
+            likedTracks = liked,
+            listeningStats = listeningStatsRepository.stats.value
+        )
     }.combine(listeningStatsRepository.stats) { state, stats ->
         state.copy(listeningStats = stats)
     }.stateIn(
@@ -239,6 +252,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (runtimeState.accountContextGeneration != observedAccountContextGeneration) {
                     observedAccountContextGeneration = runtimeState.accountContextGeneration
+                    artistPlaybackQueueCompleter.stopForRuntimeOrAccountChange()
                     searchSession.invalidateAccountContext(reloadActiveQuery = !runtimeState.isReloading)
                     providerLibraryCatalogCoordinator.invalidateProviderLikedSongStates()
                 }
@@ -247,6 +261,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun invalidateExtensionRuntimeRequests() {
+        artistPlaybackQueueCompleter.stopForRuntimeOrAccountChange()
         searchSession.invalidateRuntime()
         preloadCoordinator.invalidateRuntime()
         providerLibraryCatalogCoordinator.invalidateRuntime()
@@ -316,17 +331,24 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun handleLocalSongsDeleted(deletedSongs: List<Song>) {
         if (deletedSongs.isEmpty()) return
-        playbackSession.handleLocalSongsDeleted(deletedSongs)
+        if (playbackSession.handleLocalSongsDeleted(deletedSongs)) {
+            artistPlaybackQueueCompleter.stopForManualQueueEdit()
+        }
         localLibrarySession.scanSongs()
     }
 
-    fun playSong(song: Song, source: PlaybackSource = PlaybackSource.LocalLibrary) =
+    fun playSong(song: Song, source: PlaybackSource = PlaybackSource.LocalLibrary) {
+        artistPlaybackQueueCompleter.stopForNewPlaybackIntent()
         playbackSession.playSong(song, source)
+    }
 
-    fun playSongQueue(songs: List<Song>, startIndex: Int, source: PlaybackSource = PlaybackSource.Unknown) =
+    fun playSongQueue(songs: List<Song>, startIndex: Int, source: PlaybackSource = PlaybackSource.Unknown) {
+        artistPlaybackQueueCompleter.stopForNewPlaybackIntent()
         playbackSession.playSongQueue(songs, startIndex, source)
+    }
 
     fun playProviderSong(song: ProviderSong) {
+        artistPlaybackQueueCompleter.stopForNewPlaybackIntent()
         val snapshot = searchSession.state.value.providerCategoryStates[ProviderSearchCategory.Single]
             ?.items.orEmpty()
             .filterIsInstance<ProviderSong>()
@@ -335,26 +357,88 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         playProviderSongQueue(queue, queue.indexOfFirst { it.trackRef == song.trackRef }, PlaybackSource.Search)
     }
 
-    fun playProviderSongQueue(queue: List<ProviderSong>, startIndex: Int, source: PlaybackSource) =
-        playbackSession.playProviderSongQueue(queue, startIndex, source).also {
-            val firstIndex = startIndex.coerceIn(0, queue.size)
-            providerLibraryCatalogCoordinator.loadProviderLikedSongStates(
-                queue.drop(firstIndex).take(ProviderLikedSongStatusBatchSize)
-            )
-        }
+    fun playProviderSongQueue(queue: List<ProviderSong>, startIndex: Int, source: PlaybackSource) {
+        artistPlaybackQueueCompleter.stopForNewPlaybackIntent()
+        startProviderSongQueuePlayback(queue, startIndex, source)
+    }
+
+    fun playProviderArtistSong(
+        providerId: String,
+        artistId: String,
+        artistDisplayName: String,
+        selectedSong: ProviderSong
+    ) {
+        artistPlaybackQueueCompleter.playArtistSong(
+            providerId = providerId,
+            artistId = artistId,
+            artistDisplayName = artistDisplayName,
+            selectedSong = selectedSong
+        )
+    }
+
+    private fun startProviderSongQueuePlayback(
+        queue: List<ProviderSong>,
+        startIndex: Int,
+        source: PlaybackSource
+    ): Long? {
+        val sessionId = playbackSession.playProviderSongQueue(queue, startIndex, source) ?: return null
+        val firstIndex = startIndex.coerceIn(0, queue.size)
+        providerLibraryCatalogCoordinator.loadProviderLikedSongStates(
+            queue.drop(firstIndex).take(ProviderLikedSongStatusBatchSize)
+        )
+        return sessionId
+    }
 
     fun playPersistentTrackQueue(
         tracks: List<PersistentTrack>,
         startIndex: Int,
         source: PlaybackSource = PlaybackSource.Unknown
-    ) = playbackSession.playPersistentTrackQueue(tracks, startIndex, source)
+    ) {
+        artistPlaybackQueueCompleter.stopForNewPlaybackIntent()
+        playbackSession.playPersistentTrackQueue(tracks, startIndex, source)
+    }
 
-    fun playPersistentTrack(track: PersistentTrack) = playbackSession.playPersistentTrack(track)
-    fun playQueueSong(song: Song) = playbackSession.playQueueSong(song)
-    fun addSongsToNext(songs: List<Song>): Boolean = playbackSession.addSongsToNext(songs)
-    fun addProviderSongsToNext(songs: List<ProviderSong>, onResult: (Boolean) -> Unit) =
+    fun playPersistentTrack(track: PersistentTrack) {
+        artistPlaybackQueueCompleter.stopForNewPlaybackIntent()
+        playbackSession.playPersistentTrack(track)
+    }
+
+    fun playQueueSong(song: Song) {
+        playbackSession.playQueueSong(song)
+    }
+
+    fun addSongsToNext(songs: List<Song>): Boolean {
+        if (songs.isNotEmpty()) {
+            if (playbackState.value.currentSong == null) {
+                artistPlaybackQueueCompleter.stopForNewPlaybackIntent()
+            } else {
+                artistPlaybackQueueCompleter.stopForManualQueueEdit()
+            }
+        }
+        return playbackSession.addSongsToNext(songs)
+    }
+
+    fun addProviderSongsToNext(songs: List<ProviderSong>, onResult: (Boolean) -> Unit) {
+        if (songs.isNotEmpty()) {
+            if (playbackState.value.currentSong == null) {
+                artistPlaybackQueueCompleter.stopForNewPlaybackIntent()
+            } else {
+                artistPlaybackQueueCompleter.stopForManualQueueEdit()
+            }
+        }
         playbackSession.addProviderSongsToNext(songs, onResult)
-    fun appendSongsToQueue(songs: List<Song>): Boolean = playbackSession.appendSongsToQueue(songs)
+    }
+
+    fun appendSongsToQueue(songs: List<Song>): Boolean {
+        if (songs.isNotEmpty()) {
+            if (playbackState.value.currentSong == null) {
+                artistPlaybackQueueCompleter.stopForNewPlaybackIntent()
+            } else {
+                artistPlaybackQueueCompleter.stopForManualQueueEdit()
+            }
+        }
+        return playbackSession.appendSongsToQueue(songs)
+    }
     fun togglePlayPause() = playbackSession.togglePlayPause()
     fun togglePlaybackOrderMode() = playbackSession.togglePlaybackOrderMode()
     fun seekTo(positionMs: Long) = playbackSession.seekTo(positionMs)
@@ -478,6 +562,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        artistPlaybackQueueCompleter.close()
         searchSession.close()
         preloadCoordinator.close()
         progressMonitor.close()

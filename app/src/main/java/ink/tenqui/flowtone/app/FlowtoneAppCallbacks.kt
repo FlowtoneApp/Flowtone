@@ -95,6 +95,7 @@ internal data class FlowtoneAppCallbacks(
     val onRefreshLibrary: (String) -> Unit,
     val onOnlineSongClick: (ProviderSong) -> Unit,
     val onProviderSongQueueClick: (List<ProviderSong>, Int, PlaybackSource) -> Unit,
+    val onProviderArtistSongClick: (String, String, String, ProviderSong) -> Unit,
     val onDismissExpandedPlayer: () -> Unit,
     val onExpandedChange: (Boolean) -> Unit,
     val onFullscreenChange: (Boolean) -> Unit,
@@ -150,6 +151,7 @@ internal fun flowtoneAppCallbacks(
     onRefreshLibrary: (String) -> Unit,
     onOnlineSongClick: (ProviderSong) -> Unit,
     onProviderSongQueueClick: (List<ProviderSong>, Int, PlaybackSource) -> Unit,
+    onProviderArtistSongClick: (String, String, String, ProviderSong) -> Unit,
     onPlaylistSongClick: (List<Song>, Int, PlaybackSource) -> Unit,
     onPersistentTrackQueueClick: (List<PersistentTrack>, Int, PlaybackSource) -> Unit,
     onOpenAlbum: (Long) -> Unit,
@@ -451,6 +453,7 @@ internal fun flowtoneAppCallbacks(
         onRefreshLibrary = onRefreshLibrary,
         onOnlineSongClick = onOnlineSongClick,
         onProviderSongQueueClick = onProviderSongQueueClick,
+        onProviderArtistSongClick = onProviderArtistSongClick,
         onDismissExpandedPlayer = {
             if (appState.miniPlayerFullscreen) {
                 onExitMiniPlayerFullscreen()
