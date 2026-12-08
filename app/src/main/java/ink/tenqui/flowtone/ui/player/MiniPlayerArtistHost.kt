@@ -15,7 +15,7 @@ import ink.tenqui.flowtone.playback.PlaybackSource
 @Composable
 internal fun BoxScope.MiniPlayerArtistHost(
     fullscreenContentMode: FullscreenContentMode,
-    artistPlaceholderArtists: List<String>,
+    artistPlaceholderArtists: List<PlayerArtistCandidate>,
     artistPlaceholderLocalSongs: List<Song>,
     artistPlaceholderActive: Boolean,
     artistPlaceholderProgress: Float,
@@ -26,7 +26,7 @@ internal fun BoxScope.MiniPlayerArtistHost(
     songInfoProgress: Float,
     songInfoTopPadding: Dp,
     onBack: () -> Unit,
-    onArtistClick: (String) -> Unit,
+    onArtistClick: (PlayerArtistCandidate) -> Unit,
     onSongClick: (List<Song>, Int, PlaybackSource) -> Unit
 ) {
     if (

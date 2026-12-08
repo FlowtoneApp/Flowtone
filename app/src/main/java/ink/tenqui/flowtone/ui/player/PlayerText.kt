@@ -140,7 +140,7 @@ internal fun SharedSongInfo(
                 textAlign = metadataTextAlign,
                 canClickArtist = artistClickEnabled &&
                     onArtistClick != null &&
-                    isSelectableArtist(presentation.artist),
+                    presentation.key == songPresentationTransition.current.key,
                 onArtistClick = onArtistClick
             )
         }

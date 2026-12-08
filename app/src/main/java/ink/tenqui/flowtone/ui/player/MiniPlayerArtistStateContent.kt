@@ -39,6 +39,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import ink.tenqui.flowtone.core.model.Song
+import ink.tenqui.flowtone.data.online.preferredProfileArtwork
 import ink.tenqui.flowtone.playback.PlaybackSource
 import ink.tenqui.flowtone.ui.components.SongListItem
 import ink.tenqui.flowtone.ui.library.ExperimentalArtistAvatarImage
@@ -46,14 +47,14 @@ import ink.tenqui.flowtone.ui.library.rememberExperimentalArtistAvatarImage
 
 @Composable
 internal fun ArtistPlaceholderOverlay(
-    artists: List<String>,
+    artists: List<PlayerArtistCandidate>,
     artistSongs: List<Song>,
     currentSong: Song?,
     progress: Float,
     backGestureThresholdPx: Float,
     backGestureEnabled: Boolean,
     onBack: () -> Unit,
-    onArtistClick: (String) -> Unit,
+    onArtistClick: (PlayerArtistCandidate) -> Unit,
     onSongClick: (List<Song>, Int, PlaybackSource) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -75,7 +76,8 @@ internal fun ArtistPlaceholderOverlay(
             )
     ) {
         val overlayProgress = progress.coerceIn(0f, 1f)
-        val singleArtist = artists.size == 1
+        val singleLocalArtist = artists.singleOrNull() as? PlayerArtistCandidate.Local
+        val singleArtist = singleLocalArtist != null
         val contentHeight =
             ArtistPlaceholderAvatarSize + ArtistPlaceholderAvatarGap + ArtistPlaceholderNameHeight
         val multiArtistContentHeight =
@@ -109,10 +111,10 @@ internal fun ArtistPlaceholderOverlay(
             ) {
                 itemsIndexed(
                     items = artists,
-                    key = { index, artist -> "$index:$artist" }
+                    key = { index, artist -> "$index:${artist.stableSelectionKey}" }
                 ) { _, artist ->
                     ArtistPlaceholderItem(
-                        artist = artist,
+                        candidate = artist,
                         songTitle = currentSong?.title ?: artistSongs.firstOrNull()?.title.orEmpty(),
                         onArtistClick = onArtistClick
                     )
@@ -157,23 +159,23 @@ internal fun ArtistPlaceholderOverlay(
                 ) {
                     itemsIndexed(
                         items = artists,
-                        key = { index, artist -> "$index:$artist" }
+                        key = { index, artist -> "$index:${artist.stableSelectionKey}" }
                     ) { _, artist ->
-                    ArtistPlaceholderItem(
-                        artist = artist,
-                        songTitle = currentSong?.title ?: artistSongs.firstOrNull()?.title.orEmpty(),
-                        onArtistClick = onArtistClick
+                        ArtistPlaceholderItem(
+                            candidate = artist,
+                            songTitle = currentSong?.title ?: artistSongs.firstOrNull()?.title.orEmpty(),
+                            onArtistClick = onArtistClick
                         )
                     }
                 }
             }
         }
 
-        if (singleArtist) {
+        if (singleLocalArtist != null) {
             val listTop = contentTop + contentHeight + ArtistPlaceholderListTopGap
             val listHeight = (maxHeight - listTop - 28.dp).coerceAtLeast(156.dp)
             ArtistPlaceholderLocalSongList(
-                artistName = artists.first(),
+                artistName = singleLocalArtist.artistName,
                 songs = artistSongs,
                 currentSong = currentSong,
                 listState = localSongListState,
@@ -270,16 +272,19 @@ private fun LazyListState.isScrolledToTop(): Boolean {
 
 @Composable
 private fun ArtistPlaceholderItem(
-    artist: String,
+    candidate: PlayerArtistCandidate,
     songTitle: String,
-    onArtistClick: (String) -> Unit,
+    onArtistClick: (PlayerArtistCandidate) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val noRippleInteractionSource = remember { MutableInteractionSource() }
-    val avatarImage = rememberExperimentalArtistAvatarImage(
-        songTitle = songTitle,
-        artistName = artist
-    )
+    val avatarImage = when (candidate) {
+        is PlayerArtistCandidate.Local -> rememberExperimentalArtistAvatarImage(
+            songTitle = songTitle,
+            artistName = candidate.artistName
+        )
+        is PlayerArtistCandidate.Provider -> candidate.artist.preferredProfileArtwork()
+    }
     Column(
         modifier = modifier.width(ArtistPlaceholderItemWidth),
         horizontalAlignment = Alignment.CenterHorizontally
@@ -292,7 +297,7 @@ private fun ArtistPlaceholderItem(
                 .clickable(
                     interactionSource = noRippleInteractionSource,
                     indication = null,
-                    onClick = { onArtistClick(artist) }
+                    onClick = { onArtistClick(candidate) }
                 ),
             contentAlignment = Alignment.Center
         ) {
@@ -308,7 +313,7 @@ private fun ArtistPlaceholderItem(
             )
         }
         Text(
-            text = artist,
+            text = candidate.displayName,
             style = MaterialTheme.typography.titleSmall,
             color = Color.White,
             fontWeight = FontWeight.SemiBold,
@@ -321,7 +326,7 @@ private fun ArtistPlaceholderItem(
                 .clickable(
                     interactionSource = noRippleInteractionSource,
                     indication = null,
-                    onClick = { onArtistClick(artist) }
+                    onClick = { onArtistClick(candidate) }
                 )
                 .padding(top = 8.dp)
         )

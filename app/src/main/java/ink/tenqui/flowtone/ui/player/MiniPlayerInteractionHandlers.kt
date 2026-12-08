@@ -22,12 +22,13 @@ internal data class MiniPlayerFullscreenInteractionHandlers(
     val onOpenSongInfo: () -> Unit,
     val onOpenQueue: () -> Unit,
     val onArtistHostBack: () -> Unit,
-    val onArtistHostArtistClick: (String) -> Unit,
+    val onArtistHostArtistClick: (PlayerArtistCandidate) -> Unit,
     val onCollapseClick: () -> Unit
 )
 
 internal fun miniPlayerFullscreenInteractionHandlers(
     currentSong: Song?,
+    artistCandidates: List<PlayerArtistCandidate>,
     expanded: Boolean,
     fullscreen: Boolean,
     minimized: Boolean,
@@ -43,13 +44,14 @@ internal fun miniPlayerFullscreenInteractionHandlers(
     onFullscreenChange: (Boolean) -> Unit
 ): MiniPlayerFullscreenInteractionHandlers =
     MiniPlayerFullscreenInteractionHandlers(
-        onArtistClick = { rawArtist ->
+        onArtistClick = { _ ->
             handleMiniPlayerArtistClick(
-                rawArtist = rawArtist,
+                candidates = artistCandidates,
                 artistClickEnabled = artistClickEnabled,
                 fullscreenContentExitProgress = fullscreenContentExitProgress,
                 artistPlaceholderProgress = artistPlaceholderProgress,
-                transitions = transitions
+                transitions = transitions,
+                callbacks = callbacks
             )
         },
         onDismissAddToPlaylistAtTop = transitions::exitAddToPlaylistMode,
@@ -103,9 +105,9 @@ internal fun miniPlayerFullscreenInteractionHandlers(
         },
         onOpenQueue = transitions::openQueueSheet,
         onArtistHostBack = transitions::exitFullscreenContentMode,
-        onArtistHostArtistClick = { artistName ->
+        onArtistHostArtistClick = { candidate ->
             handleMiniPlayerArtistHostArtistClick(
-                artistName = artistName,
+                candidate = candidate,
                 artistPlaceholderActive = artistPlaceholderActive,
                 transitions = transitions,
                 callbacks = callbacks
@@ -288,30 +290,40 @@ internal fun handleMiniPlayerTogglePlayPause(
 }
 
 internal fun handleMiniPlayerArtistClick(
-    rawArtist: String,
+    candidates: List<PlayerArtistCandidate>,
     artistClickEnabled: Boolean,
     fullscreenContentExitProgress: Float,
     artistPlaceholderProgress: Float,
-    transitions: MiniPlayerTransitions
+    transitions: MiniPlayerTransitions,
+    callbacks: MiniPlayerCallbacks
 ) {
-    transitions.handleArtistClick(
-        rawArtist = rawArtist,
+    val action = transitions.handleArtistClick(
+        candidates = candidates,
         artistClickEnabled = artistClickEnabled,
         fullscreenContentExitProgress = fullscreenContentExitProgress,
         artistPlaceholderProgress = artistPlaceholderProgress
     )
+    if (action is PlayerArtistClickAction.OpenProviderArtistDirectly) {
+        callbacks.onOpenProviderArtist(action.artist)
+    }
 }
 
 internal fun handleMiniPlayerArtistHostArtistClick(
-    artistName: String,
+    candidate: PlayerArtistCandidate,
     artistPlaceholderActive: Boolean,
     transitions: MiniPlayerTransitions,
     callbacks: MiniPlayerCallbacks
 ) {
-    transitions.openArtistDetailFromPlaceholder(
-        artistName = artistName,
-        artistPlaceholderActive = artistPlaceholderActive
-    )?.let(callbacks.onOpenArtist)
+    when (
+        val selected = transitions.openArtistDetailFromPlaceholder(
+            candidate = candidate,
+            artistPlaceholderActive = artistPlaceholderActive
+        )
+    ) {
+        is PlayerArtistCandidate.Local -> callbacks.onOpenArtist(selected.artistName)
+        is PlayerArtistCandidate.Provider -> callbacks.onOpenProviderArtist(selected.artist)
+        null -> Unit
+    }
 }
 
 internal fun handleMiniPlayerOpenSongInfo(

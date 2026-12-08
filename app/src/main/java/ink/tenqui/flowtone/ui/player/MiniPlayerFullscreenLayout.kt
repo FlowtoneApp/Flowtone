@@ -99,7 +99,7 @@ internal fun BoxScope.MiniPlayerFullscreenLayout(
     expandedMoreMenu: Boolean,
     fullscreen: Boolean,
     expanded: Boolean,
-    artistPlaceholderArtists: List<String>,
+    artistPlaceholderArtists: List<PlayerArtistCandidate>,
     artistPlaceholderLocalSongs: List<Song>,
     artistPlaceholderActive: Boolean,
     artistPlaceholderProgress: Float,
@@ -125,7 +125,7 @@ internal fun BoxScope.MiniPlayerFullscreenLayout(
     onManageLiked: () -> Unit,
     onOpenQueue: () -> Unit,
     onArtistHostBack: () -> Unit,
-    onArtistHostArtistClick: (String) -> Unit,
+    onArtistHostArtistClick: (PlayerArtistCandidate) -> Unit,
     onCollapseClick: () -> Unit,
     onChooseLyricsDirectory: () -> Unit,
     modifier: Modifier = Modifier

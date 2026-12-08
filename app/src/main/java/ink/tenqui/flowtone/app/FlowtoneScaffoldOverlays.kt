@@ -175,6 +175,11 @@ internal fun BoxScope.FlowtoneScaffoldOverlays(
             callbacks.onExpandedChange(false)
             callbacks.onOpenArtist(artistName)
         },
+        onOpenProviderArtist = { providerArtist ->
+            callbacks.onFullscreenChange(false)
+            callbacks.onExpandedChange(false)
+            callbacks.onOpenProviderArtist(providerArtist)
+        },
         forceHidden = state.searchActive && state.searchKeyboardVisible,
         modifier = Modifier
             .align(Alignment.BottomCenter)

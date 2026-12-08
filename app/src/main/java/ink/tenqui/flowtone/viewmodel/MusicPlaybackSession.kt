@@ -600,40 +600,12 @@ internal class MusicPlaybackSession(
     private fun publishPlaybackQueue() {
         val controllerState = playbackState.value
         val sourceItems = controllerState.sourceQueue.takeIf { it.isNotEmpty() }
-            ?.let { items ->
-                if (hydratedRuntimeSongs.isEmpty()) {
-                    items
-                } else {
-                    items.map { item ->
-                        if (item.runtimeProviderSong != null) {
-                            item
-                        } else {
-                            hydratedRuntimeSongs[item.stableIdentity]
-                                ?.let { item.copy(runtimeProviderSong = it) }
-                                ?: item
-                        }
-                    }
-                }
-            }
+            ?.let(::mergeHydratedRuntimeSongs)
             ?: sourceTrackQueue.mapIndexed { index, entry ->
                 entry.toPlaybackQueueItem(currentPlaybackSource, index)
             }
         val playbackItems = controllerState.playbackQueue.takeIf { it.isNotEmpty() }
-            ?.let { items ->
-                if (hydratedRuntimeSongs.isEmpty()) {
-                    items
-                } else {
-                    items.map { item ->
-                        if (item.runtimeProviderSong != null) {
-                            item
-                        } else {
-                            hydratedRuntimeSongs[item.stableIdentity]
-                                ?.let { item.copy(runtimeProviderSong = it) }
-                                ?: item
-                        }
-                    }
-                }
-            }
+            ?.let(::mergeHydratedRuntimeSongs)
             ?: playbackTrackQueue.mapIndexed { index, entry ->
                 entry.toPlaybackQueueItem(currentPlaybackSource, index)
             }
@@ -645,6 +617,27 @@ internal class MusicPlaybackSession(
                 playbackQueueItems = playbackItems,
                 currentQueueIndex = currentQueueIndex
             )
+        }
+    }
+
+    private fun mergeHydratedRuntimeSongs(items: List<PlaybackQueueItem>): List<PlaybackQueueItem> {
+        if (hydratedRuntimeSongs.isEmpty()) return items
+        return items.map { item ->
+            val existing = item.runtimeProviderSong
+            val hydrated = hydratedRuntimeSongs[item.stableIdentity] ?: return@map item
+            when {
+                existing == null -> item.copy(runtimeProviderSong = hydrated)
+                existing.artists.isEmpty() &&
+                    hydrated.artists.isNotEmpty() &&
+                    existing.trackRef == hydrated.trackRef ->
+                    item.copy(
+                        runtimeProviderSong = existing.copy(
+                            artists = hydrated.artists,
+                            album = existing.album ?: hydrated.album
+                        )
+                    )
+                else -> item
+            }
         }
     }
 

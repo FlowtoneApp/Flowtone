@@ -14,6 +14,7 @@ import ink.tenqui.flowtone.data.online.ProviderEntityIdentity
 import ink.tenqui.flowtone.data.online.displayTitleOrNull
 import ink.tenqui.flowtone.data.online.preferredProfileArtwork
 import ink.tenqui.flowtone.data.online.sanitizedFor
+import ink.tenqui.flowtone.data.search.GlobalSearchUiState
 import ink.tenqui.flowtone.viewmodel.ActiveProviderAlbumDemand
 import ink.tenqui.flowtone.viewmodel.ActiveProviderArtistDemand
 import ink.tenqui.flowtone.viewmodel.ProviderArtistWorkRequirement
@@ -457,6 +458,59 @@ internal fun SecondaryStackEntry.uiStateKey(): String {
 
 /** PageTransition slots must distinguish repeated pushes of the same entity. */
 internal fun SecondaryStackEntry.transitionIdentityKey(): Long = id
+
+internal fun enrichProviderArtistByIdentity(
+    artist: ProviderArtist,
+    navigationState: SecondaryNavigationState = SecondaryNavigationState(),
+    searchUiState: GlobalSearchUiState = GlobalSearchUiState()
+): ProviderArtist {
+    val providerId = artist.identity.providerId.trim()
+    val artistId = artist.identity.remoteId.trim()
+    if (providerId.isBlank() || artistId.isBlank()) return artist
+    val targetIdentity = ProviderEntityIdentity(providerId = providerId, remoteId = artistId)
+
+    val matchedFromSearch = searchUiState.providerCategoryStates.values
+        .asSequence()
+        .flatMap { it.items.asSequence() }
+        .filterIsInstance<ProviderArtist>()
+        .firstOrNull { candidate ->
+            candidate.identity.providerId.trim() == targetIdentity.providerId &&
+                candidate.identity.remoteId.trim() == targetIdentity.remoteId
+        }
+
+    val matchedFromNavigation = navigationState.entries
+        .asReversed()
+        .asSequence()
+        .mapNotNull { entry ->
+            when (val destination = entry.destination) {
+                is SecondaryDestination.Artist -> destination.identity as? ArtistDestinationIdentity.Provider
+                is SecondaryDestination.ArtistSongs -> destination.parentArtist as? ArtistDestinationIdentity.Provider
+                is SecondaryDestination.ArtistAlbums -> destination.parentArtist as? ArtistDestinationIdentity.Provider
+                is SecondaryDestination.ArtistPlaylists -> destination.parentArtist as? ArtistDestinationIdentity.Provider
+                is SecondaryDestination.Album -> destination.parentArtist as? ArtistDestinationIdentity.Provider
+                else -> null
+            }
+        }
+        .firstOrNull { identity ->
+            identity.providerId.trim() == targetIdentity.providerId &&
+                identity.artistId.trim() == targetIdentity.remoteId
+        }
+
+    return artist.copy(
+        artwork = artist.artwork
+            ?: matchedFromSearch?.artwork
+            ?: matchedFromNavigation?.avatar,
+        largeArtwork = artist.largeArtwork
+            ?: matchedFromSearch?.largeArtwork
+            ?: matchedFromNavigation?.avatar,
+        profileMetadata = artist.profileMetadata
+            ?: matchedFromSearch?.profileMetadata
+            ?: matchedFromNavigation?.profileMetadata,
+        songOrder = artist.songOrder
+            ?: matchedFromSearch?.songOrder
+            ?: matchedFromNavigation?.songOrder
+    )
+}
 
 internal fun providerArtistDestination(artist: ProviderArtist): SecondaryDestination.Artist? {
     val displayName = artist.title.trim()

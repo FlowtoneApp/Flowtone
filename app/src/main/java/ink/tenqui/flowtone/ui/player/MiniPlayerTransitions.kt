@@ -64,7 +64,7 @@ internal class MiniPlayerTransitions(
     }
 
     fun enterArtistPlaceholderMode(
-        rawArtist: String,
+        candidates: List<PlayerArtistCandidate>,
         fullscreenContentExitProgress: Float,
         artistPlaceholderProgress: Float
     ) {
@@ -72,52 +72,58 @@ internal class MiniPlayerTransitions(
             state.fullscreenContentMode != FullscreenContentMode.Playback ||
             !state.isFullscreenPlayer ||
             fullscreenContentExitProgress > 0.01f ||
-            artistPlaceholderProgress > 0.01f
+            artistPlaceholderProgress > 0.01f ||
+            candidates.isEmpty()
         ) {
-            return
-        }
-        val displayArtist = rawArtist.trim()
-        if (!isSelectableArtist(displayArtist)) {
-            return
-        }
-        val artists = parseArtistCandidates(displayArtist)
-        if (artists.isEmpty()) {
             return
         }
 
         state.expandedMoreMenu = false
-        state.artistPlaceholderArtists = artists
+        state.artistPlaceholderArtists = candidates
         state.artistEnteredFromLyrics =
             state.fullscreenPlaybackContentMode == FullscreenPlaybackContentMode.Lyrics
         state.fullscreenContentMode = FullscreenContentMode.ArtistPlaceholder
     }
 
     fun handleArtistClick(
-        rawArtist: String,
+        candidates: List<PlayerArtistCandidate>,
         artistClickEnabled: Boolean,
         fullscreenContentExitProgress: Float,
         artistPlaceholderProgress: Float
-    ) {
-        if (!artistClickEnabled) {
-            return
-        }
-        enterArtistPlaceholderMode(
-            rawArtist = rawArtist,
+    ): PlayerArtistClickAction {
+        val action = resolvePlayerArtistClickAction(
+            candidates = candidates,
+            artistClickEnabled = artistClickEnabled,
+            isFullscreenPlayer = state.isFullscreenPlayer,
+            fullscreenContentMode = state.fullscreenContentMode,
             fullscreenContentExitProgress = fullscreenContentExitProgress,
             artistPlaceholderProgress = artistPlaceholderProgress
         )
+        when (action) {
+            PlayerArtistClickAction.None -> Unit
+            is PlayerArtistClickAction.OpenProviderArtistDirectly -> {
+                resetFullscreenContentMode()
+            }
+            is PlayerArtistClickAction.EnterPlaceholder -> {
+                enterArtistPlaceholderMode(
+                    candidates = action.candidates,
+                    fullscreenContentExitProgress = fullscreenContentExitProgress,
+                    artistPlaceholderProgress = artistPlaceholderProgress
+                )
+            }
+        }
+        return action
     }
 
     fun openArtistDetailFromPlaceholder(
-        artistName: String,
+        candidate: PlayerArtistCandidate,
         artistPlaceholderActive: Boolean
-    ): String? {
-        val selectedArtist = artistName.trim()
-        if (!artistPlaceholderActive || selectedArtist.isBlank()) {
+    ): PlayerArtistCandidate? {
+        if (!artistPlaceholderActive || candidate.displayName.trim().isBlank()) {
             return null
         }
         resetFullscreenContentMode()
-        return selectedArtist
+        return candidate
     }
 
     fun finishArtistPlaceholderProgress(finalValue: Float) {

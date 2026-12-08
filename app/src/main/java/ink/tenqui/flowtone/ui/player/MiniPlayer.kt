@@ -111,6 +111,7 @@ fun MiniPlayer(
     onSetProviderSongLiked: suspend (ProviderSong, Boolean, Long, Long) -> Boolean = { _, _, _, _ -> false },
     onRefreshProviderSongLiked: (ProviderSong) -> Unit = {},
     onOpenArtist: (String) -> Unit = {},
+    onOpenProviderArtist: (ink.tenqui.flowtone.data.online.ProviderArtist) -> Unit = {},
     forceHidden: Boolean = false,
     modifier: Modifier = Modifier
 ) {
@@ -133,7 +134,8 @@ fun MiniPlayer(
         onPlayQueueSong,
         onPlayArtistSongQueue,
         onToggleSongLiked,
-        onOpenArtist
+        onOpenArtist,
+        onOpenProviderArtist
     ) {
         MiniPlayerCallbacks(
             onTogglePlayPause = onTogglePlayPause,
@@ -144,7 +146,8 @@ fun MiniPlayer(
             onPlayQueueSong = onPlayQueueSong,
             onPlayArtistSongQueue = onPlayArtistSongQueue,
             onToggleSongLiked = onToggleSongLiked,
-            onOpenArtist = onOpenArtist
+            onOpenArtist = onOpenArtist,
+            onOpenProviderArtist = onOpenProviderArtist
         )
     }
     val artworkUri = playerUiState.artworkUri
@@ -167,8 +170,30 @@ fun MiniPlayer(
     val lyricsViewModel: MusicViewModel = viewModel()
     val extensionManager = remember(context) { ExtensionManager.get(context) }
     val extensionRuntime by extensionManager.runtimeState.collectAsState()
-    val currentProviderSong = remember(playbackQueueItems, playerUiState.currentQueueId) {
-        playbackQueueItems.firstOrNull { it.queueId == playerUiState.currentQueueId }?.runtimeProviderSong
+    val currentQueueItem = remember(
+        playbackQueueItems,
+        playerUiState.currentQueueId,
+        currentQueueIndex,
+        currentSong
+    ) {
+        resolveCurrentPlaybackQueueItem(
+            playbackQueueItems = playbackQueueItems,
+            currentQueueId = playerUiState.currentQueueId,
+            currentQueueIndex = currentQueueIndex,
+            currentSong = currentSong
+        )
+    }
+    val currentProviderSong = currentQueueItem?.runtimeProviderSong
+    val currentArtistCandidates = remember(
+        currentSong,
+        currentQueueItem,
+        playerUiState.currentTrack
+    ) {
+        resolvePlayerArtistCandidates(
+            currentSong = currentSong,
+            currentQueueItem = currentQueueItem,
+            currentTrack = playerUiState.currentTrack
+        )
     }
     var favoriteDialogVisible by remember(playerUiState.currentQueueId, currentSong, extensionRuntime.generation, extensionRuntime.accountContextGeneration, extensionRuntime.isReloading) { mutableStateOf(false) }
     val openFavoriteDialog = {
@@ -583,14 +608,17 @@ fun MiniPlayer(
             transitions.exitFullscreenContentModeForSongChange(artistPlaceholderProgress)
         }
     )
-    val artistClickEnabled = !lyricsModeActive && isArtistClickEnabled(
-        isFullscreenPlayer = state.isFullscreenPlayer,
-        fullscreenContentMode = state.fullscreenContentMode,
-        fullscreenContentExitProgress = fullscreenContentExitProgress,
-        artistPlaceholderProgress = artistPlaceholderProgress
-    )
+    val artistClickEnabled = !lyricsModeActive &&
+        currentArtistCandidates.isNotEmpty() &&
+        isArtistClickEnabled(
+            isFullscreenPlayer = state.isFullscreenPlayer,
+            fullscreenContentMode = state.fullscreenContentMode,
+            fullscreenContentExitProgress = fullscreenContentExitProgress,
+            artistPlaceholderProgress = artistPlaceholderProgress
+        )
     val fullscreenInteractionHandlers = miniPlayerFullscreenInteractionHandlers(
         currentSong = currentSong,
+        artistCandidates = currentArtistCandidates,
         expanded = expanded,
         fullscreen = fullscreen,
         minimized = minimized,

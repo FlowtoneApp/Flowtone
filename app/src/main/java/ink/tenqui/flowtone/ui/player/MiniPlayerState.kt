@@ -31,7 +31,7 @@ internal class MiniPlayerState internal constructor(
     addToPlaylistEnteredFromLyricsState: MutableState<Boolean>,
     songInfoEnteredFromLyricsState: MutableState<Boolean>,
     artistEnteredFromLyricsState: MutableState<Boolean>,
-    artistPlaceholderArtistsState: MutableState<List<String>>,
+    artistPlaceholderArtistsState: MutableState<List<PlayerArtistCandidate>>,
     collapsedMetadataSwitchDirectionState: MutableState<Int>,
     isFullscreenPlayerState: MutableState<Boolean>,
     lastStableBackdropState: MutableState<PlayerBackdropState>,
@@ -166,8 +166,10 @@ internal fun rememberMiniPlayerState(
     val addToPlaylistEnteredFromLyricsState = remember { mutableStateOf(false) }
     val songInfoEnteredFromLyricsState = remember { mutableStateOf(false) }
     val artistEnteredFromLyricsState = remember { mutableStateOf(false) }
-    val artistPlaceholderArtistsState = rememberSaveable {
-        mutableStateOf(emptyList<String>())
+    val artistPlaceholderArtistsState = rememberSaveable(
+        stateSaver = PlayerArtistCandidateListSaver
+    ) {
+        mutableStateOf(emptyList())
     }
     val collapsedMetadataSwitchDirectionState = remember { mutableStateOf(1) }
     val isFullscreenPlayerState = remember {
@@ -191,8 +193,10 @@ internal fun rememberMiniPlayerState(
     val addToPlaylistListState = rememberLazyListState()
     val queueSheetBackgroundBlurProgress = remember { Animatable(0f) }
     val artistPlaceholderLocalSongs = remember(artistPlaceholderArtistsState.value, allSongs) {
-        if (artistPlaceholderArtistsState.value.size == 1) {
-            localSongsForArtist(allSongs, artistPlaceholderArtistsState.value.first())
+        val singleLocalCandidate = artistPlaceholderArtistsState.value.singleOrNull()
+            as? PlayerArtistCandidate.Local
+        if (singleLocalCandidate != null) {
+            localSongsForArtist(allSongs, singleLocalCandidate.artistName)
         } else {
             emptyList()
         }

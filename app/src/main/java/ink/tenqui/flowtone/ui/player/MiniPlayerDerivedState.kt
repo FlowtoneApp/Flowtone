@@ -54,7 +54,7 @@ internal fun isArtistPlaceholderActive(
 
 internal fun isArtistPlaceholderExitInProgress(
     fullscreenContentMode: FullscreenContentMode,
-    artistPlaceholderArtists: List<String>,
+    artistPlaceholderArtists: List<PlayerArtistCandidate>,
     artistPlaceholderProgress: Float
 ): Boolean =
     fullscreenContentMode == FullscreenContentMode.Playback &&
@@ -80,7 +80,7 @@ internal fun shouldShowAddToPlaylistGrid(
         addToPlaylistSharedProgress > 0.001f
 
 internal fun shouldShowArtistPlaceholderOverlay(
-    artistPlaceholderArtists: List<String>,
+    artistPlaceholderArtists: List<PlayerArtistCandidate>,
     artistPlaceholderActive: Boolean,
     artistPlaceholderProgress: Float
 ): Boolean =

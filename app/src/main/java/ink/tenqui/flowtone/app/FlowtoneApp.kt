@@ -469,7 +469,12 @@ fun FlowtoneApp(
     }
 
     fun openProviderArtist(artist: ProviderArtist) {
-        val destination = providerArtistDestination(artist) ?: return
+        val enrichedArtist = enrichProviderArtistByIdentity(
+            artist = artist,
+            navigationState = appState.secondaryNavigation,
+            searchUiState = searchUiState
+        )
+        val destination = providerArtistDestination(enrichedArtist) ?: return
         if (appState.searchActive) {
             appState.searchInputFocused = false
             appState.searchFocusRequest = 0
