@@ -161,6 +161,12 @@ class CredentialSecretStore internal constructor(
                 throw CredentialSecretStoreException(CredentialSecretFailure.StorageUnavailable)
         }
 
+    internal fun activeGenerationToken(sourceId: String): String? =
+        when (val resolution = resolveActiveDirectory(sourceId)) {
+            is ActiveDirectoryResolution.Resolved -> resolution.pointerTarget ?: InitialSecretGenerationToken
+            ActiveDirectoryResolution.Corrupted -> null
+        }
+
     internal fun namedFields(sourceId: String): List<NamedSecretStatus> {
         val directory = requireActiveDirectory(sourceId)
         return namedFieldsInDirectory(sourceId, directory)
@@ -608,6 +614,7 @@ class CredentialSecretStore internal constructor(
         private const val MaxEnvelopeBytes = 32 * 1024 * 1024
         private const val AadDomain = "flowtone.credential.secret.v1"
         private const val LegacyNamedDirectoryName = "named-v1"
+        internal const val InitialSecretGenerationToken = LegacyNamedDirectoryName
         private const val ActiveGenerationPointerFileName = "active-v2.ptr"
         private val GenerationDirectoryPattern = Regex("gen-[a-zA-Z0-9-]{8,64}")
         private val SafeSourceId = Regex("cs_[a-zA-Z0-9-]{8,128}")

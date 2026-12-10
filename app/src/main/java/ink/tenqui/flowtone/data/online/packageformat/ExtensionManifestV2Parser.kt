@@ -31,6 +31,8 @@ import ink.tenqui.flowtone.data.online.credential.NamedSecretField
 import ink.tenqui.flowtone.data.online.credential.NamedSecretType
 import ink.tenqui.flowtone.data.online.credential.NamedCredentialRequestField
 import ink.tenqui.flowtone.data.online.credential.NamedCredentialRequestContract
+import ink.tenqui.flowtone.data.online.credential.OAuthClientIdSource
+import ink.tenqui.flowtone.data.online.credential.OAuthTokenOutputMapping
 import ink.tenqui.flowtone.data.online.credential.CredentialInjection
 import ink.tenqui.flowtone.data.online.credential.CredentialTargetOrigin
 import ink.tenqui.flowtone.data.online.network.ExtensionHttpMethod
@@ -72,7 +74,7 @@ internal object ExtensionManifestV2Parser {
         val credentialAtLeastOneGroups = parseCredentialAtLeastOneGroups(json)
         val networkPermissions = parseNetworkPermissions(json)
         CredentialRequestValidator.requireValid(credentialRequests, credentialAtLeastOneGroups)
-        ExtensionLoginMethodValidator.requireValid(loginMethods, networkPermissions)
+        ExtensionLoginMethodValidator.requireValid(loginMethods, networkPermissions, configuration)
         val manifest = ExtensionManifestJson.commonManifest(
             json = json,
             capabilities = capabilityIds,
@@ -300,6 +302,30 @@ internal object ExtensionManifestV2Parser {
     private val DirectMappingAllowedKeys = setOf("kind", "outputFieldId")
     private val CookieHeaderMappingAllowedKeys = setOf("kind", "cookieMappings")
     private val CookieMappingItemAllowedKeys = setOf("cookieName", "outputFieldId")
+    private val OAuthExecutionRequiredKeys = setOf(
+        "kind",
+        "authorizationEndpoint",
+        "tokenEndpoint",
+        "clientId",
+        "redirectUri",
+        "tokenMapping"
+    )
+    private val OAuthExecutionAllowedKeys = OAuthExecutionRequiredKeys + setOf(
+        "scopes",
+        "supportsRefreshToken",
+        "extraAuthorizationParams",
+        "extraTokenParams"
+    )
+    private val OAuthClientIdConfigObjectKeys = setOf("kind", "fieldId")
+    private val OAuthTokenMappingRequiredKeys = setOf("accessTokenFieldId")
+    private val OAuthTokenMappingAllowedKeys = OAuthTokenMappingRequiredKeys + setOf(
+        "accessTokenPath",
+        "refreshTokenFieldId",
+        "refreshTokenPath",
+        "expiresInPath",
+        "tokenTypePath",
+        "acceptedTokenTypes"
+    )
 
     private fun parseLoginMethods(json: JSONObject): List<ExtensionLoginMethodDeclaration> {
         if (!json.has("loginMethods")) return emptyList()
@@ -465,7 +491,137 @@ internal object ExtensionManifestV2Parser {
             ?: throw IllegalArgumentException("loginMethods[$methodIndex].execution.kind 必须是字符串")
         return when (kind) {
             ExtensionLoginExecutionSpec.Manual.Kind -> parseManualLoginExecution(executionJson, methodIndex)
+            ExtensionLoginExecutionSpec.OAuthPkce.Kind -> parseOAuthPkceLoginExecution(executionJson, methodIndex)
             else -> throw IllegalArgumentException("不支持的登录执行类型：$kind")
+        }
+    }
+
+    private fun parseOAuthPkceLoginExecution(
+        executionJson: JSONObject,
+        methodIndex: Int
+    ): ExtensionLoginExecutionSpec.OAuthPkce {
+        val path = "loginMethods[$methodIndex].execution"
+        val keys = executionJson.keys().asSequence().toSet()
+        require(OAuthExecutionRequiredKeys.all { it in keys } && keys.all { it in OAuthExecutionAllowedKeys }) {
+            "$path 字段集合非法（不允许声明 clientSecret 或未授权字段）"
+        }
+        val authorizationEndpoint = executionJson.opt("authorizationEndpoint") as? String
+            ?: throw IllegalArgumentException("$path.authorizationEndpoint 必须是字符串")
+        val tokenEndpoint = executionJson.opt("tokenEndpoint") as? String
+            ?: throw IllegalArgumentException("$path.tokenEndpoint 必须是字符串")
+        val redirectUri = executionJson.opt("redirectUri") as? String
+            ?: throw IllegalArgumentException("$path.redirectUri 必须是字符串")
+
+        val clientId = when (val rawClientId = executionJson.opt("clientId")) {
+            is String -> OAuthClientIdSource.Literal(rawClientId)
+            is JSONObject -> {
+                require(
+                    rawClientId.keys().asSequence().toSet() == OAuthClientIdConfigObjectKeys &&
+                        rawClientId.opt("kind") == "config_field" &&
+                        rawClientId.opt("fieldId") is String
+                ) {
+                    "$path.clientId 配置引用对象格式非法"
+                }
+                OAuthClientIdSource.FromConfiguration(rawClientId.getString("fieldId"))
+            }
+            else -> throw IllegalArgumentException("$path.clientId 必须是字符串或 config_field 引用对象")
+        }
+
+        val scopes = if (executionJson.has("scopes")) {
+            val rawScopes = executionJson.opt("scopes") as? org.json.JSONArray
+                ?: throw IllegalArgumentException("$path.scopes 必须是字符串数组")
+            List(rawScopes.length()) { scopeIdx ->
+                rawScopes.opt(scopeIdx) as? String
+                    ?: throw IllegalArgumentException("$path.scopes[$scopeIdx] 必须是字符串")
+            }
+        } else {
+            emptyList()
+        }
+
+        val supportsRefreshToken = if (executionJson.has("supportsRefreshToken")) {
+            require(executionJson.opt("supportsRefreshToken") is Boolean) {
+                "$path.supportsRefreshToken 必须是布尔值"
+            }
+            executionJson.getBoolean("supportsRefreshToken")
+        } else {
+            false
+        }
+
+        val mappingPath = "$path.tokenMapping"
+        val mappingJson = executionJson.opt("tokenMapping") as? JSONObject
+            ?: throw IllegalArgumentException("$mappingPath 必须是对象")
+        val mappingKeys = mappingJson.keys().asSequence().toSet()
+        require(
+            OAuthTokenMappingRequiredKeys.all { it in mappingKeys } &&
+                mappingKeys.all { it in OAuthTokenMappingAllowedKeys } &&
+                mappingJson.opt("accessTokenFieldId") is String
+        ) {
+            "$mappingPath 字段集合非法"
+        }
+        val acceptedTokenTypes = if (mappingJson.has("acceptedTokenTypes")) {
+            val rawTypes = mappingJson.opt("acceptedTokenTypes") as? org.json.JSONArray
+                ?: throw IllegalArgumentException("$mappingPath.acceptedTokenTypes 必须是字符串数组")
+            List(rawTypes.length()) { typeIdx ->
+                rawTypes.opt(typeIdx) as? String
+                    ?: throw IllegalArgumentException("$mappingPath.acceptedTokenTypes[$typeIdx] 必须是字符串")
+            }
+        } else {
+            listOf(OAuthTokenOutputMapping.DefaultAcceptedTokenType)
+        }
+        val explicitRefreshTokenPath =
+            mappingJson.optionalStrictString("refreshTokenPath", "$mappingPath.refreshTokenPath")
+        val tokenMapping = OAuthTokenOutputMapping(
+            accessTokenFieldId = mappingJson.getString("accessTokenFieldId"),
+            accessTokenPath = mappingJson.optionalStrictString("accessTokenPath", "$mappingPath.accessTokenPath")
+                ?: OAuthTokenOutputMapping.DefaultAccessTokenPath,
+            refreshTokenFieldId = mappingJson.optionalStrictString("refreshTokenFieldId", "$mappingPath.refreshTokenFieldId"),
+            refreshTokenPath = explicitRefreshTokenPath
+                ?: if (supportsRefreshToken) OAuthTokenOutputMapping.DefaultRefreshTokenPath else null,
+            expiresInPath = mappingJson.optionalStrictString("expiresInPath", "$mappingPath.expiresInPath")
+                ?: OAuthTokenOutputMapping.DefaultExpiresInPath,
+            tokenTypePath = mappingJson.optionalStrictString("tokenTypePath", "$mappingPath.tokenTypePath")
+                ?: OAuthTokenOutputMapping.DefaultTokenTypePath,
+            acceptedTokenTypes = acceptedTokenTypes
+        )
+
+        val extraAuthorizationParams = parseStrictStringMap(
+            parent = executionJson,
+            key = "extraAuthorizationParams",
+            path = "$path.extraAuthorizationParams"
+        )
+        val extraTokenParams = parseStrictStringMap(
+            parent = executionJson,
+            key = "extraTokenParams",
+            path = "$path.extraTokenParams"
+        )
+
+        return ExtensionLoginExecutionSpec.OAuthPkce(
+            authorizationEndpoint = authorizationEndpoint,
+            tokenEndpoint = tokenEndpoint,
+            clientId = clientId,
+            redirectUri = redirectUri,
+            scopes = scopes,
+            supportsRefreshToken = supportsRefreshToken,
+            tokenMapping = tokenMapping,
+            extraAuthorizationParams = extraAuthorizationParams,
+            extraTokenParams = extraTokenParams
+        )
+    }
+
+    private fun parseStrictStringMap(
+        parent: JSONObject,
+        key: String,
+        path: String
+    ): Map<String, String> {
+        if (!parent.has(key)) return emptyMap()
+        val obj = parent.opt(key) as? JSONObject
+            ?: throw IllegalArgumentException("$path 必须是对象")
+        return buildMap {
+            obj.keys().forEach { paramName ->
+                val paramValue = obj.opt(paramName) as? String
+                    ?: throw IllegalArgumentException("$path.$paramName 必须是字符串")
+                put(paramName, paramValue)
+            }
         }
     }
 

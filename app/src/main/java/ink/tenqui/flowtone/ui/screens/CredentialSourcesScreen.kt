@@ -80,7 +80,8 @@ import kotlinx.coroutines.withContext
 internal data class CredentialHomeAccountItem(
     val source: CredentialSource,
     val platformName: String,
-    val authorizationSummary: AccountAuthorizationSummary
+    val authorizationSummary: AccountAuthorizationSummary,
+    val reauthRequired: Boolean = false
 )
 
 internal fun credentialAccountExtensionCountLabel(summary: AccountAuthorizationSummary): String = when {
@@ -90,10 +91,13 @@ internal fun credentialAccountExtensionCountLabel(summary: AccountAuthorizationS
 }
 
 internal fun credentialAccountHomeSubtitle(item: CredentialHomeAccountItem): String =
-    if (item.source.isLegacyUnsupported) {
-        "${ExtensionLoginMethodCatalog.LegacyRetiredPlatformLabel} · 可打开后移除"
-    } else {
-        "${item.platformName} · 已保存账户 · ${credentialAccountExtensionCountLabel(item.authorizationSummary)}"
+    when {
+        item.source.isLegacyUnsupported ->
+            "${ExtensionLoginMethodCatalog.LegacyRetiredPlatformLabel} · 可打开后移除"
+        item.reauthRequired ->
+            "${item.platformName} · 登录已过期，请重新登录 · ${credentialAccountExtensionCountLabel(item.authorizationSummary)}"
+        else ->
+            "${item.platformName} · 已保存账户 · ${credentialAccountExtensionCountLabel(item.authorizationSummary)}"
     }
 
 internal fun accountExtensionAuthStateLabel(state: AccountExtensionAuthorizationState): String = when (state) {
@@ -149,7 +153,8 @@ internal fun CredentialSourcesScreen(
                             platformsByRealm = platformsByRealm
                         ),
                         authorizationSummary = summaries[source.id]
-                            ?: AccountAuthorizationSummary(source.id, emptyList())
+                            ?: AccountAuthorizationSummary(source.id, emptyList()),
+                        reauthRequired = sourceRepository.isOAuthReauthRequired(source)
                     )
                 }
                 items to aggregatedPlatforms
@@ -246,7 +251,7 @@ internal fun CredentialSourcesScreen(
                                     Text(
                                         credentialAccountHomeSubtitle(item),
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = if (item.source.isLegacyUnsupported) {
+                                        color = if (item.source.isLegacyUnsupported || item.reauthRequired) {
                                             MaterialTheme.colorScheme.error
                                         } else {
                                             MaterialTheme.colorScheme.onSurfaceVariant
@@ -522,6 +527,7 @@ internal fun CredentialAccountDetailScreen(
     var source by remember(sourceId) { mutableStateOf<CredentialSource?>(null) }
     var platformName by remember(sourceId) { mutableStateOf("") }
     var summary by remember(sourceId) { mutableStateOf(AccountAuthorizationSummary(sourceId, emptyList())) }
+    var reauthRequired by remember(sourceId) { mutableStateOf(false) }
     var loading by remember(sourceId) { mutableStateOf(true) }
     var loadError by remember(sourceId) { mutableStateOf(false) }
     var renaming by remember(sourceId) { mutableStateOf(false) }
@@ -544,14 +550,16 @@ internal fun CredentialAccountDetailScreen(
                     platformsByRealm = platformsByRealm
                 )
                 val authSummary = grantRepository.evaluateForCredentialSource(sourceId, installed)
-                Triple(loadedSource, resolvedPlatform, authSummary)
+                val needsReauth = sourceRepository.isOAuthReauthRequired(loadedSource)
+                Quadruple(loadedSource, resolvedPlatform, authSummary, needsReauth)
             }
         }
-        val triple = result.getOrNull()
-        source = triple?.first
-        platformName = triple?.second.orEmpty()
-        summary = triple?.third ?: AccountAuthorizationSummary(sourceId, emptyList())
-        loadError = triple == null
+        val loaded = result.getOrNull()
+        source = loaded?.source
+        platformName = loaded?.platformName.orEmpty()
+        summary = loaded?.summary ?: AccountAuthorizationSummary(sourceId, emptyList())
+        reauthRequired = loaded?.reauthRequired == true
+        loadError = loaded == null
         loading = false
     }
 
@@ -664,11 +672,39 @@ internal fun CredentialAccountDetailScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    "所属平台：$platformName · 已保存账户",
+                                    if (reauthRequired) {
+                                        "所属平台：$platformName · 登录已过期，请重新登录"
+                                    } else {
+                                        "所属平台：$platformName · 已保存账户"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = if (reauthRequired) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
                                     modifier = Modifier.padding(top = 4.dp)
                                 )
+                                currentSource.oauthBinding?.let { binding ->
+                                    val oauthStatusLine = when {
+                                        reauthRequired ->
+                                            "OAuth 状态：访问令牌已失效或刷新未通过，请通过平台登录方式重新登录并选择更新此账户。"
+                                        binding.refreshable ->
+                                            "OAuth 状态：支持按需自动刷新访问令牌"
+                                        else ->
+                                            "OAuth 状态：单次访问令牌（平台未签发自动刷新令牌）"
+                                    }
+                                    Text(
+                                        oauthStatusLine,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (reauthRequired) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier.padding(top = 2.dp)
+                                    )
+                                }
                                 currentSource.remoteIdentity?.let { remote ->
                                     val identitySummary = remote.displayName
                                         ?.let { "最近核验远程账户：$it（不代表凭据持续有效）" }
@@ -1104,3 +1140,10 @@ internal fun CredentialSourceEditScreen(
         }
     }
 }
+
+private data class Quadruple(
+    val source: CredentialSource,
+    val platformName: String,
+    val summary: AccountAuthorizationSummary,
+    val reauthRequired: Boolean
+)

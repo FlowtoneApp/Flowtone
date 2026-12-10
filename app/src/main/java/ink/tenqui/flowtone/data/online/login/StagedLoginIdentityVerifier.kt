@@ -47,7 +47,7 @@ internal class StagedLoginIdentityVerifier(
     private val nowEpochMillis: () -> Long = System::currentTimeMillis
 ) {
     suspend fun verify(
-        contract: BoundManualLoginContract,
+        contract: BoundLoginContract,
         stagedSecrets: StagedLoginSecrets,
         isTaskAndContractValid: () -> Boolean
     ): IdentityVerificationOutcome {

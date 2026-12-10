@@ -41,6 +41,8 @@ import ink.tenqui.flowtone.data.online.credential.CredentialGrantLifecycleLocks
 import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodCatalog
 import ink.tenqui.flowtone.data.online.login.LoginExecutionCoordinator
 import ink.tenqui.flowtone.data.online.login.StagedLoginIdentityVerifier
+import ink.tenqui.flowtone.data.online.oauth.OAuthRefreshCoordinator
+import ink.tenqui.flowtone.data.online.oauth.OAuthTokenExchanger
 import ink.tenqui.flowtone.data.online.runtime.JavaScriptArtistAvatarExtension
 import ink.tenqui.flowtone.data.online.runtime.JavaScriptArtistMetadataExtension
 import ink.tenqui.flowtone.data.online.runtime.JavaScriptExtensionRuntime
@@ -165,12 +167,22 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
     private val credentialRequestResolver = CredentialRequestResolver(
         credentialGrantStore, credentialSourceRepository
     ) { id -> installer.scan().firstOrNull { it.manifest.id == id } }
+    private val oauthTokenExchanger = OAuthTokenExchanger(gateway = gateway)
+    private val oauthRefreshCoordinator = OAuthRefreshCoordinator(
+        grants = credentialGrantStore,
+        sources = credentialSourceRepository,
+        tokenExchanger = oauthTokenExchanger,
+        currentInstalled = { id -> installer.scan().firstOrNull { it.manifest.id == id } },
+        configStore = configStore
+    )
     internal val loginExecutionCoordinator = LoginExecutionCoordinator(
         sourceRepository = credentialSourceRepository,
         installedExtensions = ::installedExtensions,
         onAccountContextChanged = ::invalidateCredentialContext,
         grantRepository = credentialGrantRepository,
-        identityVerifier = StagedLoginIdentityVerifier(gateway = gateway)
+        identityVerifier = StagedLoginIdentityVerifier(gateway = gateway),
+        oauthTokenExchanger = oauthTokenExchanger,
+        configStore = configStore
     )
     private val mutex = Mutex()
     private val accountContextGeneration = AtomicLong()
@@ -379,9 +391,13 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
     /** Refreshes one running isolate's Host-owned ordinary configuration snapshot. */
     internal suspend fun refreshRuntimeConfiguration(extensionId: String): Boolean = mutex.withLock {
         invalidateCredentialContext()
+        loginExecutionCoordinator.onInstalledExtensionsChanged(installedExtensionsSnapshot())
         val runtime = runtimes[extensionId] ?: return@withLock false
         runtimeLifecycle.execute { runtime.refreshConfiguration() }
     }
+
+    internal fun handleOAuthCallbackUri(rawUri: String?): Boolean =
+        loginExecutionCoordinator.onOAuthRedirectUriReceived(rawUri)
 
     /** Invalidates account-scoped in-memory results after a credential source or grant changes. */
     internal fun invalidateCredentialContext() {
@@ -1034,6 +1050,17 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
             extensionId = installed.manifest.id,
             capability = "host_api",
             allowedPermissions = installed.descriptor.networkPermissions,
+            preFlight = { requestId, url ->
+                val instanceId = installed.installationInstanceId
+                if (!instanceId.isNullOrBlank()) {
+                    oauthRefreshCoordinator.ensureFreshForAuthorizedRequest(
+                        callerExtensionId = installed.manifest.id,
+                        callerInstallationInstanceId = instanceId,
+                        requestId = requestId,
+                        targetUrl = url
+                    )
+                }
+            },
             commit = { admission, requestId, url ->
                 val instanceId = installed.installationInstanceId
                     ?: throw CredentialResolutionException(CredentialResolutionError.CREDENTIAL_NOT_AUTHORIZED)
@@ -1173,6 +1200,7 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
 
     override fun close() {
         loginExecutionCoordinator.close()
+        oauthRefreshCoordinator.close()
         runtimeLifecycle.close()
         disposeRuntime(clearExtensionDataFor = emptySet(), clearPlaybackResources = true)
         privateCache.flushDirty()

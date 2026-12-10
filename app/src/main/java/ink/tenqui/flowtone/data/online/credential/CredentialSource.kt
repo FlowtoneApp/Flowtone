@@ -17,12 +17,105 @@ data class VerifiedRemoteAccountIdentity(
     val verifiedByLoginMethodId: String
 )
 
+enum class OAuthRefreshHealthState {
+    Healthy,
+    ReauthRequired
+}
+
+data class OAuthRefreshContractSnapshot(
+    val providerExtensionId: String,
+    val providerInstallationInstanceId: String,
+    val loginMethodId: String,
+    val realm: String,
+    val tokenEndpoint: String,
+    val clientId: String,
+    val accessTokenField: NamedSecretField,
+    val refreshTokenField: NamedSecretField? = null,
+    val accessTokenPath: String = OAuthTokenOutputMapping.DefaultAccessTokenPath,
+    val refreshTokenPath: String? = null,
+    val expiresInPath: String = OAuthTokenOutputMapping.DefaultExpiresInPath,
+    val tokenTypePath: String = OAuthTokenOutputMapping.DefaultTokenTypePath,
+    val acceptedTokenTypes: List<String> = listOf(OAuthTokenOutputMapping.DefaultAcceptedTokenType),
+    val extraTokenParams: Map<String, String> = emptyMap()
+)
+
+data class OAuthCredentialBinding(
+    val contract: OAuthRefreshContractSnapshot,
+    val refreshable: Boolean,
+    val issuedAtEpochMillis: Long,
+    val accessTokenExpiresAtEpochMillis: Long? = null,
+    val secretGeneration: String,
+    val healthState: OAuthRefreshHealthState = OAuthRefreshHealthState.Healthy,
+    val lastRefreshedAtEpochMillis: Long? = null
+) {
+    fun isGenerationConsistent(activeSecretGeneration: String?): Boolean =
+        !activeSecretGeneration.isNullOrBlank() && activeSecretGeneration == secretGeneration
+
+    fun isProactiveRefreshDue(nowEpochMillis: Long): Boolean {
+        if (!refreshable || healthState != OAuthRefreshHealthState.Healthy) return false
+        val expiresAt = accessTokenExpiresAtEpochMillis ?: return false
+        val lifetimeMs = (expiresAt - issuedAtEpochMillis).coerceAtLeast(0L)
+        val skewMs = minOf(DefaultRefreshSkewMillis, lifetimeMs / 3L)
+        return nowEpochMillis >= expiresAt - skewMs
+    }
+
+    fun isUnusableForAccountMatch(
+        nowEpochMillis: Long,
+        activeSecretGeneration: String?,
+        forcedReauth: Boolean = false
+    ): Boolean {
+        if (forcedReauth || healthState == OAuthRefreshHealthState.ReauthRequired) return true
+        if (!isGenerationConsistent(activeSecretGeneration)) return true
+        if (!refreshable &&
+            accessTokenExpiresAtEpochMillis != null &&
+            nowEpochMillis >= accessTokenExpiresAtEpochMillis
+        ) {
+            return true
+        }
+        return false
+    }
+
+    fun isUnusableForTransportCommit(
+        nowEpochMillis: Long,
+        activeSecretGeneration: String?,
+        forcedReauth: Boolean = false
+    ): Boolean {
+        if (isUnusableForAccountMatch(nowEpochMillis, activeSecretGeneration, forcedReauth)) return true
+        if (accessTokenExpiresAtEpochMillis != null && nowEpochMillis >= accessTokenExpiresAtEpochMillis) {
+            return true
+        }
+        return false
+    }
+
+    companion object {
+        const val DefaultRefreshSkewMillis = 60_000L
+    }
+}
+
+internal data class OAuthCredentialBindingDraft(
+    val contract: OAuthRefreshContractSnapshot,
+    val refreshable: Boolean,
+    val issuedAtEpochMillis: Long,
+    val accessTokenExpiresAtEpochMillis: Long?
+) {
+    fun toBinding(secretGeneration: String): OAuthCredentialBinding = OAuthCredentialBinding(
+        contract = contract,
+        refreshable = refreshable,
+        issuedAtEpochMillis = issuedAtEpochMillis,
+        accessTokenExpiresAtEpochMillis = accessTokenExpiresAtEpochMillis,
+        secretGeneration = secretGeneration,
+        healthState = OAuthRefreshHealthState.Healthy,
+        lastRefreshedAtEpochMillis = null
+    )
+}
+
 /** 用户拥有的服务账户元数据；敏感字段统一存于 CredentialSecretStore 的具名密文目录。 */
 data class CredentialSource(
     val id: String,
     val label: String,
     val realm: String? = null,
     val remoteIdentity: VerifiedRemoteAccountIdentity? = null,
+    val oauthBinding: OAuthCredentialBinding? = null,
     /** 仅用于识别旧版本遗留的固定凭据类型（如 webdav / account_password），新建账户恒为 null。 */
     val legacyType: String? = null,
     /** 仅用于在重写 sources.json 时原样保留旧版本遗留公开字段，不向新模型暴露。 */
@@ -51,6 +144,8 @@ object CredentialSourceValidator {
     private val SafeSourceId = Regex("cs_[a-zA-Z0-9-]{8,128}")
     private val SafeExtensionId = Regex("[a-z0-9]+([._-][a-z0-9]+)*")
     private val SafeMethodId = Regex("[a-zA-Z][a-zA-Z0-9._-]{0,63}")
+    private val SafeInstanceId = Regex("[a-zA-Z0-9._-]{1,128}")
+    private val SafeSecretGeneration = Regex("named-v1|gen-[a-zA-Z0-9-]{8,64}")
     const val MaxRemoteAccountIdLength = 256
     const val MaxRemoteDisplayNameLength = 120
     const val MaxRemoteAvatarUrlLength = 1024
@@ -71,6 +166,9 @@ object CredentialSourceValidator {
             source.remoteIdentity?.let { identity ->
                 addAll(validateRemoteIdentity(identity))
             }
+            source.oauthBinding?.let { binding ->
+                addAll(validateOAuthBinding(binding, source.realm))
+            }
         } else {
             if (source.legacyType !in LegacyFixedTypes || source.realm != null) {
                 add(CredentialSourceViolation("type", "不支持的旧凭据类型"))
@@ -78,6 +176,111 @@ object CredentialSourceValidator {
             if (source.remoteIdentity != null) {
                 add(CredentialSourceViolation("remoteIdentity", "旧版固定凭据不支持远程身份记录"))
             }
+            if (source.oauthBinding != null) {
+                add(CredentialSourceViolation("oauthBinding", "旧版固定凭据不支持 OAuth 绑定"))
+            }
+        }
+    }
+
+    fun validateOAuthBinding(
+        binding: OAuthCredentialBinding,
+        expectedRealm: String?
+    ): List<CredentialSourceViolation> = buildList {
+        val contract = binding.contract
+        if (contract.providerExtensionId.length > 128 || !SafeExtensionId.matches(contract.providerExtensionId)) {
+            add(CredentialSourceViolation("oauthBinding.providerExtensionId", "OAuth 提供扩展 ID 非法"))
+        }
+        if (!SafeInstanceId.matches(contract.providerInstallationInstanceId) ||
+            contract.providerInstallationInstanceId.any(Char::isISOControl)
+        ) {
+            add(CredentialSourceViolation("oauthBinding.providerInstallationInstanceId", "OAuth 提供扩展实例 ID 非法"))
+        }
+        if (!SafeMethodId.matches(contract.loginMethodId)) {
+            add(CredentialSourceViolation("oauthBinding.loginMethodId", "OAuth 登录方法 ID 非法"))
+        }
+        if (!CredentialRealm.isValid(contract.realm) ||
+            (expectedRealm != null && contract.realm != expectedRealm)
+        ) {
+            add(CredentialSourceViolation("oauthBinding.realm", "OAuth 绑定 realm 与账户不匹配"))
+        }
+        val endpointUri = runCatching { URI(contract.tokenEndpoint) }.getOrNull()
+        val endpointHost = endpointUri?.host?.trimEnd('.')?.lowercase(Locale.ROOT)
+        if (contract.tokenEndpoint.isEmpty() ||
+            contract.tokenEndpoint != contract.tokenEndpoint.trim() ||
+            contract.tokenEndpoint.length > ExtensionLoginMethodLimits.MaxOAuthEndpointUrlLength ||
+            contract.tokenEndpoint.any(Char::isISOControl) ||
+            endpointUri == null ||
+            !endpointUri.scheme.equals("https", ignoreCase = true) ||
+            endpointUri.rawUserInfo != null ||
+            endpointUri.rawQuery != null ||
+            endpointUri.rawFragment != null ||
+            endpointHost.isNullOrBlank() ||
+            isLocalOrPrivateHost(endpointHost)
+        ) {
+            add(CredentialSourceViolation("oauthBinding.tokenEndpoint", "OAuth Token 端点非法"))
+        }
+        if (contract.clientId.isEmpty() ||
+            contract.clientId != contract.clientId.trim() ||
+            contract.clientId.length > ExtensionLoginMethodLimits.MaxOAuthClientIdLength ||
+            contract.clientId.any(Char::isISOControl)
+        ) {
+            add(CredentialSourceViolation("oauthBinding.clientId", "OAuth clientId 非法"))
+        }
+        if (contract.accessTokenField.type != NamedSecretType.Token) {
+            add(CredentialSourceViolation("oauthBinding.accessTokenField", "OAuth Access Token 字段必须是 token 类型"))
+        }
+        if (contract.refreshTokenField != null) {
+            if (contract.refreshTokenField.type != NamedSecretType.Token ||
+                contract.refreshTokenField.id == contract.accessTokenField.id
+            ) {
+                add(CredentialSourceViolation("oauthBinding.refreshTokenField", "OAuth Refresh Token 字段非法"))
+            }
+            if (contract.refreshTokenPath == null || !RestrictedJsonFieldPath.isValid(contract.refreshTokenPath)) {
+                add(CredentialSourceViolation("oauthBinding.refreshTokenPath", "OAuth refreshTokenPath 非法"))
+            }
+        } else {
+            if (binding.refreshable || contract.refreshTokenPath != null) {
+                add(CredentialSourceViolation("oauthBinding.refreshable", "未声明 Refresh Token 字段时不能标记为可刷新"))
+            }
+        }
+        if (!RestrictedJsonFieldPath.isValid(contract.accessTokenPath) ||
+            !RestrictedJsonFieldPath.isValid(contract.expiresInPath) ||
+            !RestrictedJsonFieldPath.isValid(contract.tokenTypePath)
+        ) {
+            add(CredentialSourceViolation("oauthBinding.paths", "OAuth 响应提取路径非法"))
+        }
+        if (contract.acceptedTokenTypes.isEmpty() ||
+            contract.acceptedTokenTypes.size > ExtensionLoginMethodLimits.MaxAcceptedTokenTypes ||
+            contract.acceptedTokenTypes.any { !CredentialHttpHeaderRules.isValidAuthorizationScheme(it) }
+        ) {
+            add(CredentialSourceViolation("oauthBinding.acceptedTokenTypes", "OAuth acceptedTokenTypes 非法"))
+        }
+        if (contract.extraTokenParams.size > ExtensionLoginMethodLimits.MaxExtraOAuthParams ||
+            contract.extraTokenParams.any { (k, v) ->
+                k.isBlank() ||
+                    k.length > ExtensionLoginMethodLimits.MaxOAuthParamNameLength ||
+                    v.isBlank() ||
+                    v != v.trim() ||
+                    v.length > ExtensionLoginMethodLimits.MaxOAuthParamValueLength ||
+                    k.any(Char::isISOControl) ||
+                    v.any(Char::isISOControl)
+            }
+        ) {
+            add(CredentialSourceViolation("oauthBinding.extraTokenParams", "OAuth extraTokenParams 非法"))
+        }
+        if (binding.issuedAtEpochMillis <= 0L) {
+            add(CredentialSourceViolation("oauthBinding.issuedAtEpochMillis", "OAuth 签发时间非法"))
+        }
+        if (binding.accessTokenExpiresAtEpochMillis != null &&
+            binding.accessTokenExpiresAtEpochMillis < binding.issuedAtEpochMillis
+        ) {
+            add(CredentialSourceViolation("oauthBinding.accessTokenExpiresAtEpochMillis", "OAuth 过期时间非法"))
+        }
+        if (binding.lastRefreshedAtEpochMillis != null && binding.lastRefreshedAtEpochMillis <= 0L) {
+            add(CredentialSourceViolation("oauthBinding.lastRefreshedAtEpochMillis", "OAuth 最近刷新时间非法"))
+        }
+        if (!SafeSecretGeneration.matches(binding.secretGeneration)) {
+            add(CredentialSourceViolation("oauthBinding.secretGeneration", "OAuth 密文代际标识非法"))
         }
     }
 

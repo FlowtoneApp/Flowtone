@@ -1,0 +1,163 @@
+{
+  "formatVersion": 2,
+  "id": "flowtone.test.login.oauth",
+  "name": "示例 OAuth 登录扩展",
+  "version": "0.1.0",
+  "author": "开发者 D",
+  "description": "用于验证阶段 6C 标准 OAuth 2.0 Authorization Code + PKCE 登录与按需自动刷新的独立测试扩展，不内置于正式 APK。",
+  "entry": "main.js",
+  "capabilities": [],
+  "configuration": {
+    "fields": [
+      {
+        "id": "public_client_id",
+        "type": "text",
+        "label": "公共客户端 Client ID",
+        "description": "可选覆盖标准公共客户端 OAuth Client ID（非敏感公开标识）",
+        "defaultValue": "flowtone-config-public-client",
+        "requirement": "optional"
+      }
+    ]
+  },
+  "loginMethods": [
+    {
+      "id": "oauth_pkce_with_refresh",
+      "realm": "music.example.com",
+      "platformName": "示例音乐平台 A",
+      "label": "浏览器 OAuth 授权登录",
+      "description": "通过外部浏览器完成标准 OAuth 2.0 + PKCE S256 授权，支持按需自动刷新访问令牌。",
+      "outputs": [
+        {
+          "id": "token.access",
+          "type": "token",
+          "required": true
+        },
+        {
+          "id": "token.refresh",
+          "type": "token",
+          "required": false
+        }
+      ],
+      "identityVerification": {
+        "request": {
+          "url": "https://api.example.com/v1/me",
+          "method": "GET",
+          "headers": {
+            "Accept": "application/json"
+          },
+          "injections": [
+            {
+              "fieldId": "token.access",
+              "injection": "bearer"
+            }
+          ]
+        },
+        "response": {
+          "accountId": "$.data.user.id",
+          "accountName": "$.data.user.display_name",
+          "avatar": "$.data.user.avatar_url"
+        }
+      },
+      "execution": {
+        "kind": "oauth_pkce",
+        "authorizationEndpoint": "https://auth.example.com/oauth2/authorize",
+        "tokenEndpoint": "https://auth.example.com/oauth2/token",
+        "clientId": "flowtone-demo-public-client",
+        "redirectUri": "ink.tenqui.flowtone:/oauth/callback",
+        "scopes": [
+          "profile.read",
+          "library.read"
+        ],
+        "supportsRefreshToken": true,
+        "tokenMapping": {
+          "accessTokenFieldId": "token.access",
+          "accessTokenPath": "$.access_token",
+          "refreshTokenFieldId": "token.refresh",
+          "refreshTokenPath": "$.refresh_token",
+          "expiresInPath": "$.expires_in",
+          "tokenTypePath": "$.token_type",
+          "acceptedTokenTypes": [
+            "Bearer"
+          ]
+        },
+        "extraAuthorizationParams": {
+          "prompt": "consent"
+        }
+      }
+    },
+    {
+      "id": "oauth_pkce_no_refresh",
+      "realm": "music.example.com",
+      "platformName": "示例音乐平台 A",
+      "label": "单次访问令牌 OAuth 登录",
+      "description": "使用扩展非敏感配置中的 Client ID 发起标准 OAuth PKCE 授权，不启用刷新令牌。",
+      "outputs": [
+        {
+          "id": "token.access",
+          "type": "token",
+          "required": true
+        }
+      ],
+      "identityVerification": {
+        "request": {
+          "url": "https://api.example.com/v1/me",
+          "method": "GET",
+          "injections": [
+            {
+              "fieldId": "token.access",
+              "injection": "bearer"
+            }
+          ]
+        },
+        "response": {
+          "accountId": "$.data.user.id",
+          "accountName": "$.data.user.display_name"
+        }
+      },
+      "execution": {
+        "kind": "oauth_pkce",
+        "authorizationEndpoint": "https://auth.example.com/oauth2/authorize",
+        "tokenEndpoint": "https://auth.example.com/oauth2/token",
+        "clientId": {
+          "kind": "config_field",
+          "fieldId": "public_client_id"
+        },
+        "redirectUri": "ink.tenqui.flowtone:/oauth/callback",
+        "scopes": [
+          "profile.read"
+        ],
+        "supportsRefreshToken": false,
+        "tokenMapping": {
+          "accessTokenFieldId": "token.access"
+        }
+      }
+    }
+  ],
+  "credentialRequests": [
+    {
+      "id": "api_bearer",
+      "type": "generic_account",
+      "realm": "music.example.com",
+      "origin": "https://api.example.com",
+      "label": "访问个人曲库",
+      "description": "向 api.example.com 发送已授权的 Bearer 访问令牌（无需持有刷新令牌）",
+      "requirement": "optional",
+      "namedFields": [
+        {
+          "id": "token.access",
+          "type": "token",
+          "required": true,
+          "injection": "bearer"
+        }
+      ]
+    }
+  ],
+  "permissions": {
+    "network": {
+      "origins": [
+        "https://auth.example.com",
+        "https://api.example.com"
+      ]
+    }
+  }
+}

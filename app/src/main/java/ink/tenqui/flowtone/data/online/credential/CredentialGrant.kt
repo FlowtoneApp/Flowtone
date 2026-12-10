@@ -183,7 +183,8 @@ data class CredentialGrantEvaluation(
     /** Readiness is evaluated separately; a valid grant can point to unavailable Secret data. */
     val sourceMatch: CredentialSourceMatch? = null,
     val sourceLabel: String? = null,
-    val invalidReason: CredentialGrantInvalidReason? = null
+    val invalidReason: CredentialGrantInvalidReason? = null,
+    val reauthRequired: Boolean = false
 ) {
     val sourceReady: Boolean get() = sourceMatch?.fullyReady == true
     val usable: Boolean get() = authorizationValid && sourceReady

@@ -123,7 +123,8 @@ class CredentialGrantRepository(
             grant = grant,
             authorizationValid = true,
             sourceMatch = match,
-            sourceLabel = source.label
+            sourceLabel = source.label,
+            reauthRequired = sources.isOAuthReauthRequired(source, nowEpochMillis())
         )
     }
 

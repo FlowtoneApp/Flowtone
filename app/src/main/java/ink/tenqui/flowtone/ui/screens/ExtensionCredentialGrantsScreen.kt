@@ -85,6 +85,7 @@ internal fun credentialGrantStatus(evaluation: CredentialGrantEvaluation): Strin
     evaluation.invalidReason == CredentialGrantInvalidReason.ExtensionInstallationChanged -> "扩展已重新安装，需重新授权"
     evaluation.invalidReason == CredentialGrantInvalidReason.RequestRemoved -> "请求已移除，授权失效"
     !evaluation.authorizationValid -> "授权已失效，需重新选择"
+    evaluation.reauthRequired -> "已授权，登录已过期（请重新登录更新账户）"
     !evaluation.sourceReady -> "已授权，凭据当前不可用"
     else -> "已授权且可用"
 }

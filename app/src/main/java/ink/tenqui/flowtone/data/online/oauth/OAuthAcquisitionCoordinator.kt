@@ -7,6 +7,15 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 
+object FlowtoneOAuthRedirectUris {
+    const val CallbackScheme = "ink.tenqui.flowtone"
+    const val CallbackPath = "/oauth/callback"
+    const val Primary = "$CallbackScheme:$CallbackPath"
+    val Supported: Set<String> = setOf(Primary)
+
+    fun isSupported(redirectUri: String): Boolean = redirectUri in Supported
+}
+
 internal enum class OAuthFailure { SESSION_INVALID, CALLBACK_INVALID, EXPIRED, CANCELLED, AUTHORIZATION_FAILED }
 internal class OAuthException(val code: OAuthFailure) : Exception(code.name)
 
@@ -71,16 +80,21 @@ internal class OAuthAcquisitionCoordinator(
         sessions.remove(sessionId)
     }
 
+    @Synchronized fun hasSession(sessionId: String): Boolean = sessions.containsKey(sessionId)
+
     @Synchronized fun accept(sessionId: String, rawUri: String): OAuthCodeExchange {
         val session = sessions[sessionId] ?: throw OAuthException(OAuthFailure.SESSION_INVALID)
         if (now() >= session.expiresAt) {
             sessions.remove(sessionId)
             throw OAuthException(OAuthFailure.EXPIRED)
         }
+        if (rawUri.isEmpty() || rawUri.length > MaxCallbackUriLength || rawUri.any(Char::isISOControl)) {
+            throw OAuthException(OAuthFailure.CALLBACK_INVALID)
+        }
         val uri = runCatching { URI(rawUri) }.getOrNull() ?: throw OAuthException(OAuthFailure.CALLBACK_INVALID)
         val redirect = runCatching { URI(session.redirectUri) }.getOrNull() ?: throw OAuthException(OAuthFailure.CALLBACK_INVALID)
         if (uri.scheme != redirect.scheme || uri.rawAuthority != redirect.rawAuthority || uri.rawPath != redirect.rawPath ||
-            uri.rawFragment != null || redirect.rawQuery != null || uri.rawQuery == null
+            uri.rawUserInfo != null || uri.rawFragment != null || redirect.rawQuery != null || uri.rawQuery.isNullOrEmpty()
         ) {
             throw OAuthException(OAuthFailure.CALLBACK_INVALID)
         }
@@ -110,6 +124,8 @@ internal class OAuthAcquisitionCoordinator(
     internal fun randomUrlSafeToken(): String = ByteArray(32).also(random::nextBytes).let(::base64Url)
 
     companion object {
+        internal const val MaxCallbackUriLength = 16_384
+
         internal fun pkceS256Challenge(verifier: String): String =
             base64Url(MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(StandardCharsets.US_ASCII)))
 

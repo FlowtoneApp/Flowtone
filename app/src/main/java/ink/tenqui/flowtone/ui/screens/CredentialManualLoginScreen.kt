@@ -53,9 +53,12 @@ import ink.tenqui.flowtone.data.online.credential.CredentialGrantRepository
 import ink.tenqui.flowtone.data.online.credential.CredentialSourceRepository
 import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodIdentity
 import ink.tenqui.flowtone.data.online.credential.ManualLoginInputMapping
+import ink.tenqui.flowtone.data.online.login.BoundLoginContract
 import ink.tenqui.flowtone.data.online.login.BoundManualLoginContract
+import ink.tenqui.flowtone.data.online.login.BoundOAuthLoginContract
 import ink.tenqui.flowtone.data.online.login.LoginCancelReason
 import ink.tenqui.flowtone.data.online.login.LoginExecutionState
+import ink.tenqui.flowtone.data.online.oauth.AndroidOAuthBrowserLauncher
 import ink.tenqui.flowtone.data.online.packageformat.InstalledExtension
 import ink.tenqui.flowtone.ui.components.OptionGroup
 import ink.tenqui.flowtone.ui.components.PageTransitionScope
@@ -73,8 +76,9 @@ internal data class ManualLoginInputPresentation(
 )
 
 internal fun buildManualLoginInputPresentations(
-    contract: BoundManualLoginContract
+    contract: BoundLoginContract
 ): List<ManualLoginInputPresentation> {
+    if (contract !is BoundManualLoginContract) return emptyList()
     val outputsById = contract.outputs.associateBy { it.id }
     return contract.execution.inputs.map { input ->
         val isRequired = when (val mapping = input.mapping) {
@@ -161,6 +165,10 @@ internal fun CredentialManualLoginScreen(
 
     val activeContract = when (val state = stateForCurrentTask) {
         is LoginExecutionState.Interacting -> state.contract
+        is LoginExecutionState.OAuthReadyToAuthorize -> state.contract
+        is LoginExecutionState.AwaitingBrowserCallback -> state.contract
+        is LoginExecutionState.ExchangingToken -> state.contract
+        is LoginExecutionState.OAuthExchangeFailed -> state.contract
         is LoginExecutionState.VerifyingIdentity -> state.contract
         is LoginExecutionState.IdentityVerificationFailed -> state.contract
         is LoginExecutionState.AwaitingSaveConfirmation -> state.contract
@@ -248,8 +256,23 @@ internal fun CredentialManualLoginScreen(
                 onDiscardChangesConfirmationChange(null)
                 onFinish()
             }
+            is LoginExecutionState.OAuthReadyToAuthorize,
+            is LoginExecutionState.OAuthExchangeFailed,
+            is LoginExecutionState.ExchangingToken,
             is LoginExecutionState.VerifyingIdentity -> {
                 cancelNowAndNavigateBack()
+            }
+            is LoginExecutionState.AwaitingBrowserCallback -> {
+                onDiscardChangesConfirmationChange(
+                    ExtensionDiscardChangesConfirmation(
+                        title = "取消等待授权？",
+                        message = "当前浏览器授权会话将立即失效，后续回调将被拒绝且不会保存任何账户。",
+                        keepLabel = "继续等待",
+                        discardLabel = "取消登录",
+                        onKeepEditing = { onDiscardChangesConfirmationChange(null) },
+                        onDiscard = ::cancelNowAndNavigateBack
+                    )
+                )
             }
             is LoginExecutionState.IdentityVerificationFailed,
             is LoginExecutionState.AwaitingSaveConfirmation -> {
@@ -326,6 +349,14 @@ internal fun CredentialManualLoginScreen(
         }
     }
 
+    fun launchOAuthBrowser() {
+        if (currentTaskId == 0L) return
+        initializedConfirmationForTask = false
+        coordinator.beginOAuthBrowserAuthorization(currentTaskId) { authorizationUrl ->
+            AndroidOAuthBrowserLauncher.launchAuthorizationUrl(hostActivity ?: context, authorizationUrl)
+        }
+    }
+
     fun confirmCommitAction() {
         if (savingAccount || currentTaskId == 0L) return
         val taskId = currentTaskId
@@ -394,6 +425,74 @@ internal fun CredentialManualLoginScreen(
                     }
                 }
 
+                is LoginExecutionState.OAuthReadyToAuthorize -> {
+                    val header = buildManualLoginHeaderPresentation(current.contract)
+                    val preAuth = buildOAuthPreAuthorizePresentation(current.contract)
+                    item(key = "header") {
+                        CredentialLoginHeaderCard(
+                            header = header,
+                            modifier = pageScope.elementModifier(0, 2)
+                        )
+                    }
+                    item(key = "oauth-pre-auth") {
+                        CredentialOAuthPreAuthorizeCard(
+                            presentation = preAuth,
+                            modifier = pageScope.elementModifier(1, 2)
+                        )
+                    }
+                }
+
+                is LoginExecutionState.AwaitingBrowserCallback -> {
+                    val header = buildManualLoginHeaderPresentation(current.contract)
+                    item(key = "header") {
+                        CredentialLoginHeaderCard(
+                            header = header,
+                            modifier = pageScope.elementModifier(0, 2)
+                        )
+                    }
+                    item(key = "oauth-awaiting") {
+                        CredentialOAuthAwaitingCallbackCard(
+                            platformName = header.platformName,
+                            onReopenBrowser = ::launchOAuthBrowser,
+                            modifier = pageScope.elementModifier(1, 2)
+                        )
+                    }
+                }
+
+                is LoginExecutionState.ExchangingToken -> {
+                    val header = buildManualLoginHeaderPresentation(current.contract)
+                    item(key = "header") {
+                        CredentialLoginHeaderCard(
+                            header = header,
+                            modifier = pageScope.elementModifier(0, 2)
+                        )
+                    }
+                    item(key = "oauth-exchanging") {
+                        CredentialOAuthExchangingTokenCard(
+                            platformName = header.platformName,
+                            modifier = pageScope.elementModifier(1, 2)
+                        )
+                    }
+                }
+
+                is LoginExecutionState.OAuthExchangeFailed -> {
+                    val header = buildManualLoginHeaderPresentation(current.contract)
+                    item(key = "header") {
+                        CredentialLoginHeaderCard(
+                            header = header,
+                            modifier = pageScope.elementModifier(0, 2)
+                        )
+                    }
+                    item(key = "oauth-failed") {
+                        CredentialOAuthExchangeFailedCard(
+                            failureKind = current.failureKind,
+                            userMessage = current.userMessage,
+                            onReopenBrowser = ::launchOAuthBrowser,
+                            modifier = pageScope.elementModifier(1, 2)
+                        )
+                    }
+                }
+
                 is LoginExecutionState.VerifyingIdentity -> {
                     val header = buildManualLoginHeaderPresentation(current.contract)
                     item(key = "header") {
@@ -412,6 +511,7 @@ internal fun CredentialManualLoginScreen(
 
                 is LoginExecutionState.IdentityVerificationFailed -> {
                     val header = buildManualLoginHeaderPresentation(current.contract)
+                    val isOAuthContract = current.contract is BoundOAuthLoginContract
                     item(key = "header") {
                         CredentialLoginHeaderCard(
                             header = header,
@@ -422,6 +522,7 @@ internal fun CredentialManualLoginScreen(
                         CredentialIdentityVerificationFailedCard(
                             failureKind = current.failureKind,
                             userMessage = current.userMessage,
+                            returnActionLabel = if (isOAuthContract) "重新打开浏览器" else "重新录入凭据",
                             onRetryVerification = {
                                 if (currentTaskId != 0L) {
                                     coordinator.retryIdentityVerification(currentTaskId)
@@ -430,7 +531,11 @@ internal fun CredentialManualLoginScreen(
                             onReturnToEditing = {
                                 if (currentTaskId != 0L) {
                                     initializedConfirmationForTask = false
-                                    coordinator.returnToInputEditing(currentTaskId)
+                                    if (isOAuthContract) {
+                                        launchOAuthBrowser()
+                                    } else {
+                                        coordinator.returnToInputEditing(currentTaskId)
+                                    }
                                 }
                             },
                             modifier = pageScope.elementModifier(1, 2)
@@ -444,6 +549,7 @@ internal fun CredentialManualLoginScreen(
                         ?: retainedSaveForm
                     val contract = (current as? LoginExecutionState.AwaitingSaveConfirmation)?.contract
                         ?: (current as LoginExecutionState.Saving).contract
+                    val isOAuthContract = contract is BoundOAuthLoginContract
                     val isBusy = savingAccount || current is LoginExecutionState.Saving
                     val header = buildManualLoginHeaderPresentation(contract)
                     val candidates = buildMatchedAccountCandidatePresentations(
@@ -461,6 +567,7 @@ internal fun CredentialManualLoginScreen(
                         onAccountNameChange = { accountNameDraft = it },
                         validationError = (current as? LoginExecutionState.AwaitingSaveConfirmation)?.validationError,
                         isBusy = isBusy,
+                        returnActionLabel = if (isOAuthContract) "重新发起授权" else "重新录入凭据",
                         onReturnToInputEditing = {
                             if (currentTaskId != 0L) {
                                 initializedConfirmationForTask = false
@@ -565,6 +672,31 @@ internal fun CredentialManualLoginScreen(
                 }
             }
 
+            is LoginExecutionState.OAuthReadyToAuthorize -> {
+                CredentialLoginBottomBar {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = ::cancelNowAndNavigateBack,
+                            modifier = Modifier.weight(1f).heightIn(min = 50.dp)
+                        ) {
+                            Text("取消")
+                        }
+                        Button(
+                            onClick = ::launchOAuthBrowser,
+                            modifier = Modifier.weight(1.4f).heightIn(min = 50.dp)
+                        ) {
+                            Text("打开浏览器授权")
+                        }
+                    }
+                }
+            }
+
+            is LoginExecutionState.AwaitingBrowserCallback,
+            is LoginExecutionState.OAuthExchangeFailed,
+            is LoginExecutionState.ExchangingToken,
             is LoginExecutionState.VerifyingIdentity,
             is LoginExecutionState.IdentityVerificationFailed -> {
                 CredentialLoginBottomBar {
@@ -774,6 +906,10 @@ private fun extractStateTaskId(state: LoginExecutionState): Long? = when (state)
     LoginExecutionState.Idle -> null
     is LoginExecutionState.Preparing -> state.taskId
     is LoginExecutionState.Interacting -> state.taskId
+    is LoginExecutionState.OAuthReadyToAuthorize -> state.taskId
+    is LoginExecutionState.AwaitingBrowserCallback -> state.taskId
+    is LoginExecutionState.ExchangingToken -> state.taskId
+    is LoginExecutionState.OAuthExchangeFailed -> state.taskId
     is LoginExecutionState.VerifyingIdentity -> state.taskId
     is LoginExecutionState.IdentityVerificationFailed -> state.taskId
     is LoginExecutionState.AwaitingSaveConfirmation -> state.taskId

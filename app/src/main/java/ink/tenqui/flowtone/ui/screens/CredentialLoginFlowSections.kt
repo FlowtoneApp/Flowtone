@@ -43,7 +43,8 @@ import ink.tenqui.flowtone.data.online.credential.CredentialSource
 import ink.tenqui.flowtone.data.online.credential.CredentialSourceRepository
 import ink.tenqui.flowtone.data.online.credential.VerifiedRemoteAccountIdentity
 import ink.tenqui.flowtone.data.online.login.AffectedAccountAuthorizationPreview
-import ink.tenqui.flowtone.data.online.login.BoundManualLoginContract
+import ink.tenqui.flowtone.data.online.login.BoundLoginContract
+import ink.tenqui.flowtone.data.online.login.BoundOAuthLoginContract
 import ink.tenqui.flowtone.data.online.login.IdentityVerificationFailureKind
 import ink.tenqui.flowtone.data.online.login.LoginCommitOutcomeKind
 import ink.tenqui.flowtone.data.online.login.MatchedExistingAccountCandidate
@@ -92,21 +93,24 @@ internal data class LoginEligibleExtensionItem(
 )
 
 internal fun buildManualLoginHeaderPresentation(
-    contract: BoundManualLoginContract
+    contract: BoundLoginContract
 ): ManualLoginHeaderPresentation = ManualLoginHeaderPresentation(
     platformName = contract.platformName,
     methodTitle = contract.displayTitle,
     providerLine = "由 ${contract.extensionAuthor} 提供 · 来源扩展：${contract.extensionName}",
     methodDescription = contract.methodDescription,
-    localHandlingNotice = if (contract.identityVerification == null) {
-        "输入内容仅在本地解析并加密保存，不会启动扩展脚本、发起网络请求或自动向任何扩展授权。"
-    } else {
-        "凭据在本地提取后将通过应用安全网关向扩展声明的平台接口核验账户身份，不会暴露给常驻脚本或自动授予扩展访问权限。"
+    localHandlingNotice = when {
+        contract is BoundOAuthLoginContract ->
+            "将通过系统浏览器或 Custom Tabs 执行标准 OAuth 2.0（PKCE）授权，并在应用安全网关内换取令牌，不会使用 WebView、不会暴露给常驻脚本或自动向任何扩展授权。"
+        contract.identityVerification == null ->
+            "输入内容仅在本地解析并加密保存，不会启动扩展脚本、发起网络请求或自动向任何扩展授权。"
+        else ->
+            "凭据在本地提取后将通过应用安全网关向扩展声明的平台接口核验账户身份，不会暴露给常驻脚本或自动授予扩展访问权限。"
     }
 )
 
 internal fun buildManualLoginCompletionPresentation(
-    contract: BoundManualLoginContract,
+    contract: BoundLoginContract,
     savedAccount: CredentialSource,
     outcomeKind: LoginCommitOutcomeKind = LoginCommitOutcomeKind.CreatedNewAccount
 ): ManualLoginCompletionPresentation {
@@ -129,6 +133,14 @@ internal fun buildManualLoginCompletionPresentation(
                 summaryText = "已通过远程账户身份核验并创建新账户“${savedAccount.label}”（所属平台：${contract.platformName}）。" +
                     "本次核验仅确认保存时刻的账户归属，不代表凭据后续持续有效，也未自动向任何扩展授予访问权限。"
             )
+        contract is BoundOAuthLoginContract -> ManualLoginCompletionPresentation(
+            title = "OAuth 凭据已保存",
+            accountLabel = savedAccount.label,
+            platformName = contract.platformName,
+            verifiedDisplayName = null,
+            summaryText = "已完成标准 OAuth 授权并创建新账户“${savedAccount.label}”（所属平台：${contract.platformName}）。" +
+                "此登录方法未声明远程账户资料接口（尚未核验远程账户标识），也未自动向任何扩展授予访问权限。"
+        )
         else -> ManualLoginCompletionPresentation(
             title = "凭据已保存",
             accountLabel = savedAccount.label,
@@ -153,7 +165,7 @@ internal fun defaultLoginSaveModeSelection(
 }
 
 internal fun buildMatchedAccountCandidatePresentations(
-    contract: BoundManualLoginContract,
+    contract: BoundLoginContract,
     matchedAccounts: List<MatchedExistingAccountCandidate>
 ): List<MatchedAccountCandidatePresentation> = matchedAccounts.map { candidate ->
     val crossExtensionWarning = if (candidate.sameExtensionOrigin) {
@@ -316,6 +328,7 @@ internal fun CredentialIdentityVerificationFailedCard(
     userMessage: String,
     onRetryVerification: () -> Unit,
     onReturnToEditing: () -> Unit,
+    returnActionLabel: String = "重新录入凭据",
     modifier: Modifier = Modifier
 ) {
     val groupTitle = when (failureKind) {
@@ -334,7 +347,7 @@ internal fun CredentialIdentityVerificationFailedCard(
             color = MaterialTheme.colorScheme.error
         )
         Text(
-            text = "声明了身份验证的登录方式在验证通过前不会创建或修改任何账户。你可以重试验证、返回修改凭据或取消本次登录。",
+            text = "声明了身份验证的登录方式在验证通过前不会创建或修改任何账户。你可以重试验证、重新发起登录或取消退出。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 8.dp)
@@ -344,7 +357,7 @@ internal fun CredentialIdentityVerificationFailedCard(
             horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End)
         ) {
             TextButton(onClick = onReturnToEditing) {
-                Text("重新录入凭据")
+                Text(returnActionLabel)
             }
             OutlinedButton(onClick = onRetryVerification) {
                 Text("重试验证")
@@ -364,6 +377,7 @@ internal fun LazyListScope.credentialLoginSaveConfirmationItems(
     onAccountNameChange: (String) -> Unit,
     validationError: String?,
     isBusy: Boolean,
+    returnActionLabel: String = "重新录入凭据",
     onReturnToInputEditing: () -> Unit
 ) {
     val hasMatchedAccounts = candidatePresentations.isNotEmpty()
@@ -413,6 +427,7 @@ internal fun LazyListScope.credentialLoginSaveConfirmationItems(
                     enabled = !isBusy
                 )
                 ReturnToEditingRow(
+                    label = returnActionLabel,
                     enabled = !isBusy,
                     onClick = onReturnToInputEditing
                 )
@@ -542,6 +557,7 @@ internal fun LazyListScope.credentialLoginSaveConfirmationItems(
                 }
 
                 ReturnToEditingRow(
+                    label = returnActionLabel,
                     enabled = !isBusy,
                     onClick = onReturnToInputEditing
                 )
@@ -633,6 +649,7 @@ private fun AccountLabelInputField(
 
 @Composable
 private fun ReturnToEditingRow(
+    label: String,
     enabled: Boolean,
     onClick: () -> Unit
 ) {
@@ -641,7 +658,7 @@ private fun ReturnToEditingRow(
         horizontalArrangement = Arrangement.End
     ) {
         TextButton(onClick = onClick, enabled = enabled) {
-            Text("重新录入凭据")
+            Text(label)
         }
     }
 }

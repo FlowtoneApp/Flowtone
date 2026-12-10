@@ -10,6 +10,7 @@ lifecycleViewmodelCompose = "2.6.1"
 lifecycleViewmodelKtx = "2.6.1"
 activityCompose = "1.8.0"
 biometric = "1.1.0"
+browser = "1.8.0"
 kotlin = "2.2.10"
 composeBom = "2026.02.01"
 composeMaterial3 = "1.5.0-beta02"
@@ -29,6 +30,7 @@ haze = "1.6.10"
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 androidx-core-splashscreen = { group = "androidx.core", name = "core-splashscreen", version.ref = "coreSplashscreen" }
 androidx-biometric = { group = "androidx.biometric", name = "biometric", version.ref = "biometric" }
+androidx-browser = { group = "androidx.browser", name = "browser", version.ref = "browser" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "junitVersion" }
 androidx-espresso-core = { group = "androidx.test.espresso", name = "espresso-core", version.ref = "espressoCore" }

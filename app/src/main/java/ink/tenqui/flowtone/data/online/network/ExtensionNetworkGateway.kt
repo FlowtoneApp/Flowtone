@@ -52,10 +52,47 @@ class ExtensionNetworkGateway(
         extensionId: String,
         capability: String,
         allowedPermissions: Set<NetworkOriginPermission>,
+        preFlight: CredentialPreFlight? = null,
         commit: CredentialCommitter
     ): ExtensionNetworkClient = BoundExtensionNetworkClient(
-        extensionId, capability, ExtensionNetworkAccessPolicy(allowedPermissions), transport, logger, limiter, commit
+        extensionId = extensionId,
+        capability = capability,
+        accessPolicy = ExtensionNetworkAccessPolicy(allowedPermissions),
+        transport = transport,
+        logger = logger,
+        limiter = limiter,
+        credentialCommitter = commit,
+        credentialPreFlight = preFlight
     )
+
+    internal suspend fun executeHostManagedOAuthPost(
+        extensionId: String,
+        capability: String,
+        allowedPermissions: Set<NetworkOriginPermission>,
+        url: String,
+        headers: Map<String, String>,
+        body: ByteArray
+    ): ExtensionHttpResponse {
+        val client = BoundExtensionNetworkClient(
+            extensionId = extensionId,
+            capability = capability,
+            accessPolicy = ExtensionNetworkAccessPolicy(allowedPermissions),
+            transport = transport,
+            logger = logger,
+            limiter = limiter
+        )
+        val admission = limiter.acquireHostControlPlaneAdmission()
+        return client.executeAdmitted(
+            request = ExtensionHttpRequest(
+                method = ExtensionHttpMethod.Post,
+                url = url,
+                headers = headers,
+                body = body,
+                credentialRequestId = null
+            ),
+            admission = admission
+        )
+    }
 
     fun createStreamClientFor(
         extensionId: String,
@@ -71,6 +108,10 @@ class ExtensionNetworkGateway(
             limiter = limiter
         )
     }
+}
+
+internal fun interface CredentialPreFlight {
+    suspend fun prepare(requestId: String, targetUrl: String)
 }
 
 internal fun interface CredentialCommitter {
@@ -108,7 +149,8 @@ private class BoundExtensionNetworkClient(
     private val transport: ExtensionHttpTransport,
     private val logger: ExtensionCoreLogger,
     private val limiter: GlobalExtensionNetworkLimiter,
-    private val credentialCommitter: CredentialCommitter? = null
+    private val credentialCommitter: CredentialCommitter? = null,
+    private val credentialPreFlight: CredentialPreFlight? = null
 ) : AdmissionAwareExtensionNetworkClient {
     override suspend fun execute(request: ExtensionHttpRequest): ExtensionHttpResponse {
         val admission = tryAcquireAdmission() ?: throw ExtensionNetworkResourceExhaustedException()
@@ -143,6 +185,10 @@ private class BoundExtensionNetworkClient(
             } else {
                 try { accessPolicy.requireAllowed(request.url) }
                 catch (_: SecurityException) { throw CredentialResolutionException(CredentialResolutionError.CREDENTIAL_ORIGIN_DENIED) }
+            }
+            if (credentialId != null && credentialPreFlight != null) {
+                currentCoroutineContext().ensureActive()
+                credentialPreFlight.prepare(credentialId, request.url)
             }
             logger.log("extension.http.prepared", identityDetails() + " $requestDetails")
             val queued = if (credentialId != null) runInterruptible(Dispatchers.IO) { admission.acquireActive() }

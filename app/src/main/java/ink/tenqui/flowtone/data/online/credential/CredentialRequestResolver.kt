@@ -62,12 +62,31 @@ internal class CredentialRequestResolver(
                 if (source.isLegacyUnsupported || source.realm != snapshot.realm) {
                     fail(CredentialResolutionError.CREDENTIAL_NOT_AUTHORIZED)
                 }
+                val oauthBinding = source.oauthBinding
+                val boundRefreshFieldId = oauthBinding?.contract?.refreshTokenField?.id
+                val boundAccessFieldId = oauthBinding?.contract?.accessTokenField?.id
+                val activeSecretGeneration = if (oauthBinding != null) {
+                    sources.activeSecretGenerationToken(source.id)
+                } else {
+                    null
+                }
                 val available = sources.namedSecretFields(source.id).associateBy { it.field.id }
                 val headerAssembler = CredentialHttpHeaderAssembler()
                 for (field in named.fields.sortedBy { it.id }) {
                     val stored = available[field.id]
-                    if (stored?.oauthRestricted == true) {
+                    if (stored?.oauthRestricted == true || field.id == boundRefreshFieldId) {
                         if (field.required) fail(CredentialResolutionError.CREDENTIAL_SCHEME_UNSUPPORTED)
+                        continue
+                    }
+                    if (oauthBinding != null &&
+                        field.id == boundAccessFieldId &&
+                        oauthBinding.isUnusableForTransportCommit(
+                            nowEpochMillis = sources.currentEpochMillis(),
+                            activeSecretGeneration = activeSecretGeneration,
+                            forcedReauth = sources.isForcedReauth(source.id)
+                        )
+                    ) {
+                        if (field.required) fail(CredentialResolutionError.CREDENTIAL_UNAVAILABLE)
                         continue
                     }
                     if (stored != null && stored.field.type != field.type) fail(CredentialResolutionError.CREDENTIAL_SCHEME_UNSUPPORTED)

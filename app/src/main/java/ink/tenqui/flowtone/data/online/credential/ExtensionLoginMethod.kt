@@ -1,6 +1,9 @@
 package ink.tenqui.flowtone.data.online.credential
 
+import ink.tenqui.flowtone.data.online.configuration.ConfigurationFieldType
+import ink.tenqui.flowtone.data.online.configuration.ConfigurationSchema
 import ink.tenqui.flowtone.data.online.network.ExtensionHttpMethod
+import ink.tenqui.flowtone.data.online.oauth.FlowtoneOAuthRedirectUris
 import ink.tenqui.flowtone.data.online.packageformat.InstalledExtension
 import ink.tenqui.flowtone.data.online.permission.ExtensionNetworkAccessPolicy
 import ink.tenqui.flowtone.data.online.permission.NetworkOriginPermission
@@ -40,6 +43,34 @@ data class ManualLoginInputDefinition(
     val mapping: ManualLoginInputMapping
 )
 
+sealed interface OAuthClientIdSource {
+    data class Literal(
+        val value: String
+    ) : OAuthClientIdSource
+
+    data class FromConfiguration(
+        val fieldId: String
+    ) : OAuthClientIdSource
+}
+
+data class OAuthTokenOutputMapping(
+    val accessTokenFieldId: String,
+    val accessTokenPath: String = DefaultAccessTokenPath,
+    val refreshTokenFieldId: String? = null,
+    val refreshTokenPath: String? = null,
+    val expiresInPath: String = DefaultExpiresInPath,
+    val tokenTypePath: String = DefaultTokenTypePath,
+    val acceptedTokenTypes: List<String> = listOf(DefaultAcceptedTokenType)
+) {
+    companion object {
+        const val DefaultAccessTokenPath = "$.access_token"
+        const val DefaultRefreshTokenPath = "$.refresh_token"
+        const val DefaultExpiresInPath = "$.expires_in"
+        const val DefaultTokenTypePath = "$.token_type"
+        const val DefaultAcceptedTokenType = "Bearer"
+    }
+}
+
 sealed interface ExtensionLoginExecutionSpec {
     val kind: String
 
@@ -50,6 +81,24 @@ sealed interface ExtensionLoginExecutionSpec {
 
         companion object {
             const val Kind = "manual"
+        }
+    }
+
+    data class OAuthPkce(
+        val authorizationEndpoint: String,
+        val tokenEndpoint: String,
+        val clientId: OAuthClientIdSource,
+        val redirectUri: String,
+        val scopes: List<String> = emptyList(),
+        val supportsRefreshToken: Boolean = false,
+        val tokenMapping: OAuthTokenOutputMapping,
+        val extraAuthorizationParams: Map<String, String> = emptyMap(),
+        val extraTokenParams: Map<String, String> = emptyMap()
+    ) : ExtensionLoginExecutionSpec {
+        override val kind: String get() = Kind
+
+        companion object {
+            const val Kind = "oauth_pkce"
         }
     }
 }
@@ -65,14 +114,25 @@ data class ExtensionLoginMethodDeclaration(
     val execution: ExtensionLoginExecutionSpec? = null
 ) {
     val isExecutableInCurrentHost: Boolean
-        get() = execution is ExtensionLoginExecutionSpec.Manual &&
+        get() = isSupportedExecutionKind() &&
             outputs.isNotEmpty() &&
             ExtensionLoginMethodValidator.validate(listOf(this)).isEmpty()
 
-    fun isExecutableInCurrentHost(networkPermissions: Set<NetworkOriginPermission>): Boolean =
-        execution is ExtensionLoginExecutionSpec.Manual &&
+    fun isExecutableInCurrentHost(
+        networkPermissions: Set<NetworkOriginPermission>,
+        configurationSchema: ConfigurationSchema? = null
+    ): Boolean =
+        isSupportedExecutionKind() &&
             outputs.isNotEmpty() &&
-            ExtensionLoginMethodValidator.validate(listOf(this), networkPermissions).isEmpty()
+            ExtensionLoginMethodValidator.validate(
+                methods = listOf(this),
+                networkPermissions = networkPermissions,
+                configurationSchema = configurationSchema
+            ).isEmpty()
+
+    private fun isSupportedExecutionKind(): Boolean =
+        execution is ExtensionLoginExecutionSpec.Manual ||
+            execution is ExtensionLoginExecutionSpec.OAuthPkce
 }
 
 data class ExtensionLoginMethodIdentity(
@@ -88,6 +148,14 @@ object ExtensionLoginMethodLimits {
     const val MaxIdentityInjections = 16
     const val MaxVerificationHeaders = 8
     const val MaxVerificationUrlLength = 1024
+    const val MaxOAuthEndpointUrlLength = 1024
+    const val MaxOAuthClientIdLength = 256
+    const val MaxOAuthScopes = 32
+    const val MaxOAuthScopeLength = 128
+    const val MaxAcceptedTokenTypes = 4
+    const val MaxExtraOAuthParams = 8
+    const val MaxOAuthParamNameLength = 64
+    const val MaxOAuthParamValueLength = 256
     const val MaxHeaderNameLength = 64
     const val MaxHeaderValueLength = 512
     const val MaxIdLength = 64
@@ -105,6 +173,7 @@ data class ExtensionLoginMethodViolation(
 
 object ExtensionLoginMethodValidator {
     private val SafeId = Regex("[a-zA-Z][a-zA-Z0-9._-]{0,63}")
+    private val OAuthParamNamePattern = Regex("[a-zA-Z][a-zA-Z0-9._-]{0,63}")
     internal val RfcCookieName = CredentialHttpHeaderRules.RfcCookieName
     private val ForbiddenVerificationHeaders = setOf(
         "authorization",
@@ -116,10 +185,35 @@ object ExtensionLoginMethodValidator {
         "transfer-encoding",
         "content-length"
     )
+    private val ForbiddenExtraOAuthParams = setOf(
+        "response_type",
+        "response_mode",
+        "client_id",
+        "client_secret",
+        "client_assertion",
+        "client_assertion_type",
+        "redirect_uri",
+        "state",
+        "code_challenge",
+        "code_challenge_method",
+        "scope",
+        "code",
+        "code_verifier",
+        "grant_type",
+        "refresh_token",
+        "username",
+        "password",
+        "assertion",
+        "request",
+        "request_uri"
+    )
+    private val ForbiddenNormalizedOAuthParamNames = ForbiddenExtraOAuthParams
+        .mapTo(hashSetOf()) { it.replace("_", "").replace("-", "").replace(".", "") }
 
     fun validate(
         methods: List<ExtensionLoginMethodDeclaration>,
-        networkPermissions: Set<NetworkOriginPermission>? = null
+        networkPermissions: Set<NetworkOriginPermission>? = null,
+        configurationSchema: ConfigurationSchema? = null
     ): List<ExtensionLoginMethodViolation> = buildList {
         if (methods.size > ExtensionLoginMethodLimits.MaxMethods) {
             add(ExtensionLoginMethodViolation("loginMethods", "登录方法声明数量超过上限"))
@@ -155,7 +249,7 @@ object ExtensionLoginMethodValidator {
                 add(ExtensionLoginMethodViolation("$path.label", "label 为空、超长或包含非法字符"))
             }
             validateOptionalDescription(method.description, "$path.description")
-            validateExecutionAndOutputs(method, networkPermissions, path)
+            validateExecutionAndOutputs(method, networkPermissions, configurationSchema, path)
         }
     }
 
@@ -192,6 +286,7 @@ object ExtensionLoginMethodValidator {
     private fun MutableList<ExtensionLoginMethodViolation>.validateExecutionAndOutputs(
         method: ExtensionLoginMethodDeclaration,
         networkPermissions: Set<NetworkOriginPermission>?,
+        configurationSchema: ConfigurationSchema?,
         path: String
     ) {
         val execution = method.execution
@@ -229,6 +324,13 @@ object ExtensionLoginMethodValidator {
             is ExtensionLoginExecutionSpec.Manual -> validateManualExecution(
                 execution = execution,
                 outputsById = outputsById,
+                path = "$path.execution"
+            )
+            is ExtensionLoginExecutionSpec.OAuthPkce -> validateOAuthPkceExecution(
+                execution = execution,
+                outputsById = outputsById,
+                networkPermissions = networkPermissions,
+                configurationSchema = configurationSchema,
                 path = "$path.execution"
             )
         }
@@ -473,11 +575,245 @@ object ExtensionLoginMethodValidator {
         }
     }
 
+    private fun MutableList<ExtensionLoginMethodViolation>.validateOAuthPkceExecution(
+        execution: ExtensionLoginExecutionSpec.OAuthPkce,
+        outputsById: Map<String, LoginMethodOutputField>,
+        networkPermissions: Set<NetworkOriginPermission>?,
+        configurationSchema: ConfigurationSchema?,
+        path: String
+    ) {
+        validateOAuthEndpoint(
+            url = execution.authorizationEndpoint,
+            networkPermissions = networkPermissions,
+            path = "$path.authorizationEndpoint",
+            label = "授权端点"
+        )
+        validateOAuthEndpoint(
+            url = execution.tokenEndpoint,
+            networkPermissions = networkPermissions,
+            path = "$path.tokenEndpoint",
+            label = "Token 端点"
+        )
+
+        when (val clientId = execution.clientId) {
+            is OAuthClientIdSource.Literal -> {
+                if (clientId.value.isEmpty() ||
+                    clientId.value != clientId.value.trim() ||
+                    clientId.value.length > ExtensionLoginMethodLimits.MaxOAuthClientIdLength ||
+                    clientId.value.any(Char::isISOControl)
+                ) {
+                    add(ExtensionLoginMethodViolation("$path.clientId", "OAuth clientId 为空、超长或包含非法字符"))
+                }
+            }
+            is OAuthClientIdSource.FromConfiguration -> {
+                if (clientId.fieldId.length > ExtensionLoginMethodLimits.MaxIdLength ||
+                    !SafeId.matches(clientId.fieldId) ||
+                    clientId.fieldId.any(Char::isISOControl)
+                ) {
+                    add(ExtensionLoginMethodViolation("$path.clientId.fieldId", "OAuth clientId 配置字段 ID 非法"))
+                } else if (configurationSchema != null) {
+                    val configField = configurationSchema.fields.firstOrNull { it.id == clientId.fieldId }
+                    when {
+                        configField == null -> add(
+                            ExtensionLoginMethodViolation(
+                                "$path.clientId.fieldId",
+                                "OAuth clientId 引用了未声明的扩展配置字段 ${clientId.fieldId}"
+                            )
+                        )
+                        configField.type != ConfigurationFieldType.Text -> add(
+                            ExtensionLoginMethodViolation(
+                                "$path.clientId.fieldId",
+                                "OAuth 公共客户端 clientId 只能引用非敏感的 text 配置字段"
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        if (!FlowtoneOAuthRedirectUris.isSupported(execution.redirectUri)) {
+            add(
+                ExtensionLoginMethodViolation(
+                    "$path.redirectUri",
+                    "redirectUri 不受当前 Host 支持，必须使用 ${FlowtoneOAuthRedirectUris.Primary}"
+                )
+            )
+        }
+
+        if (execution.scopes.size > ExtensionLoginMethodLimits.MaxOAuthScopes) {
+            add(ExtensionLoginMethodViolation("$path.scopes", "OAuth scopes 数量超过上限"))
+        }
+        val seenScopes = mutableSetOf<String>()
+        execution.scopes.forEachIndexed { index, scope ->
+            val scopePath = "$path.scopes[$index]"
+            if (scope.isEmpty() ||
+                scope != scope.trim() ||
+                scope.length > ExtensionLoginMethodLimits.MaxOAuthScopeLength ||
+                !isValidOAuthScopeToken(scope)
+            ) {
+                add(ExtensionLoginMethodViolation(scopePath, "OAuth scope 格式非法"))
+            } else if (!seenScopes.add(scope)) {
+                add(ExtensionLoginMethodViolation(scopePath, "OAuth scope 重复"))
+            }
+        }
+
+        val mapping = execution.tokenMapping
+        val mappingPath = "$path.tokenMapping"
+        val mappedOutputIds = mutableSetOf<String>()
+        val accessOutput = outputsById[mapping.accessTokenFieldId]
+        if (accessOutput == null) {
+            add(ExtensionLoginMethodViolation("$mappingPath.accessTokenFieldId", "引用了未声明的 Access Token 输出字段"))
+        } else {
+            mappedOutputIds.add(accessOutput.id)
+            if (accessOutput.type != NamedSecretType.Token) {
+                add(ExtensionLoginMethodViolation("$mappingPath.accessTokenFieldId", "Access Token 输出字段类型必须是 token"))
+            }
+            if (!accessOutput.required) {
+                add(ExtensionLoginMethodViolation("$mappingPath.accessTokenFieldId", "Access Token 输出字段必须是 required=true"))
+            }
+        }
+        if (!RestrictedJsonFieldPath.isValid(mapping.accessTokenPath)) {
+            add(ExtensionLoginMethodViolation("$mappingPath.accessTokenPath", "accessTokenPath 必须是受限的静态 JSON 字段路径"))
+        }
+        if (!RestrictedJsonFieldPath.isValid(mapping.expiresInPath)) {
+            add(ExtensionLoginMethodViolation("$mappingPath.expiresInPath", "expiresInPath 必须是受限的静态 JSON 字段路径"))
+        }
+        if (!RestrictedJsonFieldPath.isValid(mapping.tokenTypePath)) {
+            add(ExtensionLoginMethodViolation("$mappingPath.tokenTypePath", "tokenTypePath 必须是受限的静态 JSON 字段路径"))
+        }
+
+        if (mapping.acceptedTokenTypes.isEmpty() ||
+            mapping.acceptedTokenTypes.size > ExtensionLoginMethodLimits.MaxAcceptedTokenTypes
+        ) {
+            add(ExtensionLoginMethodViolation("$mappingPath.acceptedTokenTypes", "acceptedTokenTypes 数量非法"))
+        } else {
+            val lowerTypes = mutableSetOf<String>()
+            mapping.acceptedTokenTypes.forEachIndexed { idx, tokenType ->
+                val typePath = "$mappingPath.acceptedTokenTypes[$idx]"
+                if (!CredentialHttpHeaderRules.isValidAuthorizationScheme(tokenType)) {
+                    add(ExtensionLoginMethodViolation(typePath, "Token 类型格式非法"))
+                } else if (!lowerTypes.add(tokenType.lowercase(Locale.ROOT))) {
+                    add(ExtensionLoginMethodViolation(typePath, "acceptedTokenTypes 存在重复类型"))
+                }
+            }
+        }
+
+        if (execution.supportsRefreshToken) {
+            val refreshFieldId = mapping.refreshTokenFieldId
+            if (refreshFieldId == null) {
+                add(ExtensionLoginMethodViolation("$mappingPath.refreshTokenFieldId", "supportsRefreshToken=true 时必须声明 refreshTokenFieldId"))
+            } else if (refreshFieldId == mapping.accessTokenFieldId) {
+                add(ExtensionLoginMethodViolation("$mappingPath.refreshTokenFieldId", "refreshTokenFieldId 不能与 accessTokenFieldId 相同"))
+            } else {
+                val refreshOutput = outputsById[refreshFieldId]
+                if (refreshOutput == null) {
+                    add(ExtensionLoginMethodViolation("$mappingPath.refreshTokenFieldId", "引用了未声明的 Refresh Token 输出字段"))
+                } else {
+                    mappedOutputIds.add(refreshOutput.id)
+                    if (refreshOutput.type != NamedSecretType.Token) {
+                        add(ExtensionLoginMethodViolation("$mappingPath.refreshTokenFieldId", "Refresh Token 输出字段类型必须是 token"))
+                    }
+                }
+            }
+            val refreshPath = mapping.refreshTokenPath
+            if (refreshPath == null || !RestrictedJsonFieldPath.isValid(refreshPath)) {
+                add(ExtensionLoginMethodViolation("$mappingPath.refreshTokenPath", "refreshTokenPath 必须是受限的静态 JSON 字段路径"))
+            }
+        } else {
+            if (mapping.refreshTokenFieldId != null || mapping.refreshTokenPath != null) {
+                add(ExtensionLoginMethodViolation(mappingPath, "supportsRefreshToken=false 时不能声明 Refresh Token 输出映射"))
+            }
+        }
+
+        outputsById.values.forEach { output ->
+            if (output.id !in mappedOutputIds) {
+                add(ExtensionLoginMethodViolation("$path.tokenMapping", "输出字段 ${output.id} 未被 OAuth tokenMapping 映射"))
+            }
+        }
+
+        validateExtraOAuthParams(
+            params = execution.extraAuthorizationParams,
+            path = "$path.extraAuthorizationParams"
+        )
+        validateExtraOAuthParams(
+            params = execution.extraTokenParams,
+            path = "$path.extraTokenParams"
+        )
+    }
+
+    private fun MutableList<ExtensionLoginMethodViolation>.validateOAuthEndpoint(
+        url: String,
+        networkPermissions: Set<NetworkOriginPermission>?,
+        path: String,
+        label: String
+    ) {
+        if (!validateOAuthHttpsEndpointUrl(url)) {
+            add(ExtensionLoginMethodViolation(path, "$label 必须使用不含查询参数或片段的合法公网 HTTPS URL"))
+            return
+        }
+        if (networkPermissions != null) {
+            val allowedByExtension = runCatching {
+                ExtensionNetworkAccessPolicy(networkPermissions).requireAllowed(url)
+            }.isSuccess
+            if (!allowedByExtension) {
+                add(ExtensionLoginMethodViolation(path, "$label 未包含在扩展已获准的网络 Origin 权限中"))
+            }
+        }
+    }
+
+    private fun validateOAuthHttpsEndpointUrl(url: String): Boolean {
+        if (url.isEmpty() ||
+            url != url.trim() ||
+            url.length > ExtensionLoginMethodLimits.MaxOAuthEndpointUrlLength ||
+            url.any(Char::isISOControl)
+        ) {
+            return false
+        }
+        val uri = runCatching { URI(url) }.getOrNull() ?: return false
+        if (uri.rawQuery != null) return false
+        return validateVerificationHttpsUrl(url)
+    }
+
+    private fun isValidOAuthScopeToken(scope: String): Boolean =
+        scope.all { ch -> ch.code in 0x21..0x7E && ch != '"' && ch != '\\' }
+
+    private fun MutableList<ExtensionLoginMethodViolation>.validateExtraOAuthParams(
+        params: Map<String, String>,
+        path: String
+    ) {
+        if (params.size > ExtensionLoginMethodLimits.MaxExtraOAuthParams) {
+            add(ExtensionLoginMethodViolation(path, "额外 OAuth 参数数量超过上限"))
+        }
+        params.forEach { (key, value) ->
+            val lowerKey = key.lowercase(Locale.ROOT)
+            val collapsedKey = lowerKey.replace("_", "").replace("-", "").replace(".", "")
+            if (key.length > ExtensionLoginMethodLimits.MaxOAuthParamNameLength ||
+                !OAuthParamNamePattern.matches(key) ||
+                key.any(Char::isISOControl)
+            ) {
+                add(ExtensionLoginMethodViolation("$path.$key", "额外 OAuth 参数名非法"))
+            } else if (lowerKey in ForbiddenExtraOAuthParams ||
+                collapsedKey in ForbiddenNormalizedOAuthParamNames ||
+                "secret" in collapsedKey
+            ) {
+                add(ExtensionLoginMethodViolation("$path.$key", "额外 OAuth 参数禁止覆盖安全关键参数或携带固定密钥：$key"))
+            }
+            if (value.isEmpty() ||
+                value != value.trim() ||
+                value.length > ExtensionLoginMethodLimits.MaxOAuthParamValueLength ||
+                value.any(Char::isISOControl)
+            ) {
+                add(ExtensionLoginMethodViolation("$path.$key", "额外 OAuth 参数值为空、超长或包含控制字符"))
+            }
+        }
+    }
+
     fun requireValid(
         methods: List<ExtensionLoginMethodDeclaration>,
-        networkPermissions: Set<NetworkOriginPermission>? = null
+        networkPermissions: Set<NetworkOriginPermission>? = null,
+        configurationSchema: ConfigurationSchema? = null
     ) {
-        val violations = validate(methods, networkPermissions)
+        val violations = validate(methods, networkPermissions, configurationSchema)
         require(violations.isEmpty()) {
             violations.joinToString(separator = "; ") { "${it.path}: ${it.reason}" }
         }
@@ -515,6 +851,7 @@ object ExtensionLoginMethodCatalog {
         val extensionAuthor: String,
         val installationInstanceId: String?,
         val networkPermissions: Set<NetworkOriginPermission>,
+        val configurationSchema: ConfigurationSchema,
         val declaration: ExtensionLoginMethodDeclaration
     )
 
@@ -530,6 +867,7 @@ object ExtensionLoginMethodCatalog {
                     extensionAuthor = extensionAuthor,
                     installationInstanceId = installed.installationInstanceId,
                     networkPermissions = installed.descriptor.networkPermissions,
+                    configurationSchema = installed.descriptor.configurationSchema,
                     declaration = declaration.copy(
                         realm = CredentialRealm.normalize(declaration.realm),
                         platformName = declaration.platformName.trim(),
@@ -590,7 +928,10 @@ object ExtensionLoginMethodCatalog {
                         extensionAuthor = entry.extensionAuthor,
                         providerSubtitle = "由 ${entry.extensionAuthor} 提供",
                         executionAvailable = !entry.installationInstanceId.isNullOrBlank() &&
-                            entry.declaration.isExecutableInCurrentHost(entry.networkPermissions)
+                            entry.declaration.isExecutableInCurrentHost(
+                                networkPermissions = entry.networkPermissions,
+                                configurationSchema = entry.configurationSchema
+                            )
                     )
                 }
                 AggregatedLoginPlatform(

@@ -1,5 +1,6 @@
 package ink.tenqui.flowtone.data.online.login
 
+import ink.tenqui.flowtone.data.online.configuration.ExtensionConfigStore
 import ink.tenqui.flowtone.data.online.credential.CredentialGrantRepository
 import ink.tenqui.flowtone.data.online.credential.CredentialRealm
 import ink.tenqui.flowtone.data.online.credential.CredentialSecretState
@@ -11,11 +12,22 @@ import ink.tenqui.flowtone.data.online.credential.ExtensionLoginExecutionSpec
 import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodCatalog
 import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodDeclaration
 import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodIdentity
-import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodValidator
 import ink.tenqui.flowtone.data.online.credential.LoginIdentityVerificationSpec
 import ink.tenqui.flowtone.data.online.credential.LoginMethodOutputField
 import ink.tenqui.flowtone.data.online.credential.NamedSecretField
+import ink.tenqui.flowtone.data.online.credential.OAuthCredentialBindingDraft
+import ink.tenqui.flowtone.data.online.credential.OAuthRefreshContractSnapshot
+import ink.tenqui.flowtone.data.online.credential.OAuthTokenOutputMapping
 import ink.tenqui.flowtone.data.online.credential.VerifiedRemoteAccountIdentity
+import ink.tenqui.flowtone.data.online.oauth.OAuthAcquisitionCoordinator
+import ink.tenqui.flowtone.data.online.oauth.OAuthClientIdNotConfiguredException
+import ink.tenqui.flowtone.data.online.oauth.OAuthCodeExchange
+import ink.tenqui.flowtone.data.online.oauth.OAuthCodeExchangeOutcome
+import ink.tenqui.flowtone.data.online.oauth.OAuthException
+import ink.tenqui.flowtone.data.online.oauth.OAuthFailure
+import ink.tenqui.flowtone.data.online.oauth.OAuthTokenExchangeFailureKind
+import ink.tenqui.flowtone.data.online.oauth.OAuthTokenExchanger
+import ink.tenqui.flowtone.data.online.oauth.resolveOAuthClientId
 import ink.tenqui.flowtone.data.online.packageformat.InstalledExtension
 import ink.tenqui.flowtone.data.online.permission.NetworkOriginPermission
 import kotlinx.coroutines.CancellationException
@@ -35,24 +47,62 @@ import java.util.Locale
  * 锁定于单次登录任务启动时刻的契约快照。
  * 不向普通用户界面直接渲染 realm / installationInstanceId / outputs 内部字段名。
  */
+internal sealed interface BoundLoginContract {
+    val identity: ExtensionLoginMethodIdentity
+    val installationInstanceId: String
+    val extensionVersion: String
+    val realm: String
+    val platformName: String
+    val displayTitle: String
+    val methodLabel: String
+    val methodDescription: String?
+    val extensionName: String
+    val extensionAuthor: String
+    val networkPermissions: Set<NetworkOriginPermission>
+    val outputs: List<LoginMethodOutputField>
+    val identityVerification: LoginIdentityVerificationSpec?
+    val execution: ExtensionLoginExecutionSpec
+}
+
 internal data class BoundManualLoginContract(
-    val identity: ExtensionLoginMethodIdentity,
-    val installationInstanceId: String,
-    val extensionVersion: String,
-    val realm: String,
-    val platformName: String,
-    val displayTitle: String,
-    val methodLabel: String,
-    val methodDescription: String?,
-    val extensionName: String,
-    val extensionAuthor: String,
-    val networkPermissions: Set<NetworkOriginPermission>,
-    val outputs: List<LoginMethodOutputField>,
-    val identityVerification: LoginIdentityVerificationSpec?,
-    val execution: ExtensionLoginExecutionSpec.Manual
-) {
+    override val identity: ExtensionLoginMethodIdentity,
+    override val installationInstanceId: String,
+    override val extensionVersion: String,
+    override val realm: String,
+    override val platformName: String,
+    override val displayTitle: String,
+    override val methodLabel: String,
+    override val methodDescription: String?,
+    override val extensionName: String,
+    override val extensionAuthor: String,
+    override val networkPermissions: Set<NetworkOriginPermission>,
+    override val outputs: List<LoginMethodOutputField>,
+    override val identityVerification: LoginIdentityVerificationSpec?,
+    override val execution: ExtensionLoginExecutionSpec.Manual
+) : BoundLoginContract {
     override fun toString(): String =
         "BoundManualLoginContract(extensionId=${identity.extensionId}, methodId=${identity.loginMethodId})"
+}
+
+internal data class BoundOAuthLoginContract(
+    override val identity: ExtensionLoginMethodIdentity,
+    override val installationInstanceId: String,
+    override val extensionVersion: String,
+    override val realm: String,
+    override val platformName: String,
+    override val displayTitle: String,
+    override val methodLabel: String,
+    override val methodDescription: String?,
+    override val extensionName: String,
+    override val extensionAuthor: String,
+    override val networkPermissions: Set<NetworkOriginPermission>,
+    override val outputs: List<LoginMethodOutputField>,
+    override val identityVerification: LoginIdentityVerificationSpec?,
+    override val execution: ExtensionLoginExecutionSpec.OAuthPkce,
+    val resolvedClientId: String
+) : BoundLoginContract {
+    override fun toString(): String =
+        "BoundOAuthLoginContract(extensionId=${identity.extensionId}, methodId=${identity.loginMethodId})"
 }
 
 internal data class AffectedAccountAuthorizationPreview(
@@ -85,8 +135,20 @@ internal enum class LoginCancelReason {
 
 internal enum class LoginFailureReason {
     MethodUnavailable,
+    ConfigurationMissing,
     ExtensionChanged,
     StorageFailed
+}
+
+internal enum class OAuthStepFailureKind {
+    BrowserUnavailable,
+    AccessDenied,
+    SessionExpired,
+    AuthorizationError,
+    InvalidCallback,
+    TokenExchangeRejected,
+    NetworkError,
+    MalformedResponse
 }
 
 internal sealed interface LoginExecutionState {
@@ -104,21 +166,43 @@ internal sealed interface LoginExecutionState {
         val errorInputId: String? = null
     ) : LoginExecutionState
 
+    data class OAuthReadyToAuthorize(
+        val taskId: Long,
+        val contract: BoundOAuthLoginContract
+    ) : LoginExecutionState
+
+    data class AwaitingBrowserCallback(
+        val taskId: Long,
+        val contract: BoundOAuthLoginContract
+    ) : LoginExecutionState
+
+    data class ExchangingToken(
+        val taskId: Long,
+        val contract: BoundOAuthLoginContract
+    ) : LoginExecutionState
+
+    data class OAuthExchangeFailed(
+        val taskId: Long,
+        val contract: BoundOAuthLoginContract,
+        val failureKind: OAuthStepFailureKind,
+        val userMessage: String
+    ) : LoginExecutionState
+
     data class VerifyingIdentity(
         val taskId: Long,
-        val contract: BoundManualLoginContract
+        val contract: BoundLoginContract
     ) : LoginExecutionState
 
     data class IdentityVerificationFailed(
         val taskId: Long,
-        val contract: BoundManualLoginContract,
+        val contract: BoundLoginContract,
         val failureKind: IdentityVerificationFailureKind,
         val userMessage: String
     ) : LoginExecutionState
 
     data class AwaitingSaveConfirmation(
         val taskId: Long,
-        val contract: BoundManualLoginContract,
+        val contract: BoundLoginContract,
         val stagedFieldCount: Int,
         val verifiedIdentity: VerifiedRemoteAccountIdentity? = null,
         val matchedAccounts: List<MatchedExistingAccountCandidate> = emptyList(),
@@ -131,12 +215,12 @@ internal sealed interface LoginExecutionState {
 
     data class Saving(
         val taskId: Long,
-        val contract: BoundManualLoginContract
+        val contract: BoundLoginContract
     ) : LoginExecutionState
 
     data class Completed(
         val taskId: Long,
-        val contract: BoundManualLoginContract,
+        val contract: BoundLoginContract,
         val savedAccount: CredentialSource,
         val outcomeKind: LoginCommitOutcomeKind = LoginCommitOutcomeKind.CreatedNewAccount
     ) : LoginExecutionState {
@@ -159,9 +243,9 @@ internal sealed interface LoginExecutionState {
 /**
  * 统一登录执行协调器：
  * - 全局单飞活跃登录任务；
- * - 暂存凭据仅存于私有非序列化槽位，从不暴露至 StateFlow UI 状态、日志或 JS 环境；
- * - 支持声明式 HTTP 远程账户身份核验、失败重试、同平台远程账户候选匹配与原子凭据更新；
- * - 扩展卸载、更新、禁用或安装实例变化时立即终止关联任务、取消在途验证请求并清零暂存数据。
+ * - 暂存凭据、OAuth PKCE verifier 与 state 仅存于私有非序列化内存槽位，从不暴露至 StateFlow UI 状态、日志或 JS 环境；
+ * - 支持手动凭据录入、标准 OAuth Authorization Code + PKCE 浏览器授权与回调交换、声明式远程身份验证、同平台远程账户匹配与原子凭据更新；
+ * - 扩展卸载、更新、禁用或安装实例变化时立即终止关联任务、取消在途请求并清零暂存数据。
  */
 internal class LoginExecutionCoordinator(
     private val sourceRepository: CredentialSourceRepository,
@@ -169,6 +253,9 @@ internal class LoginExecutionCoordinator(
     private val onAccountContextChanged: () -> Unit,
     private val grantRepository: CredentialGrantRepository? = null,
     private val identityVerifier: StagedLoginIdentityVerifier = StagedLoginIdentityVerifier(),
+    private val oauthCoordinator: OAuthAcquisitionCoordinator = OAuthAcquisitionCoordinator(),
+    private val oauthTokenExchanger: OAuthTokenExchanger = OAuthTokenExchanger(),
+    private val configStore: ExtensionConfigStore? = null,
     private val isExtensionEnabled: (InstalledExtension) -> Boolean = { !it.installationInstanceId.isNullOrBlank() },
     verificationDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : AutoCloseable {
@@ -177,7 +264,9 @@ internal class LoginExecutionCoordinator(
     private var nextTaskId = 1L
     private var activeTaskId = 0L
     private var activeStagedSecrets: StagedLoginSecrets? = null
-    private var activeVerificationJob: Job? = null
+    private var activeOAuthBindingDraft: OAuthCredentialBindingDraft? = null
+    private var activeOAuthSessionId: String? = null
+    private var activeAsyncJob: Job? = null
     private val _state = MutableStateFlow<LoginExecutionState>(LoginExecutionState.Idle)
     val state: StateFlow<LoginExecutionState> = _state.asStateFlow()
 
@@ -190,31 +279,251 @@ internal class LoginExecutionCoordinator(
     ): Long {
         val currentInstalledList = installedExtensions()
         return synchronized(lock) {
-            cancelVerificationJobLocked()
+            cancelAsyncJobLocked()
+            cancelOAuthSessionLocked()
             clearStagedSecretsLocked()
             val taskId = nextTaskId++
             activeTaskId = taskId
             _state.value = LoginExecutionState.Preparing(taskId, methodIdentity)
 
-            val resolved = resolveValidManualContract(
-                methodIdentity = methodIdentity,
-                expectedInstanceId = expectedInstanceId,
-                installedList = currentInstalledList
-            )
-            if (resolved == null) {
-                activeTaskId = 0L
-                _state.value = LoginExecutionState.Failed(
-                    taskId = taskId,
-                    reason = LoginFailureReason.MethodUnavailable,
-                    userMessage = "所选登录方式当前不可用，提供该能力的扩展可能已变更、禁用或卸载。"
+            when (
+                val resolution = resolveValidContract(
+                    methodIdentity = methodIdentity,
+                    expectedInstanceId = expectedInstanceId,
+                    installedList = currentInstalledList
                 )
-            } else {
-                _state.value = LoginExecutionState.Interacting(
-                    taskId = taskId,
-                    contract = resolved
-                )
+            ) {
+                ContractResolution.Unavailable -> {
+                    activeTaskId = 0L
+                    _state.value = LoginExecutionState.Failed(
+                        taskId = taskId,
+                        reason = LoginFailureReason.MethodUnavailable,
+                        userMessage = "所选登录方式当前不可用，提供该能力的扩展可能已变更、禁用或卸载。"
+                    )
+                }
+                is ContractResolution.MissingConfiguration -> {
+                    activeTaskId = 0L
+                    _state.value = LoginExecutionState.Failed(
+                        taskId = taskId,
+                        reason = LoginFailureReason.ConfigurationMissing,
+                        userMessage = resolution.userMessage
+                    )
+                }
+                is ContractResolution.Resolved -> {
+                    _state.value = when (val contract = resolution.contract) {
+                        is BoundManualLoginContract -> LoginExecutionState.Interacting(
+                            taskId = taskId,
+                            contract = contract
+                        )
+                        is BoundOAuthLoginContract -> LoginExecutionState.OAuthReadyToAuthorize(
+                            taskId = taskId,
+                            contract = contract
+                        )
+                    }
+                }
             }
             taskId
+        }
+    }
+
+    /**
+     * 生成新的 PKCE S256 与 state 会话并通过外部浏览器（优先 Chrome Custom Tabs，回退系统浏览器）发起 OAuth 授权。
+     * 在首次授权、从浏览器提前返回后点击“重新打开浏览器”、以及交换失败后重新授权时均可安全调用。
+     */
+    fun beginOAuthBrowserAuthorization(
+        taskId: Long,
+        launchBrowser: (String) -> Boolean
+    ): Boolean {
+        val contract: BoundOAuthLoginContract = synchronized(lock) {
+            val oauthContract = when (val current = _state.value) {
+                is LoginExecutionState.OAuthReadyToAuthorize ->
+                    current.contract.takeIf { current.taskId == taskId }
+                is LoginExecutionState.AwaitingBrowserCallback ->
+                    current.contract.takeIf { current.taskId == taskId }
+                is LoginExecutionState.OAuthExchangeFailed ->
+                    current.contract.takeIf { current.taskId == taskId }
+                is LoginExecutionState.IdentityVerificationFailed ->
+                    (current.contract as? BoundOAuthLoginContract)?.takeIf { current.taskId == taskId }
+                else -> null
+            } ?: return false
+            if (activeTaskId != taskId) return false
+            oauthContract
+        }
+
+        if (!isContractStillLive(contract, installedExtensions())) {
+            invalidateForExtensionChange(taskId)
+            return false
+        }
+
+        val sessionAndUrl: Pair<String, String> = synchronized(lock) {
+            if (activeTaskId != taskId) return false
+            cancelAsyncJobLocked()
+            cancelOAuthSessionLocked()
+            clearStagedSecretsLocked()
+            val session = try {
+                oauthCoordinator.begin(contract.execution.redirectUri)
+            } catch (_: OAuthException) {
+                _state.value = LoginExecutionState.OAuthExchangeFailed(
+                    taskId = taskId,
+                    contract = contract,
+                    failureKind = OAuthStepFailureKind.InvalidCallback,
+                    userMessage = "无法初始化安全的 OAuth PKCE 授权会话，请重试。"
+                )
+                return false
+            }
+            val authorizationUrl = try {
+                oauthTokenExchanger.buildAuthorizationUrl(
+                    execution = contract.execution,
+                    resolvedClientId = contract.resolvedClientId,
+                    session = session
+                )
+            } catch (_: Exception) {
+                oauthCoordinator.cancel(session.sessionId)
+                _state.value = LoginExecutionState.OAuthExchangeFailed(
+                    taskId = taskId,
+                    contract = contract,
+                    failureKind = OAuthStepFailureKind.MalformedResponse,
+                    userMessage = "OAuth 授权地址构造失败，请检查扩展登录声明。"
+                )
+                return false
+            }
+            activeOAuthSessionId = session.sessionId
+            _state.value = LoginExecutionState.AwaitingBrowserCallback(
+                taskId = taskId,
+                contract = contract
+            )
+            session.sessionId to authorizationUrl
+        }
+
+        val launched = runCatching {
+            launchBrowser(sessionAndUrl.second)
+        }.getOrDefault(false)
+
+        if (!launched) {
+            synchronized(lock) {
+                if (activeTaskId == taskId && activeOAuthSessionId == sessionAndUrl.first) {
+                    cancelOAuthSessionLocked()
+                    _state.value = LoginExecutionState.OAuthExchangeFailed(
+                        taskId = taskId,
+                        contract = contract,
+                        failureKind = OAuthStepFailureKind.BrowserUnavailable,
+                        userMessage = "未找到可用的浏览器应用，请安装或启用系统浏览器后重试。"
+                    )
+                }
+            }
+            return false
+        }
+        return true
+    }
+
+    /**
+     * 处理来自 OAuthCallbackActivity 的外部不可信回调 URI：
+     * - 无活跃等待会话、URI 伪造或 state 不匹配时安全拒绝（且不让无 state 伪造请求打断真实在途授权会话）；
+     * - 校验扩展与契约仍然有效后单次消费授权码并切入后台 Token 交换。
+     */
+    fun onOAuthRedirectUriReceived(rawUri: String?): Boolean {
+        if (rawUri.isNullOrBlank()) return false
+        data class ActiveCallbackContext(
+            val taskId: Long,
+            val sessionId: String,
+            val contract: BoundOAuthLoginContract
+        )
+
+        val activeContext: ActiveCallbackContext = synchronized(lock) {
+            val awaiting = _state.value as? LoginExecutionState.AwaitingBrowserCallback
+                ?: return false
+            val sessionId = activeOAuthSessionId ?: return false
+            if (activeTaskId != awaiting.taskId || awaiting.taskId == 0L) return false
+            ActiveCallbackContext(
+                taskId = awaiting.taskId,
+                sessionId = sessionId,
+                contract = awaiting.contract
+            )
+        }
+
+        if (!isContractStillLive(activeContext.contract, installedExtensions())) {
+            invalidateForExtensionChange(activeContext.taskId)
+            return false
+        }
+
+        return synchronized(lock) {
+            val current = _state.value as? LoginExecutionState.AwaitingBrowserCallback
+                ?: return@synchronized false
+            if (current.taskId != activeContext.taskId ||
+                activeTaskId != activeContext.taskId ||
+                activeOAuthSessionId != activeContext.sessionId
+            ) {
+                return@synchronized false
+            }
+
+            val exchange: OAuthCodeExchange = try {
+                oauthCoordinator.accept(activeContext.sessionId, rawUri)
+            } catch (oauthError: OAuthException) {
+                when (oauthError.code) {
+                    OAuthFailure.CALLBACK_INVALID -> {
+                        if (oauthCoordinator.hasSession(activeContext.sessionId)) {
+                            // 外部回调 URI 的 scheme/path/参数或 state 不匹配当前会话：拒绝伪造回调，保留真实浏览器会话继续等待。
+                            return@synchronized false
+                        }
+                        activeOAuthSessionId = null
+                        _state.value = LoginExecutionState.OAuthExchangeFailed(
+                            taskId = activeContext.taskId,
+                            contract = activeContext.contract,
+                            failureKind = OAuthStepFailureKind.InvalidCallback,
+                            userMessage = "授权回调缺少有效的授权码参数，请重新发起浏览器授权。"
+                        )
+                        return@synchronized true
+                    }
+                    OAuthFailure.EXPIRED -> {
+                        activeOAuthSessionId = null
+                        _state.value = LoginExecutionState.OAuthExchangeFailed(
+                            taskId = activeContext.taskId,
+                            contract = activeContext.contract,
+                            failureKind = OAuthStepFailureKind.SessionExpired,
+                            userMessage = "浏览器授权等待已超时，请重新打开浏览器完成授权。"
+                        )
+                        return@synchronized true
+                    }
+                    OAuthFailure.CANCELLED -> {
+                        activeOAuthSessionId = null
+                        _state.value = LoginExecutionState.OAuthExchangeFailed(
+                            taskId = activeContext.taskId,
+                            contract = activeContext.contract,
+                            failureKind = OAuthStepFailureKind.AccessDenied,
+                            userMessage = "已在浏览器中取消或拒绝授权，可重新打开浏览器或取消本次登录。"
+                        )
+                        return@synchronized true
+                    }
+                    OAuthFailure.AUTHORIZATION_FAILED -> {
+                        activeOAuthSessionId = null
+                        _state.value = LoginExecutionState.OAuthExchangeFailed(
+                            taskId = activeContext.taskId,
+                            contract = activeContext.contract,
+                            failureKind = OAuthStepFailureKind.AuthorizationError,
+                            userMessage = "平台未授予访问权限，请检查账户状态或稍后重试。"
+                        )
+                        return@synchronized true
+                    }
+                    OAuthFailure.SESSION_INVALID -> {
+                        activeOAuthSessionId = null
+                        return@synchronized false
+                    }
+                }
+            }
+
+            activeOAuthSessionId = null
+            cancelAsyncJobLocked()
+            clearStagedSecretsLocked()
+            _state.value = LoginExecutionState.ExchangingToken(
+                taskId = activeContext.taskId,
+                contract = activeContext.contract
+            )
+            launchOAuthTokenExchangeLocked(
+                taskId = activeContext.taskId,
+                contract = activeContext.contract,
+                exchange = exchange
+            )
+            true
         }
     }
 
@@ -263,9 +572,11 @@ internal class LoginExecutionCoordinator(
                         false
                     }
                     is ManualLoginExecutionResult.Success -> {
-                        cancelVerificationJobLocked()
+                        cancelAsyncJobLocked()
+                        cancelOAuthSessionLocked()
                         clearStagedSecretsLocked()
                         activeStagedSecrets = extraction.secrets
+                        activeOAuthBindingDraft = null
                         if (contract.identityVerification == null) {
                             _state.value = LoginExecutionState.AwaitingSaveConfirmation(
                                 taskId = taskId,
@@ -290,7 +601,7 @@ internal class LoginExecutionCoordinator(
 
     /** 在身份验证失败后使用当前暂存凭据重新发起验证（例如临时网络恢复后重试）。 */
     fun retryIdentityVerification(taskId: Long): Boolean {
-        val contract: BoundManualLoginContract = synchronized(lock) {
+        val contract: BoundLoginContract = synchronized(lock) {
             val current = _state.value as? LoginExecutionState.IdentityVerificationFailed
                 ?: return false
             if (current.taskId != taskId || activeTaskId != taskId) return false
@@ -307,7 +618,7 @@ internal class LoginExecutionCoordinator(
             if (current.taskId != taskId || activeTaskId != taskId || staged == null || staged.isClosed) {
                 return@synchronized false
             }
-            cancelVerificationJobLocked()
+            cancelAsyncJobLocked()
             _state.value = LoginExecutionState.VerifyingIdentity(
                 taskId = taskId,
                 contract = current.contract
@@ -318,20 +629,29 @@ internal class LoginExecutionCoordinator(
     }
 
     fun returnToInputEditing(taskId: Long): Boolean = synchronized(lock) {
-        val contract = when (val current = _state.value) {
+        val contract: BoundLoginContract = when (val current = _state.value) {
             is LoginExecutionState.AwaitingSaveConfirmation ->
                 current.contract.takeIf { current.taskId == taskId }
             is LoginExecutionState.IdentityVerificationFailed ->
                 current.contract.takeIf { current.taskId == taskId }
+            is LoginExecutionState.OAuthExchangeFailed ->
+                current.contract.takeIf { current.taskId == taskId }
             else -> null
         } ?: return false
         if (activeTaskId != taskId) return false
-        cancelVerificationJobLocked()
+        cancelAsyncJobLocked()
+        cancelOAuthSessionLocked()
         clearStagedSecretsLocked()
-        _state.value = LoginExecutionState.Interacting(
-            taskId = taskId,
-            contract = contract
-        )
+        _state.value = when (contract) {
+            is BoundManualLoginContract -> LoginExecutionState.Interacting(
+                taskId = taskId,
+                contract = contract
+            )
+            is BoundOAuthLoginContract -> LoginExecutionState.OAuthReadyToAuthorize(
+                taskId = taskId,
+                contract = contract
+            )
+        }
         true
     }
 
@@ -345,9 +665,10 @@ internal class LoginExecutionCoordinator(
     ): Result<CredentialSource> {
         val trimmedLabel = accountLabel.trim()
         data class ClaimedNewSave(
-            val contract: BoundManualLoginContract,
+            val contract: BoundLoginContract,
             val stagedSecrets: StagedLoginSecrets,
-            val verifiedIdentity: VerifiedRemoteAccountIdentity?
+            val verifiedIdentity: VerifiedRemoteAccountIdentity?,
+            val oauthBindingDraft: OAuthCredentialBindingDraft?
         )
 
         val claimed: ClaimedNewSave = synchronized(lock) {
@@ -356,7 +677,6 @@ internal class LoginExecutionCoordinator(
             if (current.taskId != taskId || activeTaskId != taskId) {
                 return Result.failure(IllegalStateException("登录任务已失效或已取消"))
             }
-            // 若登录契约声明了身份验证，绝不允许在缺少 verifiedIdentity 的情况下保存成功。
             if (current.contract.identityVerification != null && current.verifiedIdentity == null) {
                 return Result.failure(IllegalStateException("尚未完成远程账户身份验证"))
             }
@@ -373,22 +693,25 @@ internal class LoginExecutionCoordinator(
             val staged = activeStagedSecrets
             if (staged == null || staged.isClosed) {
                 activeTaskId = 0L
+                activeOAuthBindingDraft = null
                 _state.value = LoginExecutionState.Failed(
                     taskId = taskId,
                     reason = LoginFailureReason.StorageFailed,
-                    userMessage = "暂存凭据已失效，请重新输入。"
+                    userMessage = "暂存凭据已失效，请重新登录。"
                 )
                 return Result.failure(IllegalStateException("暂存凭据已失效"))
             }
+            val bindingDraft = activeOAuthBindingDraft
             activeStagedSecrets = null
+            activeOAuthBindingDraft = null
             _state.value = LoginExecutionState.Saving(
                 taskId = taskId,
                 contract = current.contract
             )
-            ClaimedNewSave(current.contract, staged, current.verifiedIdentity)
+            ClaimedNewSave(current.contract, staged, current.verifiedIdentity, bindingDraft)
         }
 
-        val (contract, stagedSecrets, verifiedIdentity) = claimed
+        val (contract, stagedSecrets, verifiedIdentity, oauthBindingDraft) = claimed
         return try {
             val createdSource = stagedSecrets.consumeForPersistence { secretCharsByField ->
                 sourceRepository.createAccountWithNamedSecrets(
@@ -399,6 +722,7 @@ internal class LoginExecutionCoordinator(
                     ),
                     secrets = secretCharsByField,
                     remoteIdentity = verifiedIdentity,
+                    oauthBindingDraft = oauthBindingDraft,
                     verifyBeforeCommit = { verifySavingTaskAndContractLive(taskId, contract) }
                 )
             }
@@ -430,9 +754,10 @@ internal class LoginExecutionCoordinator(
         targetSourceId: String
     ): Result<CredentialSource> {
         data class ClaimedUpdate(
-            val contract: BoundManualLoginContract,
+            val contract: BoundLoginContract,
             val stagedSecrets: StagedLoginSecrets,
-            val verifiedIdentity: VerifiedRemoteAccountIdentity
+            val verifiedIdentity: VerifiedRemoteAccountIdentity,
+            val oauthBindingDraft: OAuthCredentialBindingDraft?
         )
 
         val claimed: ClaimedUpdate = synchronized(lock) {
@@ -451,22 +776,25 @@ internal class LoginExecutionCoordinator(
             val staged = activeStagedSecrets
             if (staged == null || staged.isClosed) {
                 activeTaskId = 0L
+                activeOAuthBindingDraft = null
                 _state.value = LoginExecutionState.Failed(
                     taskId = taskId,
                     reason = LoginFailureReason.StorageFailed,
-                    userMessage = "暂存凭据已失效，请重新输入。"
+                    userMessage = "暂存凭据已失效，请重新登录。"
                 )
                 return Result.failure(IllegalStateException("暂存凭据已失效"))
             }
+            val bindingDraft = activeOAuthBindingDraft
             activeStagedSecrets = null
+            activeOAuthBindingDraft = null
             _state.value = LoginExecutionState.Saving(
                 taskId = taskId,
                 contract = current.contract
             )
-            ClaimedUpdate(current.contract, staged, verified)
+            ClaimedUpdate(current.contract, staged, verified, bindingDraft)
         }
 
-        val (contract, stagedSecrets, verifiedIdentity) = claimed
+        val (contract, stagedSecrets, verifiedIdentity, oauthBindingDraft) = claimed
         val managedFields = contract.outputs.mapTo(linkedSetOf()) { it.field }
         return try {
             val updatedSource = stagedSecrets.consumeForPersistence { secretCharsByField ->
@@ -477,6 +805,7 @@ internal class LoginExecutionCoordinator(
                     managedOutputFields = managedFields,
                     secrets = secretCharsByField,
                     verifiedIdentity = verifiedIdentity,
+                    oauthBindingDraft = oauthBindingDraft,
                     verifyBeforeCommit = { verifySavingTaskAndContractLive(taskId, contract) }
                 )
             }
@@ -504,7 +833,8 @@ internal class LoginExecutionCoordinator(
         if (taskId != null && activeTaskId != taskId) return false
         val cancelledId = activeTaskId
         activeTaskId = 0L
-        cancelVerificationJobLocked()
+        cancelAsyncJobLocked()
+        cancelOAuthSessionLocked()
         clearStagedSecretsLocked()
         _state.value = LoginExecutionState.Cancelled(
             taskId = cancelledId,
@@ -520,15 +850,16 @@ internal class LoginExecutionCoordinator(
             current is LoginExecutionState.Cancelled ||
             current is LoginExecutionState.Failed
         if (isTerminal && matchesTask && activeTaskId == 0L) {
-            cancelVerificationJobLocked()
+            cancelAsyncJobLocked()
+            cancelOAuthSessionLocked()
             clearStagedSecretsLocked()
             _state.value = LoginExecutionState.Idle
         }
     }
 
-    /** 扩展安装、更新、禁用、卸载或运行时重载时同步核查活跃登录任务，失效任务立即终止并清零暂存数据。 */
+    /** 扩展安装、更新、禁用、卸载、配置变更或运行时重载时同步核查活跃登录任务，失效任务立即终止并清零暂存数据。 */
     fun onInstalledExtensionsChanged(currentInstalled: List<InstalledExtension>) {
-        val activeContract: Pair<Long, BoundManualLoginContract> = synchronized(lock) {
+        val activeContract: Pair<Long, BoundLoginContract> = synchronized(lock) {
             val contract = activeContractLocked() ?: return
             activeTaskId to contract
         }
@@ -542,7 +873,8 @@ internal class LoginExecutionCoordinator(
         if (contract.identity.extensionId == extensionId) {
             val taskId = activeTaskId
             activeTaskId = 0L
-            cancelVerificationJobLocked()
+            cancelAsyncJobLocked()
+            cancelOAuthSessionLocked()
             clearStagedSecretsLocked()
             _state.value = LoginExecutionState.Cancelled(
                 taskId = taskId,
@@ -554,26 +886,166 @@ internal class LoginExecutionCoordinator(
     override fun close() {
         synchronized(lock) {
             activeTaskId = 0L
-            cancelVerificationJobLocked()
+            cancelAsyncJobLocked()
+            cancelOAuthSessionLocked()
             clearStagedSecretsLocked()
             _state.value = LoginExecutionState.Idle
         }
         verificationScope.cancel()
     }
 
+    private fun launchOAuthTokenExchangeLocked(
+        taskId: Long,
+        contract: BoundOAuthLoginContract,
+        exchange: OAuthCodeExchange
+    ) {
+        activeAsyncJob = verificationScope.launch {
+            runOAuthTokenExchange(taskId, contract, exchange)
+        }
+    }
+
+    private suspend fun runOAuthTokenExchange(
+        taskId: Long,
+        contract: BoundOAuthLoginContract,
+        exchange: OAuthCodeExchange
+    ) {
+        val outcome = try {
+            oauthTokenExchanger.exchangeAuthorizationCode(
+                extensionId = contract.identity.extensionId,
+                allowedPermissions = contract.networkPermissions,
+                outputs = contract.outputs,
+                execution = contract.execution,
+                resolvedClientId = contract.resolvedClientId,
+                exchange = exchange,
+                isTaskAndContractValid = {
+                    isTaskStillExchangingToken(taskId) &&
+                        isContractStillLive(contract, installedExtensions())
+                }
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            OAuthCodeExchangeOutcome.Failed(
+                kind = OAuthTokenExchangeFailureKind.NetworkError,
+                userMessage = "Token 交换过程中出现异常，请重新发起授权。"
+            )
+        }
+
+        when (outcome) {
+            OAuthCodeExchangeOutcome.Invalidated -> {
+                val stillActive = synchronized(lock) { activeTaskId == taskId }
+                if (stillActive) {
+                    invalidateForExtensionChange(taskId)
+                }
+            }
+
+            is OAuthCodeExchangeOutcome.Failed -> synchronized(lock) {
+                if (!isTaskStillExchangingTokenLocked(taskId)) return@synchronized
+                activeAsyncJob = null
+                _state.value = LoginExecutionState.OAuthExchangeFailed(
+                    taskId = taskId,
+                    contract = contract,
+                    failureKind = when (outcome.kind) {
+                        OAuthTokenExchangeFailureKind.AuthorizationRejected ->
+                            OAuthStepFailureKind.TokenExchangeRejected
+                        OAuthTokenExchangeFailureKind.NetworkError ->
+                            OAuthStepFailureKind.NetworkError
+                        OAuthTokenExchangeFailureKind.MalformedResponse ->
+                            OAuthStepFailureKind.MalformedResponse
+                    },
+                    userMessage = outcome.userMessage
+                )
+            }
+
+            is OAuthCodeExchangeOutcome.Exchanged -> {
+                val bindingDraft = buildOAuthBindingDraft(
+                    contract = contract,
+                    refreshable = outcome.refreshable,
+                    issuedAtEpochMillis = outcome.issuedAtEpochMillis,
+                    accessTokenExpiresAtEpochMillis = outcome.accessTokenExpiresAtEpochMillis
+                )
+                synchronized(lock) {
+                    if (!isTaskStillExchangingTokenLocked(taskId)) {
+                        outcome.stagedSecrets.close()
+                        return@synchronized
+                    }
+                    activeAsyncJob = null
+                    clearStagedSecretsLocked()
+                    activeStagedSecrets = outcome.stagedSecrets
+                    activeOAuthBindingDraft = bindingDraft
+                    if (contract.identityVerification == null) {
+                        _state.value = LoginExecutionState.AwaitingSaveConfirmation(
+                            taskId = taskId,
+                            contract = contract,
+                            stagedFieldCount = outcome.stagedSecrets.fieldCount
+                        )
+                    } else {
+                        _state.value = LoginExecutionState.VerifyingIdentity(
+                            taskId = taskId,
+                            contract = contract
+                        )
+                        launchIdentityVerificationLocked(taskId, contract, outcome.stagedSecrets)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun buildOAuthBindingDraft(
+        contract: BoundOAuthLoginContract,
+        refreshable: Boolean,
+        issuedAtEpochMillis: Long,
+        accessTokenExpiresAtEpochMillis: Long?
+    ): OAuthCredentialBindingDraft {
+        val outputsById = contract.outputs.associateBy { it.id }
+        val mapping = contract.execution.tokenMapping
+        val accessField = requireNotNull(outputsById[mapping.accessTokenFieldId]?.field)
+        val refreshField = if (contract.execution.supportsRefreshToken) {
+            mapping.refreshTokenFieldId?.let { outputsById[it]?.field }
+        } else {
+            null
+        }
+        val snapshot = OAuthRefreshContractSnapshot(
+            providerExtensionId = contract.identity.extensionId,
+            providerInstallationInstanceId = contract.installationInstanceId,
+            loginMethodId = contract.identity.loginMethodId,
+            realm = contract.realm,
+            tokenEndpoint = contract.execution.tokenEndpoint,
+            clientId = contract.resolvedClientId,
+            accessTokenField = accessField,
+            refreshTokenField = refreshField,
+            accessTokenPath = mapping.accessTokenPath,
+            refreshTokenPath = if (refreshField != null) {
+                mapping.refreshTokenPath ?: OAuthTokenOutputMapping.DefaultRefreshTokenPath
+            } else {
+                null
+            },
+            expiresInPath = mapping.expiresInPath,
+            tokenTypePath = mapping.tokenTypePath,
+            acceptedTokenTypes = mapping.acceptedTokenTypes,
+            extraTokenParams = contract.execution.extraTokenParams
+        )
+        return OAuthCredentialBindingDraft(
+            contract = snapshot,
+            refreshable = refreshable && refreshField != null,
+            issuedAtEpochMillis = issuedAtEpochMillis,
+            accessTokenExpiresAtEpochMillis = accessTokenExpiresAtEpochMillis
+        )
+    }
+
     private fun launchIdentityVerificationLocked(
         taskId: Long,
-        contract: BoundManualLoginContract,
+        contract: BoundLoginContract,
         stagedSecrets: StagedLoginSecrets
     ) {
-        activeVerificationJob = verificationScope.launch {
+        activeAsyncJob = verificationScope.launch {
             runIdentityVerification(taskId, contract, stagedSecrets)
         }
     }
 
     private suspend fun runIdentityVerification(
         taskId: Long,
-        contract: BoundManualLoginContract,
+        contract: BoundLoginContract,
         stagedSecrets: StagedLoginSecrets
     ) {
         val outcome = try {
@@ -604,7 +1076,7 @@ internal class LoginExecutionCoordinator(
 
             is IdentityVerificationOutcome.Failed -> synchronized(lock) {
                 if (!isTaskStillVerifyingLocked(taskId, stagedSecrets)) return@synchronized
-                activeVerificationJob = null
+                activeAsyncJob = null
                 _state.value = LoginExecutionState.IdentityVerificationFailed(
                     taskId = taskId,
                     contract = contract,
@@ -628,7 +1100,7 @@ internal class LoginExecutionCoordinator(
                 )
                 synchronized(lock) {
                     if (!isTaskStillVerifyingLocked(taskId, stagedSecrets)) return@synchronized
-                    activeVerificationJob = null
+                    activeAsyncJob = null
                     _state.value = LoginExecutionState.AwaitingSaveConfirmation(
                         taskId = taskId,
                         contract = contract,
@@ -642,7 +1114,7 @@ internal class LoginExecutionCoordinator(
     }
 
     private fun findMatchedAccountCandidates(
-        contract: BoundManualLoginContract,
+        contract: BoundLoginContract,
         verifiedIdentity: VerifiedRemoteAccountIdentity,
         stagedFields: Set<NamedSecretField>,
         installedList: List<InstalledExtension>
@@ -650,6 +1122,11 @@ internal class LoginExecutionCoordinator(
         val installedById = installedList.associateBy { it.manifest.id }
         val managedOutputIds = contract.outputs.mapTo(hashSetOf()) { it.id }
         val stagedTypesById = stagedFields.associate { it.id to it.type }
+        val excludedRefreshFieldId = (contract as? BoundOAuthLoginContract)
+            ?.execution
+            ?.takeIf { it.supportsRefreshToken }
+            ?.tokenMapping
+            ?.refreshTokenFieldId
 
         return sourceRepository.list()
             .filter { candidate ->
@@ -665,7 +1142,7 @@ internal class LoginExecutionCoordinator(
                 val affected = previewAffectedAuthorizations(
                     source = candidate,
                     managedOutputIds = managedOutputIds,
-                    stagedTypesById = stagedTypesById,
+                    stagedTypesById = stagedTypesById.filterKeys { it != excludedRefreshFieldId },
                     installedById = installedById
                 )
                 MatchedExistingAccountCandidate(
@@ -691,10 +1168,18 @@ internal class LoginExecutionCoordinator(
         val grants = grantRepository?.grantsForCredentialSource(source.id).orEmpty()
         if (grants.isEmpty()) return emptyList()
 
+        val previousOAuthRefreshId = source.oauthBinding?.contract?.refreshTokenField?.id
+        val previousOAuthAccessId = source.oauthBinding?.contract?.accessTokenField?.id
+        val effectiveManagedIds = buildSet {
+            addAll(managedOutputIds)
+            previousOAuthAccessId?.let(::add)
+            previousOAuthRefreshId?.let(::add)
+        }
+
         val existingReadyUnrelatedTypes = runCatching {
             sourceRepository.namedSecretFields(source.id)
                 .filter { status ->
-                    status.field.id !in managedOutputIds &&
+                    status.field.id !in effectiveManagedIds &&
                         status.state == CredentialSecretState.Configured &&
                         !status.oauthRestricted
                 }
@@ -737,7 +1222,7 @@ internal class LoginExecutionCoordinator(
             )
     }
 
-    private fun verifySavingTaskAndContractLive(taskId: Long, contract: BoundManualLoginContract) {
+    private fun verifySavingTaskAndContractLive(taskId: Long, contract: BoundLoginContract) {
         synchronized(lock) {
             check(activeTaskId == taskId && _state.value is LoginExecutionState.Saving) {
                 "登录任务已取消"
@@ -750,7 +1235,7 @@ internal class LoginExecutionCoordinator(
 
     private fun transitionCommitFailure(
         taskId: Long,
-        contract: BoundManualLoginContract,
+        contract: BoundLoginContract,
         isUpdate: Boolean
     ) {
         val extensionStillLive = runCatching {
@@ -759,7 +1244,8 @@ internal class LoginExecutionCoordinator(
         synchronized(lock) {
             val wasCancelled = activeTaskId != taskId || _state.value is LoginExecutionState.Cancelled
             activeTaskId = 0L
-            cancelVerificationJobLocked()
+            cancelAsyncJobLocked()
+            cancelOAuthSessionLocked()
             if (!wasCancelled) {
                 _state.value = if (!extensionStillLive) {
                     LoginExecutionState.Failed(
@@ -782,6 +1268,14 @@ internal class LoginExecutionCoordinator(
         }
     }
 
+    private fun isTaskStillExchangingToken(taskId: Long): Boolean =
+        synchronized(lock) { isTaskStillExchangingTokenLocked(taskId) }
+
+    private fun isTaskStillExchangingTokenLocked(taskId: Long): Boolean {
+        val exchanging = _state.value as? LoginExecutionState.ExchangingToken ?: return false
+        return activeTaskId == taskId && exchanging.taskId == taskId
+    }
+
     private fun isTaskStillVerifying(taskId: Long, expectedSecrets: StagedLoginSecrets): Boolean =
         synchronized(lock) { isTaskStillVerifyingLocked(taskId, expectedSecrets) }
 
@@ -796,7 +1290,8 @@ internal class LoginExecutionCoordinator(
     private fun invalidateForExtensionChange(taskId: Long) = synchronized(lock) {
         if (activeTaskId != taskId) return
         activeTaskId = 0L
-        cancelVerificationJobLocked()
+        cancelAsyncJobLocked()
+        cancelOAuthSessionLocked()
         clearStagedSecretsLocked()
         _state.value = LoginExecutionState.Failed(
             taskId = taskId,
@@ -805,8 +1300,12 @@ internal class LoginExecutionCoordinator(
         )
     }
 
-    private fun activeContractLocked(): BoundManualLoginContract? = when (val current = _state.value) {
+    private fun activeContractLocked(): BoundLoginContract? = when (val current = _state.value) {
         is LoginExecutionState.Interacting -> current.contract
+        is LoginExecutionState.OAuthReadyToAuthorize -> current.contract
+        is LoginExecutionState.AwaitingBrowserCallback -> current.contract
+        is LoginExecutionState.ExchangingToken -> current.contract
+        is LoginExecutionState.OAuthExchangeFailed -> current.contract
         is LoginExecutionState.VerifyingIdentity -> current.contract
         is LoginExecutionState.IdentityVerificationFailed -> current.contract
         is LoginExecutionState.AwaitingSaveConfirmation -> current.contract
@@ -818,6 +1317,10 @@ internal class LoginExecutionCoordinator(
         LoginExecutionState.Idle -> null
         is LoginExecutionState.Preparing -> state.taskId
         is LoginExecutionState.Interacting -> state.taskId
+        is LoginExecutionState.OAuthReadyToAuthorize -> state.taskId
+        is LoginExecutionState.AwaitingBrowserCallback -> state.taskId
+        is LoginExecutionState.ExchangingToken -> state.taskId
+        is LoginExecutionState.OAuthExchangeFailed -> state.taskId
         is LoginExecutionState.VerifyingIdentity -> state.taskId
         is LoginExecutionState.IdentityVerificationFailed -> state.taskId
         is LoginExecutionState.AwaitingSaveConfirmation -> state.taskId
@@ -827,33 +1330,48 @@ internal class LoginExecutionCoordinator(
         is LoginExecutionState.Failed -> state.taskId
     }
 
-    private fun cancelVerificationJobLocked() {
-        activeVerificationJob?.cancel()
-        activeVerificationJob = null
+    private fun cancelAsyncJobLocked() {
+        activeAsyncJob?.cancel()
+        activeAsyncJob = null
+    }
+
+    private fun cancelOAuthSessionLocked() {
+        val sessionId = activeOAuthSessionId
+        activeOAuthSessionId = null
+        if (sessionId != null) {
+            oauthCoordinator.cancel(sessionId)
+        }
     }
 
     private fun clearStagedSecretsLocked() {
         activeStagedSecrets?.close()
         activeStagedSecrets = null
+        activeOAuthBindingDraft = null
     }
 
-    private fun resolveValidManualContract(
+    private sealed interface ContractResolution {
+        data class Resolved(val contract: BoundLoginContract) : ContractResolution
+        data class MissingConfiguration(val userMessage: String) : ContractResolution
+        data object Unavailable : ContractResolution
+    }
+
+    private fun resolveValidContract(
         methodIdentity: ExtensionLoginMethodIdentity,
         expectedInstanceId: String?,
         installedList: List<InstalledExtension>
-    ): BoundManualLoginContract? {
+    ): ContractResolution {
         val installed = installedList.firstOrNull { it.manifest.id == methodIdentity.extensionId }
-            ?: return null
-        if (!isExtensionEnabled(installed)) return null
+            ?: return ContractResolution.Unavailable
+        if (!isExtensionEnabled(installed)) return ContractResolution.Unavailable
         val instanceId = installed.installationInstanceId?.takeIf(String::isNotBlank)
-            ?: return null
+            ?: return ContractResolution.Unavailable
         if (expectedInstanceId != null && expectedInstanceId != instanceId) {
-            return null
+            return ContractResolution.Unavailable
         }
-        val declaration = findValidManualDeclaration(installed, methodIdentity.loginMethodId)
-            ?: return null
-        val manualSpec = declaration.execution as? ExtensionLoginExecutionSpec.Manual
-            ?: return null
+        val declaration = findValidExecutableDeclaration(installed, methodIdentity.loginMethodId)
+            ?: return ContractResolution.Unavailable
+        val execution = declaration.execution ?: return ContractResolution.Unavailable
+
         val normalizedRealm = CredentialRealm.normalize(declaration.realm)
         val aggregatedPlatform = ExtensionLoginMethodCatalog
             .aggregatePlatforms(installedList)
@@ -863,26 +1381,70 @@ internal class LoginExecutionCoordinator(
         }
         val extensionName = installed.manifest.name.trim()
         val extensionAuthor = installed.manifest.author.trim().ifEmpty { extensionName }
-        return BoundManualLoginContract(
-            identity = methodIdentity,
-            installationInstanceId = instanceId,
-            extensionVersion = installed.manifest.version,
-            realm = normalizedRealm,
-            platformName = aggregatedPlatform?.platformName ?: declaration.platformName.trim(),
-            displayTitle = aggregatedMethod?.displayTitle ?: declaration.label.trim(),
-            methodLabel = declaration.label.trim(),
-            methodDescription = declaration.description?.trim()?.takeIf(String::isNotEmpty),
-            extensionName = extensionName,
-            extensionAuthor = extensionAuthor,
-            networkPermissions = installed.descriptor.networkPermissions,
-            outputs = declaration.outputs,
-            identityVerification = declaration.identityVerification,
-            execution = manualSpec
-        )
+        val platformName = aggregatedPlatform?.platformName ?: declaration.platformName.trim()
+        val displayTitle = aggregatedMethod?.displayTitle ?: declaration.label.trim()
+        val methodLabel = declaration.label.trim()
+        val methodDescription = declaration.description?.trim()?.takeIf(String::isNotEmpty)
+
+        return when (execution) {
+            is ExtensionLoginExecutionSpec.Manual -> ContractResolution.Resolved(
+                BoundManualLoginContract(
+                    identity = methodIdentity,
+                    installationInstanceId = instanceId,
+                    extensionVersion = installed.manifest.version,
+                    realm = normalizedRealm,
+                    platformName = platformName,
+                    displayTitle = displayTitle,
+                    methodLabel = methodLabel,
+                    methodDescription = methodDescription,
+                    extensionName = extensionName,
+                    extensionAuthor = extensionAuthor,
+                    networkPermissions = installed.descriptor.networkPermissions,
+                    outputs = declaration.outputs,
+                    identityVerification = declaration.identityVerification,
+                    execution = execution
+                )
+            )
+            is ExtensionLoginExecutionSpec.OAuthPkce -> {
+                val resolvedClientIdResult = resolveOAuthClientId(
+                    installed = installed,
+                    source = execution.clientId,
+                    configStore = configStore
+                )
+                val error = resolvedClientIdResult.exceptionOrNull()
+                if (error is OAuthClientIdNotConfiguredException) {
+                    ContractResolution.MissingConfiguration(
+                        userMessage = "请先在「$extensionName」扩展设置中填写「${error.fieldLabel}」，再使用此 OAuth 登录方式。"
+                    )
+                } else {
+                    val resolvedClientId = resolvedClientIdResult.getOrNull()
+                        ?: return ContractResolution.Unavailable
+                    ContractResolution.Resolved(
+                        BoundOAuthLoginContract(
+                            identity = methodIdentity,
+                            installationInstanceId = instanceId,
+                            extensionVersion = installed.manifest.version,
+                            realm = normalizedRealm,
+                            platformName = platformName,
+                            displayTitle = displayTitle,
+                            methodLabel = methodLabel,
+                            methodDescription = methodDescription,
+                            extensionName = extensionName,
+                            extensionAuthor = extensionAuthor,
+                            networkPermissions = installed.descriptor.networkPermissions,
+                            outputs = declaration.outputs,
+                            identityVerification = declaration.identityVerification,
+                            execution = execution,
+                            resolvedClientId = resolvedClientId
+                        )
+                    )
+                }
+            }
+        }
     }
 
     private fun isContractStillLive(
-        contract: BoundManualLoginContract,
+        contract: BoundLoginContract,
         installedList: List<InstalledExtension>
     ): Boolean {
         val installed = installedList.firstOrNull { it.manifest.id == contract.identity.extensionId }
@@ -894,21 +1456,38 @@ internal class LoginExecutionCoordinator(
         ) {
             return false
         }
-        val currentDeclaration = findValidManualDeclaration(installed, contract.identity.loginMethodId)
+        val currentDeclaration = findValidExecutableDeclaration(installed, contract.identity.loginMethodId)
             ?: return false
-        return CredentialRealm.normalize(currentDeclaration.realm) == contract.realm &&
+        val baseMatches = CredentialRealm.normalize(currentDeclaration.realm) == contract.realm &&
             currentDeclaration.outputs == contract.outputs &&
             currentDeclaration.identityVerification == contract.identityVerification &&
             currentDeclaration.execution == contract.execution
+        if (!baseMatches) return false
+
+        return when (contract) {
+            is BoundManualLoginContract -> true
+            is BoundOAuthLoginContract -> {
+                val liveClientId = resolveOAuthClientId(
+                    installed = installed,
+                    source = contract.execution.clientId,
+                    configStore = configStore
+                ).getOrNull()
+                liveClientId == contract.resolvedClientId
+            }
+        }
     }
 
-    private fun findValidManualDeclaration(
+    private fun findValidExecutableDeclaration(
         installed: InstalledExtension,
         loginMethodId: String
     ): ExtensionLoginMethodDeclaration? {
         val declaration = installed.descriptor.loginMethods.firstOrNull { it.id == loginMethodId }
             ?: return null
-        if (!declaration.isExecutableInCurrentHost(installed.descriptor.networkPermissions)) {
+        if (!declaration.isExecutableInCurrentHost(
+                networkPermissions = installed.descriptor.networkPermissions,
+                configurationSchema = installed.descriptor.configurationSchema
+            )
+        ) {
             return null
         }
         return declaration

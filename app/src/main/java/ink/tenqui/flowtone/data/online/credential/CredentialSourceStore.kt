@@ -33,7 +33,8 @@ class CredentialSourceStore(
     internal fun createWithId(
         id: String,
         input: CredentialSourceInput,
-        remoteIdentity: VerifiedRemoteAccountIdentity? = null
+        remoteIdentity: VerifiedRemoteAccountIdentity? = null,
+        oauthBinding: OAuthCredentialBinding? = null
     ): CredentialSource {
         val normalized = input.normalized()
         CredentialSourceValidator.requireValid(normalized)
@@ -43,6 +44,7 @@ class CredentialSourceStore(
             id = id,
             normalized = normalized,
             remoteIdentity = remoteIdentity,
+            oauthBinding = oauthBinding,
             existing = existing
         )
     }
@@ -51,13 +53,15 @@ class CredentialSourceStore(
         id: String,
         normalized: CredentialSourceInput,
         existing: List<CredentialSource>,
-        remoteIdentity: VerifiedRemoteAccountIdentity? = null
+        remoteIdentity: VerifiedRemoteAccountIdentity? = null,
+        oauthBinding: OAuthCredentialBinding? = null
     ): CredentialSource {
         val source = CredentialSource(
             id = id,
             label = normalized.label,
             realm = normalized.realm,
-            remoteIdentity = remoteIdentity
+            remoteIdentity = remoteIdentity,
+            oauthBinding = oauthBinding
         )
         CredentialSourceValidator.requireValid(source)
         writeSources(existing + source)
@@ -67,11 +71,37 @@ class CredentialSourceStore(
     internal fun updateRemoteIdentity(
         id: String,
         remoteIdentity: VerifiedRemoteAccountIdentity
+    ): CredentialSource = updateLoginMetadata(
+        id = id,
+        remoteIdentity = remoteIdentity,
+        oauthBinding = null
+    )
+
+    internal fun updateLoginMetadata(
+        id: String,
+        remoteIdentity: VerifiedRemoteAccountIdentity,
+        oauthBinding: OAuthCredentialBinding?
     ): CredentialSource {
         val existing = readSources()
         val current = existing.firstOrNull { it.id == id } ?: throw NoSuchElementException("凭据不存在")
         require(!current.isLegacyUnsupported) { "旧版固定凭据不可更新远程身份" }
-        val updated = current.copy(remoteIdentity = remoteIdentity)
+        val updated = current.copy(
+            remoteIdentity = remoteIdentity,
+            oauthBinding = oauthBinding
+        )
+        CredentialSourceValidator.requireValid(updated)
+        writeSources(existing.map { if (it.id == id) updated else it })
+        return updated
+    }
+
+    internal fun updateOAuthBinding(
+        id: String,
+        oauthBinding: OAuthCredentialBinding?
+    ): CredentialSource {
+        val existing = readSources()
+        val current = existing.firstOrNull { it.id == id } ?: throw NoSuchElementException("凭据不存在")
+        require(!current.isLegacyUnsupported) { "旧版固定凭据不可更新 OAuth 绑定" }
+        val updated = current.copy(oauthBinding = oauthBinding)
         CredentialSourceValidator.requireValid(updated)
         writeSources(existing.map { if (it.id == id) updated else it })
         return updated
@@ -137,11 +167,20 @@ class CredentialSourceStore(
         } else {
             null
         }
+        val oauthBinding = if (rawType == GenericAccountType &&
+            json.has("oauthBinding") &&
+            !json.isNull("oauthBinding")
+        ) {
+            parseOAuthBinding(json.getJSONObject("oauthBinding"))
+        } else {
+            null
+        }
         CredentialSource(
             id = json.getString("id"),
             label = json.getString("label"),
             realm = json.optString("realm").takeIf(String::isNotBlank),
             remoteIdentity = remoteIdentity,
+            oauthBinding = oauthBinding,
             legacyType = rawType.takeIf { it != GenericAccountType },
             legacyPublicFields = legacyPublicFields
         ).takeIf { CredentialSourceValidator.validate(it).isEmpty() }
@@ -175,6 +214,112 @@ class CredentialSourceStore(
         )
     }
 
+    private fun parseOAuthBinding(json: JSONObject): OAuthCredentialBinding {
+        val allowedKeys = setOf(
+            "contract",
+            "refreshable",
+            "issuedAtEpochMillis",
+            "accessTokenExpiresAtEpochMillis",
+            "secretGeneration",
+            "healthState",
+            "lastRefreshedAtEpochMillis"
+        )
+        require(json.keys().asSequence().all { it in allowedKeys }) { "未知 OAuth 绑定字段" }
+        val contractJson = json.getJSONObject("contract")
+        val allowedContractKeys = setOf(
+            "providerExtensionId",
+            "providerInstallationInstanceId",
+            "loginMethodId",
+            "realm",
+            "tokenEndpoint",
+            "clientId",
+            "accessTokenField",
+            "refreshTokenField",
+            "accessTokenPath",
+            "refreshTokenPath",
+            "expiresInPath",
+            "tokenTypePath",
+            "acceptedTokenTypes",
+            "extraTokenParams"
+        )
+        require(contractJson.keys().asSequence().all { it in allowedContractKeys }) { "未知 OAuth 契约快照字段" }
+        val acceptedTypesArray = contractJson.getJSONArray("acceptedTokenTypes")
+        val acceptedTypes = List(acceptedTypesArray.length()) { index ->
+            acceptedTypesArray.getString(index)
+        }
+        val extraParams = contractJson.optJSONObject("extraTokenParams")?.let { paramsObj ->
+            buildMap {
+                paramsObj.keys().forEach { key ->
+                    val paramVal = paramsObj.opt(key) as? String ?: error("extraTokenParams 值类型非法")
+                    put(key, paramVal)
+                }
+            }
+        }.orEmpty()
+        val contract = OAuthRefreshContractSnapshot(
+            providerExtensionId = contractJson.getString("providerExtensionId"),
+            providerInstallationInstanceId = contractJson.getString("providerInstallationInstanceId"),
+            loginMethodId = contractJson.getString("loginMethodId"),
+            realm = contractJson.getString("realm"),
+            tokenEndpoint = contractJson.getString("tokenEndpoint"),
+            clientId = contractJson.getString("clientId"),
+            accessTokenField = parseNamedSecretField(contractJson.getJSONObject("accessTokenField")),
+            refreshTokenField = if (contractJson.has("refreshTokenField") && !contractJson.isNull("refreshTokenField")) {
+                parseNamedSecretField(contractJson.getJSONObject("refreshTokenField"))
+            } else {
+                null
+            },
+            accessTokenPath = contractJson.getString("accessTokenPath"),
+            refreshTokenPath = if (contractJson.has("refreshTokenPath") && !contractJson.isNull("refreshTokenPath")) {
+                contractJson.getString("refreshTokenPath")
+            } else {
+                null
+            },
+            expiresInPath = contractJson.getString("expiresInPath"),
+            tokenTypePath = contractJson.getString("tokenTypePath"),
+            acceptedTokenTypes = acceptedTypes,
+            extraTokenParams = extraParams
+        )
+        val healthState = OAuthRefreshHealthState.entries.firstOrNull {
+            it.name == json.getString("healthState")
+        } ?: error("未知 OAuth 健康状态")
+        return OAuthCredentialBinding(
+            contract = contract,
+            refreshable = json.getBoolean("refreshable"),
+            issuedAtEpochMillis = json.getLong("issuedAtEpochMillis"),
+            accessTokenExpiresAtEpochMillis = if (json.has("accessTokenExpiresAtEpochMillis") &&
+                !json.isNull("accessTokenExpiresAtEpochMillis")
+            ) {
+                json.getLong("accessTokenExpiresAtEpochMillis")
+            } else {
+                null
+            },
+            secretGeneration = json.getString("secretGeneration"),
+            healthState = healthState,
+            lastRefreshedAtEpochMillis = if (json.has("lastRefreshedAtEpochMillis") &&
+                !json.isNull("lastRefreshedAtEpochMillis")
+            ) {
+                json.getLong("lastRefreshedAtEpochMillis")
+            } else {
+                null
+            }
+        )
+    }
+
+    private fun parseNamedSecretField(json: JSONObject): NamedSecretField {
+        require(json.keys().asSequence().toSet() == setOf("id", "type")) { "具名字段快照格式非法" }
+        val type = NamedSecretType.entries.firstOrNull { it.name == json.getString("type") }
+            ?: error("未知具名字段类型")
+        return NamedSecretField(
+            id = json.getString("id"),
+            type = type
+        )
+    }
+
+    private fun serializeNamedSecretField(field: NamedSecretField): JSONObject =
+        JSONObject()
+            .put("id", field.id)
+            .put("type", field.type.name)
+
     private fun writeSources(sources: List<CredentialSource>) {
         sources.forEach(CredentialSourceValidator::requireValid)
         sourceFile.parentFile?.mkdirs()
@@ -195,6 +340,42 @@ class CredentialSourceStore(
                                 put("verifiedAtEpochMillis", identity.verifiedAtEpochMillis)
                                 put("verifiedByExtensionId", identity.verifiedByExtensionId)
                                 put("verifiedByLoginMethodId", identity.verifiedByLoginMethodId)
+                            })
+                        }
+                        source.oauthBinding?.let { binding ->
+                            put("oauthBinding", JSONObject().apply {
+                                put("refreshable", binding.refreshable)
+                                put("issuedAtEpochMillis", binding.issuedAtEpochMillis)
+                                binding.accessTokenExpiresAtEpochMillis?.let {
+                                    put("accessTokenExpiresAtEpochMillis", it)
+                                }
+                                put("secretGeneration", binding.secretGeneration)
+                                put("healthState", binding.healthState.name)
+                                binding.lastRefreshedAtEpochMillis?.let {
+                                    put("lastRefreshedAtEpochMillis", it)
+                                }
+                                put("contract", JSONObject().apply {
+                                    put("providerExtensionId", binding.contract.providerExtensionId)
+                                    put("providerInstallationInstanceId", binding.contract.providerInstallationInstanceId)
+                                    put("loginMethodId", binding.contract.loginMethodId)
+                                    put("realm", binding.contract.realm)
+                                    put("tokenEndpoint", binding.contract.tokenEndpoint)
+                                    put("clientId", binding.contract.clientId)
+                                    put("accessTokenField", serializeNamedSecretField(binding.contract.accessTokenField))
+                                    binding.contract.refreshTokenField?.let {
+                                        put("refreshTokenField", serializeNamedSecretField(it))
+                                    }
+                                    put("accessTokenPath", binding.contract.accessTokenPath)
+                                    binding.contract.refreshTokenPath?.let { put("refreshTokenPath", it) }
+                                    put("expiresInPath", binding.contract.expiresInPath)
+                                    put("tokenTypePath", binding.contract.tokenTypePath)
+                                    put("acceptedTokenTypes", JSONArray().apply {
+                                        binding.contract.acceptedTokenTypes.forEach(::put)
+                                    })
+                                    put("extraTokenParams", JSONObject().apply {
+                                        binding.contract.extraTokenParams.forEach { (k, v) -> put(k, v) }
+                                    })
+                                })
                             })
                         }
                         put("publicFields", JSONObject().apply {

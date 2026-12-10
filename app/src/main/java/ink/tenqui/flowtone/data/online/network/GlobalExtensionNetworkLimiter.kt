@@ -21,8 +21,16 @@ class GlobalExtensionNetworkLimiter(
     internal fun tryAcquireInFlight(): Admission? {
         if (inFlight >= maxInFlightRequests) return null
         inFlight += 1
-        return Admission(this)
+        return Admission(this, countsTowardInFlight = true)
     }
+
+    /**
+     * 仅供宿主单飞控制面请求（如已获准业务请求触发的 OAuth 单飞刷新）创建 admission：
+     * 不占用扩展业务请求的 inFlight 排队名额，但仍必须通过 [acquireActive] 遵守 activePermits 并发上限。
+     */
+    @Synchronized
+    internal fun acquireHostControlPlaneAdmission(): Admission =
+        Admission(this, countsTowardInFlight = false)
 
     internal fun acquireActive(admission: Admission): Boolean {
         val queued = !activePermits.tryAcquire()
@@ -41,7 +49,9 @@ class GlobalExtensionNetworkLimiter(
                 active -= 1
                 activePermits.release()
             }
-            inFlight -= 1
+            if (admission.countsTowardInFlight) {
+                inFlight -= 1
+            }
         }
     }
 
@@ -52,7 +62,8 @@ class GlobalExtensionNetworkLimiter(
     private fun isActive(admission: Admission): Boolean = admission.wasActive() && !admission.isClosed()
 
     internal class Admission internal constructor(
-        private val limiter: GlobalExtensionNetworkLimiter
+        private val limiter: GlobalExtensionNetworkLimiter,
+        internal val countsTowardInFlight: Boolean = true
     ) : AutoCloseable {
         private var active = false
         private var closed = false

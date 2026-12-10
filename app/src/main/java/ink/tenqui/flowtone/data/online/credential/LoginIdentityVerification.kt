@@ -116,6 +116,105 @@ internal class RestrictedJsonFieldPath private constructor(
         }
     }
 
+    fun extractRequiredSecretToken(
+        root: JSONObject,
+        maxChars: Int = MaxOAuthTokenChars
+    ): RestrictedJsonExtractionResult<String> {
+        return when (val resolved = resolveLeaf(root)) {
+            LeafResolution.Missing -> RestrictedJsonExtractionResult.Missing
+            is LeafResolution.Mismatch -> RestrictedJsonExtractionResult.StructureMismatch(resolved.reason)
+            is LeafResolution.Present -> when (val rawValue = resolved.value) {
+                is String -> {
+                    val trimmed = rawValue.trim()
+                    when {
+                        trimmed.isEmpty() -> RestrictedJsonExtractionResult.Missing
+                        trimmed != rawValue ||
+                            rawValue.length > maxChars ||
+                            rawValue.any(Char::isISOControl) ->
+                            RestrictedJsonExtractionResult.StructureMismatch("令牌字段格式非法、超长或包含控制字符")
+                        else -> RestrictedJsonExtractionResult.Value(rawValue)
+                    }
+                }
+                else -> RestrictedJsonExtractionResult.StructureMismatch("令牌字段必须是字符串")
+            }
+        }
+    }
+
+    fun extractOptionalSecretToken(
+        root: JSONObject,
+        maxChars: Int = MaxOAuthTokenChars
+    ): RestrictedJsonExtractionResult<String?> {
+        return when (val resolved = resolveLeaf(root)) {
+            LeafResolution.Missing -> RestrictedJsonExtractionResult.Value(null)
+            is LeafResolution.Mismatch -> RestrictedJsonExtractionResult.StructureMismatch(resolved.reason)
+            is LeafResolution.Present -> when (val rawValue = resolved.value) {
+                is String -> {
+                    val trimmed = rawValue.trim()
+                    when {
+                        trimmed.isEmpty() -> RestrictedJsonExtractionResult.StructureMismatch("可选令牌字段存在但为空字符串")
+                        trimmed != rawValue ||
+                            rawValue.length > maxChars ||
+                            rawValue.any(Char::isISOControl) ->
+                            RestrictedJsonExtractionResult.StructureMismatch("可选令牌字段格式非法、超长或包含控制字符")
+                        else -> RestrictedJsonExtractionResult.Value(rawValue)
+                    }
+                }
+                else -> RestrictedJsonExtractionResult.StructureMismatch("可选令牌字段必须是字符串")
+            }
+        }
+    }
+
+    fun extractRequiredTokenType(root: JSONObject): RestrictedJsonExtractionResult<String> {
+        return when (val resolved = resolveLeaf(root)) {
+            LeafResolution.Missing -> RestrictedJsonExtractionResult.Missing
+            is LeafResolution.Mismatch -> RestrictedJsonExtractionResult.StructureMismatch(resolved.reason)
+            is LeafResolution.Present -> when (val rawValue = resolved.value) {
+                is String -> {
+                    val trimmed = rawValue.trim()
+                    when {
+                        trimmed.isEmpty() -> RestrictedJsonExtractionResult.Missing
+                        trimmed != rawValue || !CredentialHttpHeaderRules.isValidAuthorizationScheme(rawValue) ->
+                            RestrictedJsonExtractionResult.StructureMismatch("token_type 格式非法")
+                        else -> RestrictedJsonExtractionResult.Value(rawValue)
+                    }
+                }
+                else -> RestrictedJsonExtractionResult.StructureMismatch("token_type 字段必须是字符串")
+            }
+        }
+    }
+
+    fun extractOptionalExpiresInSeconds(
+        root: JSONObject,
+        maxSeconds: Long = MaxOAuthExpiresInSeconds
+    ): RestrictedJsonExtractionResult<Long?> {
+        return when (val resolved = resolveLeaf(root)) {
+            LeafResolution.Missing -> RestrictedJsonExtractionResult.Value(null)
+            is LeafResolution.Mismatch -> RestrictedJsonExtractionResult.StructureMismatch(resolved.reason)
+            is LeafResolution.Present -> when (val rawValue = resolved.value) {
+                is Int -> validatePositiveExpiresIn(rawValue.toLong(), maxSeconds)
+                is Long -> validatePositiveExpiresIn(rawValue, maxSeconds)
+                is Short -> validatePositiveExpiresIn(rawValue.toLong(), maxSeconds)
+                is Byte -> validatePositiveExpiresIn(rawValue.toLong(), maxSeconds)
+                is BigInteger -> {
+                    val asLong = if (rawValue.bitLength() <= 62) rawValue.toLong() else -1L
+                    validatePositiveExpiresIn(asLong, maxSeconds)
+                }
+                else -> RestrictedJsonExtractionResult.StructureMismatch("expires_in 字段必须是正整数秒")
+            }
+        }
+    }
+
+    private fun validatePositiveExpiresIn(
+        seconds: Long,
+        maxSeconds: Long
+    ): RestrictedJsonExtractionResult<Long?> {
+        return if (seconds in 1L..maxSeconds) {
+            RestrictedJsonExtractionResult.Value(seconds)
+        } else {
+            RestrictedJsonExtractionResult.StructureMismatch("expires_in 必须是 1..$maxSeconds 范围内的正整数秒")
+        }
+    }
+
     private sealed interface LeafResolution {
         data class Present(val value: Any) : LeafResolution
         data object Missing : LeafResolution
@@ -149,6 +248,8 @@ internal class RestrictedJsonFieldPath private constructor(
 
     companion object {
         const val MaxPathLength = 256
+        const val MaxOAuthTokenChars = 8_192
+        const val MaxOAuthExpiresInSeconds = 315_360_000L
         private val StrictMemberPathPattern = Regex("""^\$(?:\.[A-Za-z_][A-Za-z0-9_-]{0,63}){1,8}$""")
 
         fun isValid(raw: String): Boolean =
