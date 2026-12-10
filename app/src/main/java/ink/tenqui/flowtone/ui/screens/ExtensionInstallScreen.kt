@@ -426,18 +426,27 @@ private fun ExtensionPreviewLoginMethodsSection(
             methods.forEachIndexed { index, method ->
                 Column {
                     Text(method.label, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                    val modeSummary = if (method.isExecutableInCurrentHost) "手动录入凭据" else "仅登记入口，暂不可执行"
                     Text(
-                        "平台：${method.platformName}",
+                        "平台：${method.platformName} · $modeSummary",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 3.dp)
                     )
+                    method.description?.takeIf(String::isNotBlank)?.let { desc ->
+                        Text(
+                            desc,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 3.dp)
+                        )
+                    }
                 }
                 if (index != methods.lastIndex) HorizontalDivider(Modifier.padding(vertical = 10.dp))
             }
         }
         Text(
-            "安装扩展不会自动访问任何账户凭据；当前版本仅登记登录方式入口。",
+            "安装扩展不会自动访问任何账户凭据；通过登录方式保存账户后，仍需由你在凭据授权页面单独确认授权。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 9.dp)

@@ -7,6 +7,8 @@ import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -49,6 +51,30 @@ class CredentialSecretStore internal constructor(
 ) {
     private fun putFile(target: File, sourceId: String, aadField: String, plaintext: String) {
         if (plaintext.isEmpty()) throw CredentialSecretStoreException(CredentialSecretFailure.InvalidInput)
+        val plaintextBytes = plaintext.toByteArray(StandardCharsets.UTF_8)
+        putFileBytes(target, sourceId, aadField, plaintextBytes)
+    }
+
+    private fun putFileChars(target: File, sourceId: String, aadField: String, plaintextChars: CharArray) {
+        if (plaintextChars.isEmpty()) throw CredentialSecretStoreException(CredentialSecretFailure.InvalidInput)
+        val encodedBuffer = try {
+            StandardCharsets.UTF_8.newEncoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .encode(CharBuffer.wrap(plaintextChars))
+        } catch (e: Exception) {
+            throw CredentialSecretStoreException(CredentialSecretFailure.InvalidInput, e)
+        }
+        val plaintextBytes = ByteArray(encodedBuffer.remaining())
+        encodedBuffer.get(plaintextBytes)
+        if (encodedBuffer.hasArray()) {
+            encodedBuffer.array().fill(0)
+        }
+        putFileBytes(target, sourceId, aadField, plaintextBytes)
+    }
+
+    private fun putFileBytes(target: File, sourceId: String, aadField: String, plaintextBytes: ByteArray) {
+        if (plaintextBytes.isEmpty()) throw CredentialSecretStoreException(CredentialSecretFailure.InvalidInput)
         try {
             var cipher = Cipher.getInstance(Transformation)
             try {
@@ -60,23 +86,20 @@ class CredentialSecretStore internal constructor(
             }
             val iv = cipher.iv ?: throw GeneralSecurityException()
             cipher.updateAAD(aad(sourceId, aadField))
-            val plaintextBytes = plaintext.toByteArray(StandardCharsets.UTF_8)
+            val ciphertext = cipher.doFinal(plaintextBytes)
             try {
-                val ciphertext = cipher.doFinal(plaintextBytes)
-                try {
-                    val encoded = encodeEnvelope(iv, ciphertext)
-                    target.parentFile?.let(::ensureDirectory)
-                    atomicWrite(target, encoded)
-                } finally {
-                    ciphertext.fill(0)
-                }
+                val encoded = encodeEnvelope(iv, ciphertext)
+                target.parentFile?.let(::ensureDirectory)
+                atomicWrite(target, encoded)
             } finally {
-                plaintextBytes.fill(0)
+                ciphertext.fill(0)
             }
         } catch (e: CredentialSecretStoreException) {
             throw e
         } catch (e: Exception) {
             throw CredentialSecretStoreException(CredentialSecretFailure.StorageUnavailable, e)
+        } finally {
+            plaintextBytes.fill(0)
         }
     }
 
@@ -99,6 +122,13 @@ class CredentialSecretStore internal constructor(
         require(existing.none { it.field.id == field.id && it.field != field }) { "字段类型不可修改" }
         require(existing.size < 64 || existing.any { it.field == field }) { "动态字段数量超过上限" }
         putFile(namedFile(sourceId, field), sourceId, namedAad(field), plaintext)
+    }
+
+    internal fun putNamed(sourceId: String, field: NamedSecretField, plaintextChars: CharArray) {
+        val existing = namedFields(sourceId)
+        require(existing.none { it.field.id == field.id && it.field != field }) { "字段类型不可修改" }
+        require(existing.size < 64 || existing.any { it.field == field }) { "动态字段数量超过上限" }
+        putFileChars(namedFile(sourceId, field), sourceId, namedAad(field), plaintextChars)
     }
 
     /** 仅用于识别旧 Host OAuth 遗留的 .oauth 伴生标记，保持旧受限凭据默认拒绝使用并可由用户显式删除。 */

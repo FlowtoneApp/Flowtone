@@ -91,7 +91,7 @@ data class CredentialSourceMatch(
 }
 
 /** 字段名仅标识数据；类型是描述性元数据，不授予认证权限。 */
-internal data class NamedSecretField(val id: String, val type: NamedSecretType) {
+data class NamedSecretField(val id: String, val type: NamedSecretType) {
     init {
         require(IdPattern.matches(id) && id.length <= 64) { "动态字段标识非法" }
     }

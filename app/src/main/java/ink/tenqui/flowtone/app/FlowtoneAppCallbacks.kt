@@ -16,6 +16,7 @@ import ink.tenqui.flowtone.ui.player.lyrics.LyricsBackgroundStyle
 import ink.tenqui.flowtone.ui.screens.ListeningRecordTab
 import ink.tenqui.flowtone.ui.theme.AppThemeMode
 import ink.tenqui.flowtone.data.online.ProviderSearchCategory
+import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodIdentity
 import ink.tenqui.flowtone.data.online.packageformat.ExtensionInstallPreview
 import ink.tenqui.flowtone.data.online.packageformat.InstalledExtension
 import ink.tenqui.flowtone.data.online.permission.NetworkOriginPermission
@@ -51,6 +52,10 @@ internal data class FlowtoneAppCallbacks(
     val onCloseSecondaryPage: () -> Unit,
     val onOpenCredentialSources: () -> Unit,
     val onOpenCredentialPlatformLogin: (String, String) -> Unit,
+    val onOpenCredentialLoginExecution: (ExtensionLoginMethodIdentity, String) -> Unit,
+    val onFinishCredentialLogin: () -> Unit,
+    val onOpenCredentialAccountDetailFromLogin: (String) -> Unit,
+    val onOpenExtensionCredentialGrantsFromLogin: (InstalledExtension) -> Unit,
     val onOpenCredentialAccountDetail: (String) -> Unit,
     val onOpenCredentialSourceEdit: (String?) -> Unit,
     val onCreatedCredentialAccount: (String) -> Unit,
@@ -319,6 +324,22 @@ internal fun flowtoneAppCallbacks(
                 SecondaryDestination.CredentialPlatformLogin(realm, platformName)
             )
         },
+        onOpenCredentialLoginExecution = { methodIdentity, methodTitle ->
+            appState.secondaryNavigation = appState.secondaryNavigation.push(
+                SecondaryDestination.CredentialLoginExecution(methodIdentity, methodTitle)
+            )
+        },
+        onFinishCredentialLogin = {
+            appState.secondaryNavigation = popCompletedCredentialLoginFlow(appState.secondaryNavigation)
+        },
+        onOpenCredentialAccountDetailFromLogin = { sourceId ->
+            appState.secondaryNavigation = popCompletedCredentialLoginFlow(appState.secondaryNavigation)
+                .push(SecondaryDestination.CredentialAccountDetail(sourceId))
+        },
+        onOpenExtensionCredentialGrantsFromLogin = { installed ->
+            appState.secondaryNavigation = popCompletedCredentialLoginFlow(appState.secondaryNavigation)
+                .push(SecondaryDestination.ExtensionCredentialGrants(installed))
+        },
         onOpenCredentialAccountDetail = { sourceId ->
             appState.secondaryNavigation = appState.secondaryNavigation.push(
                 SecondaryDestination.CredentialAccountDetail(sourceId)
@@ -531,4 +552,17 @@ internal fun flowtoneAppCallbacks(
             appState.searchInputFocused = false
         }
     )
+}
+
+internal fun popCompletedCredentialLoginFlow(
+    navigation: SecondaryNavigationState
+): SecondaryNavigationState {
+    var result = navigation
+    if (result.current is SecondaryDestination.CredentialLoginExecution) {
+        result = result.pop()
+    }
+    if (result.current is SecondaryDestination.CredentialPlatformLogin) {
+        result = result.pop()
+    }
+    return result
 }

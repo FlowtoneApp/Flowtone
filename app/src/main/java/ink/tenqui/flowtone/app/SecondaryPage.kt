@@ -11,6 +11,7 @@ internal enum class SecondaryPage(val title: String) {
     ListeningRecords("听歌记录"),
     CredentialSources("凭据与登录"),
     CredentialPlatformLogin("登录方式"),
+    CredentialLoginExecution("登录"),
     CredentialAccountDetail("账户详情"),
     CredentialSourceEdit("高级管理"),
     ExtensionSettings("扩展"),

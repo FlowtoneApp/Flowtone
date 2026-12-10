@@ -50,7 +50,8 @@ internal fun SecondaryNavigationState.retainsSettingsPathSegments(): Boolean =
 
 internal fun navigateFlowtoneAppBack(appState: FlowtoneAppState) {
     if (appState.secondaryPage == SecondaryPage.Settings ||
-        appState.secondaryPage == SecondaryPage.ExtensionConfiguration
+        appState.secondaryPage == SecondaryPage.ExtensionConfiguration ||
+        appState.secondaryPage == SecondaryPage.CredentialLoginExecution
     ) {
         val nestedBackAction = appState.settingsBackAction
         if (nestedBackAction != null) {

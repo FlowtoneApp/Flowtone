@@ -107,6 +107,53 @@ class CredentialSourceRepository(
         if (id == null) saveLocked(null, input)
         else CredentialGrantLifecycleLocks.withSource(id) { saveLocked(id, input) }
 
+    /**
+     * 两阶段新账户创建与失败补偿：
+     * 1. 先在未公开于 sources.json 的预分配 sourceId 下加密写入并回读核验全部具名敏感字段（中间态对 UI 与授权层完全不可见）；
+     * 2. 全部字段就绪后再通过单次原子写发布 CredentialSource 元数据；
+     * 3. 任一步骤失败均立即清理预分配 sourceId 下的密文与元数据，绝不留下可被授权的半成品账户。
+     */
+    internal fun createAccountWithNamedSecrets(
+        extensionId: String,
+        input: CredentialSourceInput,
+        secrets: Map<NamedSecretField, CharArray>,
+        verifyBeforeCommit: () -> Unit = {}
+    ): CredentialSource {
+        val normalized = input.normalized()
+        CredentialSourceValidator.requireValid(normalized)
+        require(secrets.isNotEmpty()) { "登录结果缺少具名凭据字段" }
+        require(secrets.keys.map { it.id }.distinct().size == secrets.size) { "登录输出字段重复" }
+
+        val reservedId = sourceStore.allocateUniqueId()
+        CredentialSourceValidator.requireValid(
+            CredentialSource(id = reservedId, label = normalized.label, realm = normalized.realm)
+        )
+        return CredentialGrantLifecycleLocks.withGrantBinding(extensionId, reservedId) {
+            verifyBeforeCommit()
+            require(sourceStore.get(reservedId) == null && secretStore.namedFields(reservedId).isEmpty()) {
+                "预分配账户标识冲突"
+            }
+            try {
+                secrets.forEach { (field, chars) ->
+                    secretStore.putNamed(reservedId, field, chars)
+                    check(secretStore.namedState(reservedId, field) == CredentialSecretState.Configured) {
+                        "字段保存后不可用"
+                    }
+                }
+                sourceStore.createWithId(reservedId, normalized)
+            } catch (error: Throwable) {
+                val cleanupFailure = runCatching {
+                    sourceStore.delete(reservedId)
+                    secretStore.deleteAll(reservedId)
+                }.exceptionOrNull()
+                if (cleanupFailure != null) {
+                    error.addSuppressed(cleanupFailure)
+                }
+                throw error
+            }
+        }
+    }
+
     private fun saveLocked(id: String?, input: CredentialSourceInput): CredentialSource {
         CredentialSourceValidator.requireValid(input)
         return if (id == null) {

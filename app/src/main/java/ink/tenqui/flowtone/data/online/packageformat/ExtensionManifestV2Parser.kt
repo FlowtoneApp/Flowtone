@@ -16,8 +16,14 @@ import ink.tenqui.flowtone.data.online.credential.CredentialAtLeastOneGroup
 import ink.tenqui.flowtone.data.online.credential.CredentialRealm
 import ink.tenqui.flowtone.data.online.credential.CredentialRequestDefinition
 import ink.tenqui.flowtone.data.online.credential.CredentialRequestValidator
+import ink.tenqui.flowtone.data.online.credential.ExtensionLoginExecutionSpec
 import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodDeclaration
 import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodValidator
+import ink.tenqui.flowtone.data.online.credential.LoginMethodOutputField
+import ink.tenqui.flowtone.data.online.credential.ManualCookieFieldMapping
+import ink.tenqui.flowtone.data.online.credential.ManualLoginInputDefinition
+import ink.tenqui.flowtone.data.online.credential.ManualLoginInputMapping
+import ink.tenqui.flowtone.data.online.credential.NamedSecretField
 import ink.tenqui.flowtone.data.online.credential.NamedSecretType
 import ink.tenqui.flowtone.data.online.credential.NamedCredentialRequestField
 import ink.tenqui.flowtone.data.online.credential.NamedCredentialRequestContract
@@ -263,7 +269,15 @@ internal object ExtensionManifestV2Parser {
         }
     }
 
-    private val LoginMethodAllowedKeys = setOf("id", "realm", "platformName", "label")
+    private val LoginMethodRequiredKeys = setOf("id", "realm", "platformName", "label")
+    private val LoginMethodAllowedKeys = LoginMethodRequiredKeys + setOf("description", "outputs", "execution")
+    private val LoginOutputAllowedKeys = setOf("id", "type", "required")
+    private val ManualExecutionAllowedKeys = setOf("kind", "inputs")
+    private val ManualInputRequiredKeys = setOf("id", "label", "mapping")
+    private val ManualInputAllowedKeys = ManualInputRequiredKeys + setOf("description", "placeholder", "secret")
+    private val DirectMappingAllowedKeys = setOf("kind", "outputFieldId")
+    private val CookieHeaderMappingAllowedKeys = setOf("kind", "cookieMappings")
+    private val CookieMappingItemAllowedKeys = setOf("cookieName", "outputFieldId")
 
     private fun parseLoginMethods(json: JSONObject): List<ExtensionLoginMethodDeclaration> {
         if (!json.has("loginMethods")) return emptyList()
@@ -273,19 +287,160 @@ internal object ExtensionManifestV2Parser {
             val entry = raw.opt(index) as? JSONObject
                 ?: throw IllegalArgumentException("loginMethods[$index] 必须是对象")
             val keys = entry.keys().asSequence().toSet()
-            require(keys == LoginMethodAllowedKeys) {
-                "loginMethods[$index] 字段集合非法，仅允许 id、realm、platformName、label"
+            require(LoginMethodRequiredKeys.all { it in keys } && keys.all { it in LoginMethodAllowedKeys }) {
+                "loginMethods[$index] 字段集合非法"
             }
-            LoginMethodAllowedKeys.forEach { key ->
+            LoginMethodRequiredKeys.forEach { key ->
                 require(entry.opt(key) is String) { "loginMethods[$index].$key 必须是字符串" }
             }
+            val description = entry.optionalStrictString("description", "loginMethods[$index].description")?.trim()
+            val outputs = parseLoginMethodOutputs(entry, index)
+            val execution = parseLoginMethodExecution(entry, index)
             ExtensionLoginMethodDeclaration(
                 id = entry.getString("id"),
                 realm = CredentialRealm.normalize(entry.getString("realm")),
                 platformName = entry.getString("platformName").trim(),
-                label = entry.getString("label").trim()
+                label = entry.getString("label").trim(),
+                description = description,
+                outputs = outputs,
+                execution = execution
             )
         }
+    }
+
+    private fun parseLoginMethodOutputs(entry: JSONObject, methodIndex: Int): List<LoginMethodOutputField> {
+        if (!entry.has("outputs")) return emptyList()
+        val rawOutputs = entry.opt("outputs") as? org.json.JSONArray
+            ?: throw IllegalArgumentException("loginMethods[$methodIndex].outputs 必须是数组")
+        return List(rawOutputs.length()) { outputIndex ->
+            val item = rawOutputs.opt(outputIndex) as? JSONObject
+                ?: throw IllegalArgumentException("loginMethods[$methodIndex].outputs[$outputIndex] 必须是对象")
+            val keys = item.keys().asSequence().toSet()
+            require(keys == LoginOutputAllowedKeys) {
+                "loginMethods[$methodIndex].outputs[$outputIndex] 字段集合非法"
+            }
+            require(item.opt("id") is String && item.opt("type") is String && item.opt("required") is Boolean) {
+                "loginMethods[$methodIndex].outputs[$outputIndex] 字段类型非法"
+            }
+            val secretType = parseNamedSecretType(item.getString("type"))
+            val field = NamedSecretField(
+                id = item.getString("id"),
+                type = secretType
+            )
+            LoginMethodOutputField(
+                field = field,
+                required = item.getBoolean("required")
+            )
+        }
+    }
+
+    private fun parseLoginMethodExecution(entry: JSONObject, methodIndex: Int): ExtensionLoginExecutionSpec? {
+        if (!entry.has("execution")) return null
+        val executionJson = entry.opt("execution") as? JSONObject
+            ?: throw IllegalArgumentException("loginMethods[$methodIndex].execution 必须是对象")
+        val kind = executionJson.opt("kind") as? String
+            ?: throw IllegalArgumentException("loginMethods[$methodIndex].execution.kind 必须是字符串")
+        return when (kind) {
+            ExtensionLoginExecutionSpec.Manual.Kind -> parseManualLoginExecution(executionJson, methodIndex)
+            else -> throw IllegalArgumentException("不支持的登录执行类型：$kind")
+        }
+    }
+
+    private fun parseManualLoginExecution(
+        executionJson: JSONObject,
+        methodIndex: Int
+    ): ExtensionLoginExecutionSpec.Manual {
+        val path = "loginMethods[$methodIndex].execution"
+        val keys = executionJson.keys().asSequence().toSet()
+        require(keys == ManualExecutionAllowedKeys) { "$path 字段集合非法" }
+        val inputsArray = executionJson.opt("inputs") as? org.json.JSONArray
+            ?: throw IllegalArgumentException("$path.inputs 必须是数组")
+        val inputs = List(inputsArray.length()) { inputIndex ->
+            val inputPath = "$path.inputs[$inputIndex]"
+            val item = inputsArray.opt(inputIndex) as? JSONObject
+                ?: throw IllegalArgumentException("$inputPath 必须是对象")
+            val itemKeys = item.keys().asSequence().toSet()
+            require(ManualInputRequiredKeys.all { it in itemKeys } && itemKeys.all { it in ManualInputAllowedKeys }) {
+                "$inputPath 字段集合非法"
+            }
+            require(item.opt("id") is String && item.opt("label") is String) {
+                "$inputPath.id 与 label 必须是字符串"
+            }
+            val secret = if (item.has("secret")) {
+                require(item.opt("secret") is Boolean) { "$inputPath.secret 必须是布尔值" }
+                item.getBoolean("secret")
+            } else {
+                true
+            }
+            val description = item.optionalStrictString("description", "$inputPath.description")?.trim()
+            val placeholder = item.optionalStrictString("placeholder", "$inputPath.placeholder")?.trim()
+            val mappingJson = item.opt("mapping") as? JSONObject
+                ?: throw IllegalArgumentException("$inputPath.mapping 必须是对象")
+            val mapping = parseManualInputMapping(mappingJson, "$inputPath.mapping")
+            ManualLoginInputDefinition(
+                id = item.getString("id"),
+                label = item.getString("label").trim(),
+                description = description,
+                placeholder = placeholder,
+                secret = secret,
+                mapping = mapping
+            )
+        }
+        return ExtensionLoginExecutionSpec.Manual(inputs = inputs)
+    }
+
+    private fun parseManualInputMapping(
+        mappingJson: JSONObject,
+        path: String
+    ): ManualLoginInputMapping {
+        val kind = mappingJson.opt("kind") as? String
+            ?: throw IllegalArgumentException("$path.kind 必须是字符串")
+        val keys = mappingJson.keys().asSequence().toSet()
+        return when (kind) {
+            "direct" -> {
+                require(keys == DirectMappingAllowedKeys && mappingJson.opt("outputFieldId") is String) {
+                    "$path direct 映射字段非法"
+                }
+                ManualLoginInputMapping.Direct(outputFieldId = mappingJson.getString("outputFieldId"))
+            }
+            "cookie_header" -> {
+                require(keys == CookieHeaderMappingAllowedKeys) {
+                    "$path cookie_header 映射字段非法"
+                }
+                val rawMappings = mappingJson.opt("cookieMappings") as? org.json.JSONArray
+                    ?: throw IllegalArgumentException("$path.cookieMappings 必须是数组")
+                val mappings = List(rawMappings.length()) { idx ->
+                    val itemPath = "$path.cookieMappings[$idx]"
+                    val item = rawMappings.opt(idx) as? JSONObject
+                        ?: throw IllegalArgumentException("$itemPath 必须是对象")
+                    require(
+                        item.keys().asSequence().toSet() == CookieMappingItemAllowedKeys &&
+                            item.opt("cookieName") is String &&
+                            item.opt("outputFieldId") is String
+                    ) {
+                        "$itemPath 字段非法"
+                    }
+                    ManualCookieFieldMapping(
+                        cookieName = item.getString("cookieName"),
+                        outputFieldId = item.getString("outputFieldId")
+                    )
+                }
+                ManualLoginInputMapping.CookieHeader(cookieMappings = mappings)
+            }
+            else -> throw IllegalArgumentException("不支持的手动输入映射类型：$kind")
+        }
+    }
+
+    private fun parseNamedSecretType(raw: String): NamedSecretType = when (raw) {
+        "cookie" -> NamedSecretType.Cookie
+        "token" -> NamedSecretType.Token
+        "opaque" -> NamedSecretType.Opaque
+        else -> throw IllegalArgumentException("未知具名字段类型")
+    }
+
+    private fun JSONObject.optionalStrictString(name: String, path: String): String? {
+        if (!has(name)) return null
+        return opt(name) as? String ?: throw IllegalArgumentException("$path 必须是字符串")
     }
 
     private fun parseNetworkPermissions(json: JSONObject): Set<NetworkOriginPermission> {

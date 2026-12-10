@@ -353,6 +353,7 @@ internal fun CredentialPlatformLoginScreen(
     realm: String,
     fallbackPlatformName: String,
     pageScope: PageTransitionScope,
+    onOpenExecutableMethod: (AggregatedLoginMethod) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -395,8 +396,13 @@ internal fun CredentialPlatformLoginScreen(
                         modifier = Modifier.padding(vertical = 8.dp)
                     )
                 } else {
+                    val hasExecutableMethod = currentPlatform.methods.any { it.executionAvailable }
                     Text(
-                        "当前版本仅开放登录能力发现与聚合，暂未开放登录流程执行。",
+                        if (hasExecutableMethod) {
+                            "选择登录方式以录入并保存平台凭据；保存凭据不会自动向任何扩展授予访问权限。"
+                        } else {
+                            "当前平台仅存在未开放执行的登录能力声明，暂不可直接发起登录。"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(bottom = 8.dp)
@@ -406,7 +412,13 @@ internal fun CredentialPlatformLoginScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { selectedMethod = method }
+                                    .clickable {
+                                        if (method.executionAvailable) {
+                                            onOpenExecutableMethod(method)
+                                        } else {
+                                            selectedMethod = method
+                                        }
+                                    }
                                     .padding(vertical = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -418,13 +430,36 @@ internal fun CredentialPlatformLoginScreen(
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    val subtitle = if (method.executionAvailable) {
+                                        method.providerSubtitle
+                                    } else {
+                                        "${method.providerSubtitle} · 暂不可执行"
+                                    }
                                     Text(
-                                        "${method.providerSubtitle} · 暂不可执行",
+                                        subtitle,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.padding(top = 3.dp)
+                                    )
+                                    method.description?.let { desc ->
+                                        Text(
+                                            desc,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(top = 2.dp)
+                                        )
+                                    }
+                                }
+                                if (method.executionAvailable) {
+                                    Spacer(Modifier.width(8.dp))
+                                    Icon(
+                                        Icons.Rounded.ChevronRight,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                             }

@@ -38,6 +38,7 @@ import ink.tenqui.flowtone.data.online.credential.CredentialResolutionException
 import ink.tenqui.flowtone.data.online.credential.CredentialResolutionError
 import ink.tenqui.flowtone.data.online.credential.CredentialGrantLifecycleLocks
 import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodCatalog
+import ink.tenqui.flowtone.data.online.login.LoginExecutionCoordinator
 import ink.tenqui.flowtone.data.online.runtime.JavaScriptArtistAvatarExtension
 import ink.tenqui.flowtone.data.online.runtime.JavaScriptArtistMetadataExtension
 import ink.tenqui.flowtone.data.online.runtime.JavaScriptExtensionRuntime
@@ -154,9 +155,15 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
     private val privateCache = ExtensionPrivateCache(appContext.filesDir.resolve("extension-data"))
     private val configStore = ExtensionConfigStore.from(appContext)
     private val credentialGrantStore = CredentialGrantStore.from(appContext)
+    private val credentialSourceRepository = CredentialSourceRepository.from(appContext)
     private val credentialRequestResolver = CredentialRequestResolver(
-        credentialGrantStore, CredentialSourceRepository.from(appContext)
+        credentialGrantStore, credentialSourceRepository
     ) { id -> installer.scan().firstOrNull { it.manifest.id == id } }
+    internal val loginExecutionCoordinator = LoginExecutionCoordinator(
+        sourceRepository = credentialSourceRepository,
+        installedExtensions = ::installedExtensions,
+        onAccountContextChanged = ::invalidateCredentialContext
+    )
     private val mutex = Mutex()
     private val accountContextGeneration = AtomicLong()
     private val runtimeLifecycle = ExtensionRuntimeLifecycle { requestGeneration, currentGeneration ->
@@ -342,6 +349,7 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
                 }
             }
             if (!removed) return@withContext false
+            loginExecutionCoordinator.onExtensionRemoved(extensionId)
             check(
                 reloadRuntimeLocked(
                     reason = ExtensionRuntimeReloadReason.Delete,
@@ -944,6 +952,7 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
             }
             cachedInstalledSnapshot = snapshot
             cachedLoginPlatforms = ExtensionLoginMethodCatalog.aggregatePlatforms(snapshot)
+            loginExecutionCoordinator.onInstalledExtensionsChanged(snapshot)
             runtimeLifecycle.completeReload(generation)
             _runtimeState.value = buildCompletedExtensionRuntimeState(
                 generation = generation,
@@ -960,6 +969,7 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
         } catch (error: Throwable) {
             cachedInstalledSnapshot = null
             cachedLoginPlatforms = null
+            runCatching { loginExecutionCoordinator.onInstalledExtensionsChanged(installedExtensions()) }
             disposeRuntime(clearExtensionDataFor = emptySet(), clearPlaybackResources = false)
             sandboxHost.close()
             runtimeLifecycle.completeReload(generation)
@@ -1151,6 +1161,7 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
     }
 
     override fun close() {
+        loginExecutionCoordinator.close()
         runtimeLifecycle.close()
         disposeRuntime(clearExtensionDataFor = emptySet(), clearPlaybackResources = true)
         privateCache.flushDirty()

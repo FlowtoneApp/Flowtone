@@ -24,6 +24,25 @@ class CredentialSourceStore(
         CredentialSourceValidator.requireValid(normalized)
         val existing = readSources()
         val id = generateUniqueId(existing.mapTo(hashSetOf()) { it.id })
+        return createInternal(id = id, normalized = normalized, existing = existing)
+    }
+
+    internal fun allocateUniqueId(): String =
+        generateUniqueId(readSources().mapTo(hashSetOf()) { it.id })
+
+    internal fun createWithId(id: String, input: CredentialSourceInput): CredentialSource {
+        val normalized = input.normalized()
+        CredentialSourceValidator.requireValid(normalized)
+        val existing = readSources()
+        require(existing.none { it.id == id }) { "凭据 ID 已存在" }
+        return createInternal(id = id, normalized = normalized, existing = existing)
+    }
+
+    private fun createInternal(
+        id: String,
+        normalized: CredentialSourceInput,
+        existing: List<CredentialSource>
+    ): CredentialSource {
         val source = CredentialSource(
             id = id,
             label = normalized.label,

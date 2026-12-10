@@ -3,12 +3,66 @@ package ink.tenqui.flowtone.data.online.credential
 import ink.tenqui.flowtone.data.online.packageformat.InstalledExtension
 import java.util.Locale
 
+data class LoginMethodOutputField(
+    val field: NamedSecretField,
+    val required: Boolean
+) {
+    val id: String get() = this.field.id
+    val type: NamedSecretType get() = this.field.type
+}
+
+data class ManualCookieFieldMapping(
+    val cookieName: String,
+    val outputFieldId: String
+)
+
+sealed interface ManualLoginInputMapping {
+    data class Direct(
+        val outputFieldId: String
+    ) : ManualLoginInputMapping
+
+    data class CookieHeader(
+        val cookieMappings: List<ManualCookieFieldMapping>
+    ) : ManualLoginInputMapping
+}
+
+data class ManualLoginInputDefinition(
+    val id: String,
+    val label: String,
+    val description: String? = null,
+    val placeholder: String? = null,
+    val secret: Boolean = true,
+    val mapping: ManualLoginInputMapping
+)
+
+sealed interface ExtensionLoginExecutionSpec {
+    val kind: String
+
+    data class Manual(
+        val inputs: List<ManualLoginInputDefinition>
+    ) : ExtensionLoginExecutionSpec {
+        override val kind: String get() = Kind
+
+        companion object {
+            const val Kind = "manual"
+        }
+    }
+}
+
 data class ExtensionLoginMethodDeclaration(
     val id: String,
     val realm: String,
     val platformName: String,
-    val label: String
-)
+    val label: String,
+    val description: String? = null,
+    val outputs: List<LoginMethodOutputField> = emptyList(),
+    val execution: ExtensionLoginExecutionSpec? = null
+) {
+    val isExecutableInCurrentHost: Boolean
+        get() = execution is ExtensionLoginExecutionSpec.Manual &&
+            outputs.isNotEmpty() &&
+            ExtensionLoginMethodValidator.validate(listOf(this)).isEmpty()
+}
 
 data class ExtensionLoginMethodIdentity(
     val extensionId: String,
@@ -17,9 +71,15 @@ data class ExtensionLoginMethodIdentity(
 
 object ExtensionLoginMethodLimits {
     const val MaxMethods = 16
+    const val MaxOutputs = 16
+    const val MaxManualInputs = 16
+    const val MaxCookieMappings = 16
     const val MaxIdLength = 64
     const val MaxPlatformNameLength = 60
     const val MaxLabelLength = 80
+    const val MaxDescriptionLength = 300
+    const val MaxPlaceholderLength = 120
+    const val MaxCookieNameLength = 128
 }
 
 data class ExtensionLoginMethodViolation(
@@ -29,6 +89,7 @@ data class ExtensionLoginMethodViolation(
 
 object ExtensionLoginMethodValidator {
     private val SafeId = Regex("[a-zA-Z][a-zA-Z0-9._-]{0,63}")
+    internal val RfcCookieName = Regex("[!#\\$%&'*+.^_`|~0-9A-Za-z-]{1,128}")
 
     fun validate(methods: List<ExtensionLoginMethodDeclaration>): List<ExtensionLoginMethodViolation> = buildList {
         if (methods.size > ExtensionLoginMethodLimits.MaxMethods) {
@@ -64,6 +125,159 @@ object ExtensionLoginMethodValidator {
             ) {
                 add(ExtensionLoginMethodViolation("$path.label", "label 为空、超长或包含非法字符"))
             }
+            validateOptionalDescription(method.description, "$path.description")
+            validateExecutionAndOutputs(method, path)
+        }
+    }
+
+    private fun MutableList<ExtensionLoginMethodViolation>.validateOptionalDescription(
+        description: String?,
+        path: String
+    ) {
+        if (description == null) return
+        val trimmed = description.trim()
+        if (trimmed.isEmpty() ||
+            trimmed != description ||
+            description.length > ExtensionLoginMethodLimits.MaxDescriptionLength ||
+            description.any { it.isISOControl() && it != '\n' }
+        ) {
+            add(ExtensionLoginMethodViolation(path, "description 为空、超长或包含非法控制字符"))
+        }
+    }
+
+    private fun MutableList<ExtensionLoginMethodViolation>.validateOptionalPlaceholder(
+        placeholder: String?,
+        path: String
+    ) {
+        if (placeholder == null) return
+        val trimmed = placeholder.trim()
+        if (trimmed.isEmpty() ||
+            trimmed != placeholder ||
+            placeholder.length > ExtensionLoginMethodLimits.MaxPlaceholderLength ||
+            placeholder.any(Char::isISOControl)
+        ) {
+            add(ExtensionLoginMethodViolation(path, "placeholder 为空、超长或包含非法控制字符"))
+        }
+    }
+
+    private fun MutableList<ExtensionLoginMethodViolation>.validateExecutionAndOutputs(
+        method: ExtensionLoginMethodDeclaration,
+        path: String
+    ) {
+        val execution = method.execution
+        val outputs = method.outputs
+        if (execution == null) {
+            if (outputs.isNotEmpty()) {
+                add(ExtensionLoginMethodViolation("$path.outputs", "未声明 execution 时不能单独声明 outputs"))
+            }
+            return
+        }
+        if (outputs.isEmpty()) {
+            add(ExtensionLoginMethodViolation("$path.outputs", "可执行登录方法必须声明至少一个输出字段"))
+            return
+        }
+        if (outputs.size > ExtensionLoginMethodLimits.MaxOutputs) {
+            add(ExtensionLoginMethodViolation("$path.outputs", "输出字段数量超过上限"))
+        }
+        val outputsById = LinkedHashMap<String, LoginMethodOutputField>()
+        outputs.forEachIndexed { outputIndex, output ->
+            val outputPath = "$path.outputs[$outputIndex]"
+            if (!outputsById.containsKey(output.id)) {
+                outputsById[output.id] = output
+            } else {
+                add(ExtensionLoginMethodViolation("$outputPath.id", "输出字段 ID 重复"))
+            }
+        }
+        if (outputs.none { it.required }) {
+            add(ExtensionLoginMethodViolation("$path.outputs", "可执行登录方法至少需要一个必填输出字段"))
+        }
+
+        when (execution) {
+            is ExtensionLoginExecutionSpec.Manual -> validateManualExecution(
+                execution = execution,
+                outputsById = outputsById,
+                path = "$path.execution"
+            )
+        }
+    }
+
+    private fun MutableList<ExtensionLoginMethodViolation>.validateManualExecution(
+        execution: ExtensionLoginExecutionSpec.Manual,
+        outputsById: Map<String, LoginMethodOutputField>,
+        path: String
+    ) {
+        if (execution.inputs.isEmpty() || execution.inputs.size > ExtensionLoginMethodLimits.MaxManualInputs) {
+            add(ExtensionLoginMethodViolation("$path.inputs", "手动登录输入项数量必须在 1..${ExtensionLoginMethodLimits.MaxManualInputs} 之间"))
+            return
+        }
+        val inputIds = mutableSetOf<String>()
+        val mappedOutputIds = mutableSetOf<String>()
+        execution.inputs.forEachIndexed { inputIndex, input ->
+            val inputPath = "$path.inputs[$inputIndex]"
+            if (input.id.length > ExtensionLoginMethodLimits.MaxIdLength ||
+                !SafeId.matches(input.id) ||
+                input.id.any(Char::isISOControl)
+            ) {
+                add(ExtensionLoginMethodViolation("$inputPath.id", "输入字段 ID 非法"))
+            } else if (!inputIds.add(input.id)) {
+                add(ExtensionLoginMethodViolation("$inputPath.id", "输入字段 ID 重复"))
+            }
+            val trimmedLabel = input.label.trim()
+            if (trimmedLabel.isEmpty() ||
+                trimmedLabel != input.label ||
+                input.label.length > ExtensionLoginMethodLimits.MaxLabelLength ||
+                input.label.any(Char::isISOControl)
+            ) {
+                add(ExtensionLoginMethodViolation("$inputPath.label", "输入字段标题为空、超长或包含非法字符"))
+            }
+            validateOptionalDescription(input.description, "$inputPath.description")
+            validateOptionalPlaceholder(input.placeholder, "$inputPath.placeholder")
+
+            when (val mapping = input.mapping) {
+                is ManualLoginInputMapping.Direct -> {
+                    val target = outputsById[mapping.outputFieldId]
+                    if (target == null) {
+                        add(ExtensionLoginMethodViolation("$inputPath.mapping.outputFieldId", "引用了未声明的输出字段"))
+                    } else if (!mappedOutputIds.add(target.id)) {
+                        add(ExtensionLoginMethodViolation("$inputPath.mapping.outputFieldId", "多个输入重复映射到同一输出字段"))
+                    }
+                }
+                is ManualLoginInputMapping.CookieHeader -> {
+                    if (mapping.cookieMappings.isEmpty() ||
+                        mapping.cookieMappings.size > ExtensionLoginMethodLimits.MaxCookieMappings
+                    ) {
+                        add(ExtensionLoginMethodViolation("$inputPath.mapping.cookieMappings", "Cookie 映射数量非法"))
+                    }
+                    val cookieNames = mutableSetOf<String>()
+                    mapping.cookieMappings.forEachIndexed { cookieIndex, cookieMapping ->
+                        val cookiePath = "$inputPath.mapping.cookieMappings[$cookieIndex]"
+                        if (cookieMapping.cookieName.length > ExtensionLoginMethodLimits.MaxCookieNameLength ||
+                            !RfcCookieName.matches(cookieMapping.cookieName)
+                        ) {
+                            add(ExtensionLoginMethodViolation("$cookiePath.cookieName", "Cookie 名称非法"))
+                        } else if (!cookieNames.add(cookieMapping.cookieName)) {
+                            add(ExtensionLoginMethodViolation("$cookiePath.cookieName", "Cookie 名称重复"))
+                        }
+                        val target = outputsById[cookieMapping.outputFieldId]
+                        if (target == null) {
+                            add(ExtensionLoginMethodViolation("$cookiePath.outputFieldId", "引用了未声明的输出字段"))
+                        } else {
+                            if (target.type != NamedSecretType.Cookie) {
+                                add(ExtensionLoginMethodViolation("$cookiePath.outputFieldId", "整段 Cookie 提取只能映射到 cookie 类型输出字段"))
+                            }
+                            if (!mappedOutputIds.add(target.id)) {
+                                add(ExtensionLoginMethodViolation("$cookiePath.outputFieldId", "多个映射重复指向同一输出字段"))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        outputsById.values.forEach { output ->
+            if (output.required && output.id !in mappedOutputIds) {
+                add(ExtensionLoginMethodViolation("$path.inputs", "必填输出字段 ${output.id} 缺少对应的输入映射"))
+            }
         }
     }
 
@@ -77,16 +291,16 @@ object ExtensionLoginMethodValidator {
 
 data class AggregatedLoginMethod(
     val identity: ExtensionLoginMethodIdentity,
-    /** 运行时绑定实例标识；仅供后续执行校验使用，不向普通用户界面展示。 */
+    /** 运行时绑定实例标识；仅供执行与授权校验使用，不向普通用户界面展示。 */
     internal val installationInstanceId: String?,
     val realm: String,
     val platformName: String,
     val label: String,
     val displayTitle: String,
+    val description: String? = null,
     val extensionName: String,
     val extensionAuthor: String,
     val providerSubtitle: String,
-    /** 当前版本仅开放登录能力发现与入口聚合，执行能力固定为 false。 */
     val executionAvailable: Boolean = false
 )
 
@@ -122,7 +336,8 @@ object ExtensionLoginMethodCatalog {
                     declaration = declaration.copy(
                         realm = CredentialRealm.normalize(declaration.realm),
                         platformName = declaration.platformName.trim(),
-                        label = declaration.label.trim()
+                        label = declaration.label.trim(),
+                        description = declaration.description?.trim()
                     )
                 )
             }
@@ -173,10 +388,12 @@ object ExtensionLoginMethodCatalog {
                         platformName = resolvedPlatformName,
                         label = label,
                         displayTitle = displayTitle,
+                        description = entry.declaration.description,
                         extensionName = entry.extensionName,
                         extensionAuthor = entry.extensionAuthor,
                         providerSubtitle = "由 ${entry.extensionAuthor} 提供",
-                        executionAvailable = false
+                        executionAvailable = !entry.installationInstanceId.isNullOrBlank() &&
+                            entry.declaration.isExecutableInCurrentHost
                     )
                 }
                 AggregatedLoginPlatform(

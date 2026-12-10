@@ -69,9 +69,11 @@ import ink.tenqui.flowtone.ui.screens.ExtensionConfigurationScreen
 import ink.tenqui.flowtone.ui.screens.ExtensionCredentialGrantsScreen
 import ink.tenqui.flowtone.ui.screens.ExtensionCredentialSourcePickerScreen
 import ink.tenqui.flowtone.ui.screens.CredentialAccountDetailScreen
+import ink.tenqui.flowtone.ui.screens.CredentialManualLoginScreen
 import ink.tenqui.flowtone.ui.screens.CredentialPlatformLoginScreen
 import ink.tenqui.flowtone.ui.screens.CredentialSourcesScreen
 import ink.tenqui.flowtone.ui.screens.CredentialSourceEditScreen
+import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodIdentity
 import ink.tenqui.flowtone.data.online.packageformat.ExtensionInstallPreview
 import ink.tenqui.flowtone.data.online.packageformat.InstalledExtension
 import ink.tenqui.flowtone.data.online.permission.NetworkOriginPermission
@@ -210,6 +212,10 @@ internal fun SecondaryPageHost(
     onCloseSecondaryPage: () -> Unit,
     onOpenCredentialSources: () -> Unit,
     onOpenCredentialPlatformLogin: (String, String) -> Unit,
+    onOpenCredentialLoginExecution: (ExtensionLoginMethodIdentity, String) -> Unit,
+    onFinishCredentialLogin: () -> Unit,
+    onOpenCredentialAccountDetailFromLogin: (String) -> Unit,
+    onOpenExtensionCredentialGrantsFromLogin: (InstalledExtension) -> Unit,
     onOpenCredentialAccountDetail: (String) -> Unit,
     onOpenCredentialSourceEdit: (String?) -> Unit,
     onCreatedCredentialAccount: (String) -> Unit,
@@ -237,6 +243,7 @@ internal fun SecondaryPageHost(
     var songSelectionActive by remember { mutableStateOf(false) }
     var extensionSettingsRequestBack by remember(destination) { mutableStateOf<(() -> Unit)?>(null) }
     var credentialSourceEditRequestBack by remember(destination) { mutableStateOf<(() -> Unit)?>(null) }
+    var credentialLoginExecutionRequestBack by remember(destination) { mutableStateOf<(() -> Unit)?>(null) }
     val activeBatchActions = playlistBatchActions.copy(
         onSelectionModeChange = { active ->
             songSelectionActive = active
@@ -336,9 +343,33 @@ internal fun SecondaryPageHost(
                     realm = login.realm,
                     fallbackPlatformName = login.fallbackPlatformName,
                     pageScope = pageScope,
+                    onOpenExecutableMethod = { method ->
+                        onOpenCredentialLoginExecution(method.identity, method.displayTitle)
+                    },
                     modifier = Modifier.fillMaxSize().rightSwipeBackGesture(onCloseSecondaryPage)
                 )
             }
+
+            SecondaryPage.CredentialLoginExecution ->
+                (destination as? SecondaryDestination.CredentialLoginExecution)?.let { execution ->
+                    CredentialManualLoginScreen(
+                        methodIdentity = execution.methodIdentity,
+                        fallbackMethodTitle = execution.fallbackMethodTitle,
+                        pageScope = pageScope,
+                        onBack = onCloseSecondaryPage,
+                        onFinish = onFinishCredentialLogin,
+                        onOpenAccountDetail = onOpenCredentialAccountDetailFromLogin,
+                        onOpenExtensionCredentialGrants = onOpenExtensionCredentialGrantsFromLogin,
+                        onBackActionChange = { requestBack ->
+                            credentialLoginExecutionRequestBack = requestBack
+                            onSettingsBackActionChange(requestBack)
+                        },
+                        onDiscardChangesConfirmationChange = onExtensionDiscardChangesConfirmationChange,
+                        modifier = Modifier.fillMaxSize().rightSwipeBackGesture {
+                            credentialLoginExecutionRequestBack?.invoke() ?: onCloseSecondaryPage()
+                        }
+                    )
+                }
 
             SecondaryPage.CredentialAccountDetail -> (destination as? SecondaryDestination.CredentialAccountDetail)?.let { detail ->
                 CredentialAccountDetailScreen(

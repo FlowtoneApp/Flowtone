@@ -7,6 +7,7 @@ import ink.tenqui.flowtone.data.online.ProviderAlbum
 import ink.tenqui.flowtone.data.online.ProviderLikedSongs
 import ink.tenqui.flowtone.data.online.ProviderArtist
 import ink.tenqui.flowtone.data.online.ProviderPlaylistSearchItem
+import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodIdentity
 import ink.tenqui.flowtone.data.online.packageformat.InstalledExtension
 import ink.tenqui.flowtone.data.online.permission.NetworkOriginPermission
 import ink.tenqui.flowtone.data.online.ArtistSongOrderInfo
@@ -188,6 +189,21 @@ internal sealed interface SecondaryDestination {
         override fun hashCode(): Int = realm.hashCode()
 
         override fun toString(): String = "CredentialPlatformLogin(realm=$realm)"
+    }
+
+    class CredentialLoginExecution(
+        val methodIdentity: ExtensionLoginMethodIdentity,
+        val fallbackMethodTitle: String
+    ) : SecondaryDestination {
+        override val page: SecondaryPage = SecondaryPage.CredentialLoginExecution
+
+        override fun equals(other: Any?): Boolean =
+            other is CredentialLoginExecution && methodIdentity == other.methodIdentity
+
+        override fun hashCode(): Int = methodIdentity.hashCode()
+
+        override fun toString(): String =
+            "CredentialLoginExecution(extensionId=${methodIdentity.extensionId}, methodId=${methodIdentity.loginMethodId})"
     }
 
     data class CredentialAccountDetail(
@@ -548,6 +564,7 @@ internal fun secondaryDestinationBreadcrumbs(
         SecondaryDestination.ExtensionInstall -> emptyList()
         SecondaryDestination.CredentialSources -> listOf(SecondaryPage.CredentialSources.title)
         is SecondaryDestination.CredentialPlatformLogin -> listOf(current.fallbackPlatformName)
+        is SecondaryDestination.CredentialLoginExecution -> listOf(current.fallbackMethodTitle)
         is SecondaryDestination.CredentialAccountDetail -> listOf(SecondaryPage.CredentialAccountDetail.title)
         is SecondaryDestination.CredentialSourceEdit -> listOf(SecondaryPage.CredentialSourceEdit.title)
         is SecondaryDestination.ExtensionSettings -> listOf(current.installed.manifest.name)
@@ -579,6 +596,7 @@ internal fun secondaryStackBreadcrumbs(
             }
             is SecondaryDestination.CredentialSources -> listOf(destination.page.title)
             is SecondaryDestination.CredentialPlatformLogin -> listOf(destination.fallbackPlatformName)
+            is SecondaryDestination.CredentialLoginExecution -> listOf(destination.fallbackMethodTitle)
             is SecondaryDestination.CredentialAccountDetail -> listOf(destination.page.title)
             is SecondaryDestination.CredentialSourceEdit -> listOf(destination.page.title)
             is SecondaryDestination.ExtensionSettings -> listOf(destination.installed.manifest.name)
@@ -609,6 +627,7 @@ internal fun List<SecondaryStackEntry>.usesOnlineSettingsBreadcrumbs(): Boolean 
     return when (current) {
         SecondaryDestination.CredentialSources -> hasSettingsEntry || hasExtensionSettings
         is SecondaryDestination.CredentialPlatformLogin,
+        is SecondaryDestination.CredentialLoginExecution,
         is SecondaryDestination.CredentialAccountDetail,
         is SecondaryDestination.CredentialSourceEdit ->
             (hasSettingsEntry || hasExtensionSettings) && hasCredentialSources
