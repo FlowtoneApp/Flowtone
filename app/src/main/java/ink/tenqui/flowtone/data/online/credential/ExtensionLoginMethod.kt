@@ -1,6 +1,11 @@
 package ink.tenqui.flowtone.data.online.credential
 
+import ink.tenqui.flowtone.data.online.network.ExtensionHttpMethod
 import ink.tenqui.flowtone.data.online.packageformat.InstalledExtension
+import ink.tenqui.flowtone.data.online.permission.ExtensionNetworkAccessPolicy
+import ink.tenqui.flowtone.data.online.permission.NetworkOriginPermission
+import java.net.InetAddress
+import java.net.URI
 import java.util.Locale
 
 data class LoginMethodOutputField(
@@ -56,12 +61,18 @@ data class ExtensionLoginMethodDeclaration(
     val label: String,
     val description: String? = null,
     val outputs: List<LoginMethodOutputField> = emptyList(),
+    val identityVerification: LoginIdentityVerificationSpec? = null,
     val execution: ExtensionLoginExecutionSpec? = null
 ) {
     val isExecutableInCurrentHost: Boolean
         get() = execution is ExtensionLoginExecutionSpec.Manual &&
             outputs.isNotEmpty() &&
             ExtensionLoginMethodValidator.validate(listOf(this)).isEmpty()
+
+    fun isExecutableInCurrentHost(networkPermissions: Set<NetworkOriginPermission>): Boolean =
+        execution is ExtensionLoginExecutionSpec.Manual &&
+            outputs.isNotEmpty() &&
+            ExtensionLoginMethodValidator.validate(listOf(this), networkPermissions).isEmpty()
 }
 
 data class ExtensionLoginMethodIdentity(
@@ -74,6 +85,11 @@ object ExtensionLoginMethodLimits {
     const val MaxOutputs = 16
     const val MaxManualInputs = 16
     const val MaxCookieMappings = 16
+    const val MaxIdentityInjections = 16
+    const val MaxVerificationHeaders = 8
+    const val MaxVerificationUrlLength = 1024
+    const val MaxHeaderNameLength = 64
+    const val MaxHeaderValueLength = 512
     const val MaxIdLength = 64
     const val MaxPlatformNameLength = 60
     const val MaxLabelLength = 80
@@ -89,9 +105,22 @@ data class ExtensionLoginMethodViolation(
 
 object ExtensionLoginMethodValidator {
     private val SafeId = Regex("[a-zA-Z][a-zA-Z0-9._-]{0,63}")
-    internal val RfcCookieName = Regex("[!#\\$%&'*+.^_`|~0-9A-Za-z-]{1,128}")
+    internal val RfcCookieName = CredentialHttpHeaderRules.RfcCookieName
+    private val ForbiddenVerificationHeaders = setOf(
+        "authorization",
+        "cookie",
+        "proxy-authorization",
+        "host",
+        "connection",
+        "proxy-connection",
+        "transfer-encoding",
+        "content-length"
+    )
 
-    fun validate(methods: List<ExtensionLoginMethodDeclaration>): List<ExtensionLoginMethodViolation> = buildList {
+    fun validate(
+        methods: List<ExtensionLoginMethodDeclaration>,
+        networkPermissions: Set<NetworkOriginPermission>? = null
+    ): List<ExtensionLoginMethodViolation> = buildList {
         if (methods.size > ExtensionLoginMethodLimits.MaxMethods) {
             add(ExtensionLoginMethodViolation("loginMethods", "登录方法声明数量超过上限"))
         }
@@ -126,7 +155,7 @@ object ExtensionLoginMethodValidator {
                 add(ExtensionLoginMethodViolation("$path.label", "label 为空、超长或包含非法字符"))
             }
             validateOptionalDescription(method.description, "$path.description")
-            validateExecutionAndOutputs(method, path)
+            validateExecutionAndOutputs(method, networkPermissions, path)
         }
     }
 
@@ -162,6 +191,7 @@ object ExtensionLoginMethodValidator {
 
     private fun MutableList<ExtensionLoginMethodViolation>.validateExecutionAndOutputs(
         method: ExtensionLoginMethodDeclaration,
+        networkPermissions: Set<NetworkOriginPermission>?,
         path: String
     ) {
         val execution = method.execution
@@ -169,6 +199,9 @@ object ExtensionLoginMethodValidator {
         if (execution == null) {
             if (outputs.isNotEmpty()) {
                 add(ExtensionLoginMethodViolation("$path.outputs", "未声明 execution 时不能单独声明 outputs"))
+            }
+            if (method.identityVerification != null) {
+                add(ExtensionLoginMethodViolation("$path.identityVerification", "未声明 execution 时不能单独声明 identityVerification"))
             }
             return
         }
@@ -199,6 +232,165 @@ object ExtensionLoginMethodValidator {
                 path = "$path.execution"
             )
         }
+
+        method.identityVerification?.let { verification ->
+            validateIdentityVerification(
+                verification = verification,
+                outputsById = outputsById,
+                networkPermissions = networkPermissions,
+                path = "$path.identityVerification"
+            )
+        }
+    }
+
+    private fun MutableList<ExtensionLoginMethodViolation>.validateIdentityVerification(
+        verification: LoginIdentityVerificationSpec,
+        outputsById: Map<String, LoginMethodOutputField>,
+        networkPermissions: Set<NetworkOriginPermission>?,
+        path: String
+    ) {
+        val req = verification.request
+        val reqPath = "$path.request"
+        if (req.method != ExtensionHttpMethod.Get && req.method != ExtensionHttpMethod.Post) {
+            add(ExtensionLoginMethodViolation("$reqPath.method", "声明式身份验证仅支持 GET 或 POST 请求"))
+        }
+
+        val urlValid = validateVerificationHttpsUrl(req.url)
+        if (!urlValid) {
+            add(ExtensionLoginMethodViolation("$reqPath.url", "身份验证接口必须使用合法的公网 HTTPS URL"))
+        } else if (networkPermissions != null) {
+            val allowedByExtension = runCatching {
+                ExtensionNetworkAccessPolicy(networkPermissions).requireAllowed(req.url)
+            }.isSuccess
+            if (!allowedByExtension) {
+                add(ExtensionLoginMethodViolation("$reqPath.url", "身份验证接口未包含在扩展已获准的网络 Origin 权限中"))
+            }
+        }
+
+        if (req.headers.size > ExtensionLoginMethodLimits.MaxVerificationHeaders) {
+            add(ExtensionLoginMethodViolation("$reqPath.headers", "身份验证静态请求头数量超过上限"))
+        }
+        req.headers.forEach { (name, value) ->
+            val lower = name.lowercase(Locale.ROOT)
+            if (name.isEmpty() ||
+                name.length > ExtensionLoginMethodLimits.MaxHeaderNameLength ||
+                value.length > ExtensionLoginMethodLimits.MaxHeaderValueLength ||
+                lower in ForbiddenVerificationHeaders ||
+                !name.all { it.code in 33..126 && it !in "()<>@,;:\\\"/[]?={} \t" } ||
+                !value.all { it == '\t' || it.code in 32..126 }
+            ) {
+                add(ExtensionLoginMethodViolation("$reqPath.headers", "身份验证请求头非法或与受管凭据头冲突"))
+            }
+        }
+
+        if (req.injections.isEmpty() || req.injections.size > ExtensionLoginMethodLimits.MaxIdentityInjections) {
+            add(ExtensionLoginMethodViolation("$reqPath.injections", "身份验证凭据注入声明数量非法"))
+        } else {
+            val injectedFieldIds = mutableSetOf<String>()
+            val cookieNames = mutableSetOf<String>()
+            var authorizationHeaderCount = 0
+            var hasRequiredOutputInjection = false
+
+            req.injections.forEachIndexed { idx, inj ->
+                val injPath = "$reqPath.injections[$idx]"
+                if (!injectedFieldIds.add(inj.fieldId)) {
+                    add(ExtensionLoginMethodViolation("$injPath.fieldId", "身份验证重复注入同一输出字段"))
+                }
+                val output = outputsById[inj.fieldId]
+                if (output == null) {
+                    add(ExtensionLoginMethodViolation("$injPath.fieldId", "身份验证引用了未声明的输出字段"))
+                } else {
+                    if (output.required) {
+                        hasRequiredOutputInjection = true
+                    }
+                    when (inj.injection) {
+                        CredentialInjection.Cookie -> {
+                            if (output.type != NamedSecretType.Cookie ||
+                                inj.scheme != null ||
+                                inj.cookieName == null ||
+                                inj.cookieName.length > ExtensionLoginMethodLimits.MaxCookieNameLength ||
+                                !CredentialHttpHeaderRules.isValidCookieName(inj.cookieName) ||
+                                !cookieNames.add(inj.cookieName)
+                            ) {
+                                add(ExtensionLoginMethodViolation(injPath, "身份验证 Cookie 注入映射非法或重复"))
+                            }
+                        }
+                        CredentialInjection.Bearer -> {
+                            authorizationHeaderCount++
+                            if (output.type != NamedSecretType.Token ||
+                                inj.cookieName != null ||
+                                inj.scheme != null
+                            ) {
+                                add(ExtensionLoginMethodViolation(injPath, "身份验证 Bearer 注入映射非法"))
+                            }
+                        }
+                        CredentialInjection.Authorization -> {
+                            authorizationHeaderCount++
+                            if (output.type != NamedSecretType.Token ||
+                                inj.cookieName != null ||
+                                inj.scheme == null ||
+                                !CredentialHttpHeaderRules.isValidAuthorizationScheme(inj.scheme)
+                            ) {
+                                add(ExtensionLoginMethodViolation(injPath, "身份验证 Authorization Scheme 注入映射非法"))
+                            }
+                        }
+                    }
+                }
+            }
+            if (authorizationHeaderCount > 1) {
+                add(ExtensionLoginMethodViolation("$reqPath.injections", "身份验证不能同时声明多个 Authorization 注入"))
+            }
+            if (!hasRequiredOutputInjection) {
+                add(ExtensionLoginMethodViolation("$reqPath.injections", "身份验证必须至少注入一个必填输出字段"))
+            }
+        }
+
+        val resp = verification.response
+        val respPath = "$path.response"
+        if (!RestrictedJsonFieldPath.isValid(resp.accountIdPath)) {
+            add(ExtensionLoginMethodViolation("$respPath.accountId", "accountId 必须是受限的静态 JSON 字段路径（例如 $.id）"))
+        }
+        resp.accountNamePath?.let { namePath ->
+            if (!RestrictedJsonFieldPath.isValid(namePath)) {
+                add(ExtensionLoginMethodViolation("$respPath.accountName", "accountName 必须是受限的静态 JSON 字段路径"))
+            }
+        }
+        resp.avatarPath?.let { avatarPath ->
+            if (!RestrictedJsonFieldPath.isValid(avatarPath)) {
+                add(ExtensionLoginMethodViolation("$respPath.avatar", "avatar 必须是受限的静态 JSON 字段路径"))
+            }
+        }
+    }
+
+    private fun validateVerificationHttpsUrl(url: String): Boolean {
+        if (url.isEmpty() ||
+            url != url.trim() ||
+            url.length > ExtensionLoginMethodLimits.MaxVerificationUrlLength ||
+            url.any(Char::isISOControl)
+        ) {
+            return false
+        }
+        val uri = runCatching { URI(url) }.getOrNull() ?: return false
+        if (!uri.scheme.equals("https", ignoreCase = true) ||
+            uri.rawUserInfo != null ||
+            uri.rawFragment != null ||
+            uri.host.isNullOrBlank()
+        ) {
+            return false
+        }
+        val host = uri.host.trimEnd('.').lowercase(Locale.ROOT)
+        if (host == "localhost" || host.endsWith(".localhost")) return false
+        if (host.all { it.isDigit() || it == '.' } || ':' in host) {
+            val address = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return false
+            if (address.isAnyLocalAddress || address.isLoopbackAddress || address.isLinkLocalAddress ||
+                address.isSiteLocalAddress || address.isMulticastAddress
+            ) {
+                return false
+            }
+        }
+        return runCatching {
+            CredentialTargetOrigin.normalize("https://${uri.rawAuthority}")
+        }.isSuccess
     }
 
     private fun MutableList<ExtensionLoginMethodViolation>.validateManualExecution(
@@ -281,8 +473,11 @@ object ExtensionLoginMethodValidator {
         }
     }
 
-    fun requireValid(methods: List<ExtensionLoginMethodDeclaration>) {
-        val violations = validate(methods)
+    fun requireValid(
+        methods: List<ExtensionLoginMethodDeclaration>,
+        networkPermissions: Set<NetworkOriginPermission>? = null
+    ) {
+        val violations = validate(methods, networkPermissions)
         require(violations.isEmpty()) {
             violations.joinToString(separator = "; ") { "${it.path}: ${it.reason}" }
         }
@@ -319,6 +514,7 @@ object ExtensionLoginMethodCatalog {
         val extensionName: String,
         val extensionAuthor: String,
         val installationInstanceId: String?,
+        val networkPermissions: Set<NetworkOriginPermission>,
         val declaration: ExtensionLoginMethodDeclaration
     )
 
@@ -333,6 +529,7 @@ object ExtensionLoginMethodCatalog {
                     extensionName = extensionName,
                     extensionAuthor = extensionAuthor,
                     installationInstanceId = installed.installationInstanceId,
+                    networkPermissions = installed.descriptor.networkPermissions,
                     declaration = declaration.copy(
                         realm = CredentialRealm.normalize(declaration.realm),
                         platformName = declaration.platformName.trim(),
@@ -393,7 +590,7 @@ object ExtensionLoginMethodCatalog {
                         extensionAuthor = entry.extensionAuthor,
                         providerSubtitle = "由 ${entry.extensionAuthor} 提供",
                         executionAvailable = !entry.installationInstanceId.isNullOrBlank() &&
-                            entry.declaration.isExecutableInCurrentHost
+                            entry.declaration.isExecutableInCurrentHost(entry.networkPermissions)
                     )
                 }
                 AggregatedLoginPlatform(

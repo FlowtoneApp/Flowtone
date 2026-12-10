@@ -63,6 +63,7 @@ import ink.tenqui.flowtone.data.online.credential.CredentialSource
 import ink.tenqui.flowtone.data.online.credential.CredentialSourceMatch
 import ink.tenqui.flowtone.data.online.credential.CredentialSourceRepository
 import ink.tenqui.flowtone.data.online.credential.CredentialSourceInput
+import ink.tenqui.flowtone.data.online.credential.injectionDisplayLabel
 import ink.tenqui.flowtone.data.online.packageformat.InstalledExtension
 import ink.tenqui.flowtone.ui.components.FlowtoneModalOverlayShell
 import ink.tenqui.flowtone.ui.components.FlowtoneModalPanel
@@ -291,7 +292,7 @@ private fun CredentialGrantRequestCard(
             }
             Text("目标：${request.named.origin}", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
             request.named.fields.sortedBy { it.id }.forEach { field ->
-                val mapping = field.cookieName?.let { "Cookie ($it)" } ?: "Bearer"
+                val mapping = field.injectionDisplayLabel()
                 Text(
                     "${field.id} · ${field.type.name} · ${if (field.required) "必需" else "可选"} · $mapping",
                     style = MaterialTheme.typography.bodySmall,
@@ -787,7 +788,7 @@ private fun GrantConsentOverlay(
                     Text("目标：${named.origin}", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 5.dp))
                     Text("授权固定组合：必需字段全部使用；可选字段仅在可用时使用，映射不可由扩展更改。", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 5.dp))
                     named.fields.sortedBy { it.id }.forEach { field ->
-                        val mapping = field.cookieName?.let { "Cookie ($it)" } ?: "Bearer"
+                        val mapping = field.injectionDisplayLabel()
                         Text("${field.id} · ${field.type.name} · ${if (field.required) "必需" else "可选"} · $mapping", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
                     }
                 }

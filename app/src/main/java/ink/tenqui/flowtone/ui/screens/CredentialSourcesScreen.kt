@@ -669,6 +669,17 @@ internal fun CredentialAccountDetailScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(top = 4.dp)
                                 )
+                                currentSource.remoteIdentity?.let { remote ->
+                                    val identitySummary = remote.displayName
+                                        ?.let { "最近核验远程账户：$it（不代表凭据持续有效）" }
+                                        ?: "已完成一次远程账户身份核验（不代表凭据持续有效）"
+                                    Text(
+                                        identitySummary,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(top = 2.dp)
+                                    )
+                                }
                             }
                             TextButton(
                                 onClick = {

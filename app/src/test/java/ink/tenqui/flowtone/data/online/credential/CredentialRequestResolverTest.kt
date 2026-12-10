@@ -183,6 +183,94 @@ class CredentialRequestResolverTest {
         }
     }
 
+    @Test fun genericAuthorizationSchemeInjectsCustomSchemePersistsAndCompatiblyReadsLegacyGrants() {
+        val f = Fixture(
+            """[{"id":"token.access","type":"token","required":true,"injection":"authorization","scheme":"OAuth"}]"""
+        )
+        val requestField = f.installed.descriptor.credentialRequests.single().named.fields.single()
+        assertEquals("Authorization (OAuth)", requestField.injectionDisplayLabel())
+
+        f.save("token.access", NamedSecretType.Token, "2-290000-123456-abcdef_xyz")
+        f.grant()
+
+        val reloadedGrant = CredentialGrantStore(f.root.resolve("grants")).find("test.extension", "session")
+        assertNotNull(reloadedGrant)
+        assertEquals("OAuth", reloadedGrant!!.requestContract.named!!.fields.single().scheme)
+
+        f.admission().use { a ->
+            f.commit(a).use { committed ->
+                assertEquals("OAuth 2-290000-123456-abcdef_xyz", committed.forTransport()["Authorization"])
+                assertFalse(committed.toString().contains("2-290000"))
+            }
+        }
+
+        // 兼容旧版 5 字段（不含 scheme 键）的 grants.json 持久化文件
+        val legacyFiveKeyDir = f.root.resolve("grants-legacy-5key").apply { mkdirs() }
+        val instanceId = UUID.randomUUID().toString()
+        legacyFiveKeyDir.resolve("grants.json").writeText(
+            """
+            {
+              "formatVersion": 2,
+              "grants": [
+                {
+                  "extensionId": "test.extension",
+                  "extensionInstanceId": "$instanceId",
+                  "credentialRequestId": "session",
+                  "credentialSourceId": "cs_test-account",
+                  "createdAtEpochMillis": 1000,
+                  "requestContract": {
+                    "credentialType": "generic_account",
+                    "realm": "example.com",
+                    "requestedFieldIds": [],
+                    "identityConstraints": [],
+                    "named": {
+                      "origin": "https://api.example.com",
+                      "fields": [
+                        {
+                          "id": "oauth.token",
+                          "type": "Token",
+                          "required": true,
+                          "injection": "Bearer",
+                          "cookieName": null
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        val legacyLoaded = CredentialGrantStore(legacyFiveKeyDir).find("test.extension", "session")
+        assertNotNull(legacyLoaded)
+        val legacyField = legacyLoaded!!.requestContract.named!!.fields.single()
+        assertEquals(CredentialInjection.Bearer, legacyField.injection)
+        assertNull(legacyField.scheme)
+        assertEquals("Bearer", legacyField.injectionDisplayLabel())
+    }
+
+    @Test fun invalidOrConflictingAuthorizationSchemeDeclarationsAreRejected() {
+        val invalidDeclarations = listOf(
+            """[{"id":"token.access","type":"token","required":true,"injection":"authorization"}]""",
+            """[{"id":"token.access","type":"token","required":true,"injection":"authorization","scheme":""}]""",
+            """[{"id":"token.access","type":"token","required":true,"injection":"authorization","scheme":" OAuth"}]""",
+            """[{"id":"token.access","type":"token","required":true,"injection":"authorization","scheme":"OAuth "}]""",
+            """[{"id":"token.access","type":"token","required":true,"injection":"authorization","scheme":"OAuth Bearer"}]""",
+            """[{"id":"token.access","type":"token","required":true,"injection":"authorization","scheme":"OAuth:Evil"}]""",
+            """[{"id":"token.access","type":"token","required":true,"injection":"authorization","scheme":"123OAuth"}]""",
+            """[{"id":"token.access","type":"token","required":true,"injection":"authorization","scheme":"OAuth\r\nX-Injected: 1"}]""",
+            """[{"id":"token.access","type":"cookie","required":true,"injection":"authorization","scheme":"OAuth"}]""",
+            """[{"id":"token.access","type":"token","required":true,"injection":"authorization","scheme":"OAuth","cookieName":"sid"}]""",
+            """[{"id":"token.access","type":"token","required":true,"injection":"bearer","scheme":"Bearer"}]""",
+            """[{"id":"cookie.a","type":"cookie","required":true,"injection":"cookie","cookieName":"a","scheme":"OAuth"}]""",
+            """[{"id":"token.one","type":"token","required":true,"injection":"bearer"},{"id":"token.two","type":"token","required":false,"injection":"authorization","scheme":"OAuth"}]""",
+            """[{"id":"token.one","type":"token","required":true,"injection":"authorization","scheme":"OAuth"},{"id":"token.two","type":"token","required":false,"injection":"authorization","scheme":"Token"}]"""
+        )
+        invalidDeclarations.forEach { fields ->
+            assertTrue("Expected declaration to be rejected: $fields", runCatching { Fixture(fields) }.isFailure)
+        }
+    }
+
     private fun assertError(expected: CredentialResolutionError, action: () -> Any): CredentialResolutionException {
         val error = runCatching(action).exceptionOrNull() as CredentialResolutionException
         assertEquals(expected, error.code)

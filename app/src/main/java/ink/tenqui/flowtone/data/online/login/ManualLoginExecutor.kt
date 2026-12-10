@@ -1,5 +1,6 @@
 package ink.tenqui.flowtone.data.online.login
 
+import ink.tenqui.flowtone.data.online.credential.CredentialHttpHeaderRules
 import ink.tenqui.flowtone.data.online.credential.ExtensionLoginExecutionSpec
 import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodValidator
 import ink.tenqui.flowtone.data.online.credential.LoginMethodOutputField
@@ -106,19 +107,17 @@ internal object ManualLoginExecutor {
         }
         when (output.type) {
             NamedSecretType.Cookie -> {
-                for (i in start until end) {
-                    if (!isRfcCookieOctet(raw[i])) {
-                        return ManualLoginExecutionResult.InvalidInput(
-                            userMessage = "“${input.label}”格式无效（不能包含空格、分号、引号或控制字符）",
-                            inputId = input.id
-                        )
-                    }
+                if (!CredentialHttpHeaderRules.isValidCookieValue(raw, start, end)) {
+                    return ManualLoginExecutionResult.InvalidInput(
+                        userMessage = "“${input.label}”格式无效（不能包含空格、分号、引号或控制字符）",
+                        inputId = input.id
+                    )
                 }
             }
             NamedSecretType.Token -> {
-                if (!isValidBearerTokenSlice(raw, start, end)) {
+                if (!CredentialHttpHeaderRules.isValidAuthTokenSlice(raw, start, end)) {
                     return ManualLoginExecutionResult.InvalidInput(
-                        userMessage = "“${input.label}”格式无效（请粘贴纯令牌内容，勿包含空格、换行或 Bearer 前缀）",
+                        userMessage = "“${input.label}”格式无效（请粘贴纯令牌内容，勿包含空格、换行或认证方案前缀）",
                         inputId = input.id
                     )
                 }
@@ -240,13 +239,11 @@ internal object ManualLoginExecutor {
                                 inputId = input.id
                             )
                         }
-                        for (i in valStart until valEnd) {
-                            if (!isRfcCookieOctet(raw[i])) {
-                                return ManualLoginExecutionResult.InvalidInput(
-                                    userMessage = "“${input.label}”中的凭据项包含非法字符",
-                                    inputId = input.id
-                                )
-                            }
+                        if (!CredentialHttpHeaderRules.isValidCookieValue(raw, valStart, valEnd)) {
+                            return ManualLoginExecutionResult.InvalidInput(
+                                userMessage = "“${input.label}”中的凭据项包含非法字符",
+                                inputId = input.id
+                            )
                         }
                         staged[output.field] = SensitiveCharBuffer.copyOf(raw, valStart, valEnd)
                     }
@@ -288,29 +285,6 @@ internal object ManualLoginExecutor {
         if (end - start < CookieHeaderPrefix.length) return false
         for (i in CookieHeaderPrefix.indices) {
             if (chars[start + i].lowercaseChar() != CookieHeaderPrefix[i]) return false
-        }
-        return true
-    }
-
-    private fun isRfcCookieOctet(c: Char): Boolean {
-        val code = c.code
-        return code in 0x21..0x7E && c != '"' && c != ',' && c != ';' && c != '\\'
-    }
-
-    private fun isValidBearerTokenSlice(chars: CharArray, start: Int, end: Int): Boolean {
-        if (start >= end) return false
-        var paddingStarted = false
-        for (i in start until end) {
-            val c = chars[i]
-            if (c == '=') {
-                if (i == start) return false
-                paddingStarted = true
-            } else {
-                if (paddingStarted) return false
-                val ok = c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' ||
-                    c == '.' || c == '_' || c == '~' || c == '+' || c == '/' || c == '-'
-                if (!ok) return false
-            }
         }
         return true
     }

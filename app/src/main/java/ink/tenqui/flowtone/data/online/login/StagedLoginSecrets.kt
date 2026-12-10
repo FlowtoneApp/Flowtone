@@ -1,5 +1,11 @@
 package ink.tenqui.flowtone.data.online.login
 
+import ink.tenqui.flowtone.data.online.credential.CommittedCredentialHeaders
+import ink.tenqui.flowtone.data.online.credential.CredentialHttpHeaderAssembler
+import ink.tenqui.flowtone.data.online.credential.CredentialResolutionError
+import ink.tenqui.flowtone.data.online.credential.CredentialResolutionException
+import ink.tenqui.flowtone.data.online.credential.LoginIdentityVerificationSpec
+import ink.tenqui.flowtone.data.online.credential.LoginMethodOutputField
 import ink.tenqui.flowtone.data.online.credential.NamedSecretField
 
 /**
@@ -58,6 +64,49 @@ internal class StagedLoginSecrets private constructor(
 
     fun declaredFieldIds(): Set<String> = synchronized(lock) {
         if (closed) emptySet() else entries.keys.mapTo(linkedSetOf()) { it.id }
+    }
+
+    fun declaredFields(): Set<NamedSecretField> = synchronized(lock) {
+        if (closed) emptySet() else entries.keys.toSet()
+    }
+
+    /**
+     * 仅为当前登录方法明确声明的身份验证请求构建单次传输请求头。
+     * 不暴露通用字段明文读取接口，且不消费暂存区，以便验证通过后提交落盘或在网络异常时重试。
+     */
+    fun commitVerificationHeaders(
+        verification: LoginIdentityVerificationSpec,
+        outputsById: Map<String, LoginMethodOutputField>,
+        targetUrl: String
+    ): CommittedCredentialHeaders = synchronized(lock) {
+        if (closed || entries.isEmpty()) {
+            throw CredentialResolutionException(CredentialResolutionError.CREDENTIAL_UNAVAILABLE)
+        }
+        if (targetUrl != verification.request.url) {
+            throw CredentialResolutionException(CredentialResolutionError.CREDENTIAL_ORIGIN_DENIED)
+        }
+        val headerAssembler = CredentialHttpHeaderAssembler()
+        for (injection in verification.request.injections) {
+            val output = outputsById[injection.fieldId]
+                ?: throw CredentialResolutionException(CredentialResolutionError.CREDENTIAL_SCHEME_UNSUPPORTED)
+            val buffer = entries[output.field]
+            if (buffer == null) {
+                if (output.required) {
+                    throw CredentialResolutionException(CredentialResolutionError.CREDENTIAL_MISSING)
+                }
+                continue
+            }
+            buffer.withChars { chars ->
+                headerAssembler.add(
+                    actualType = output.type,
+                    injection = injection.injection,
+                    cookieName = injection.cookieName,
+                    scheme = injection.scheme,
+                    secretChars = chars
+                )
+            }
+        }
+        headerAssembler.build(requireAtLeastOneHeader = true)
     }
 
     fun <R> consumeForPersistence(block: (Map<NamedSecretField, CharArray>) -> R): R {

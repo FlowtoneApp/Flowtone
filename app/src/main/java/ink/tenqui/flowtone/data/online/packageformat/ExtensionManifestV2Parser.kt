@@ -19,6 +19,10 @@ import ink.tenqui.flowtone.data.online.credential.CredentialRequestValidator
 import ink.tenqui.flowtone.data.online.credential.ExtensionLoginExecutionSpec
 import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodDeclaration
 import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodValidator
+import ink.tenqui.flowtone.data.online.credential.LoginIdentityInjection
+import ink.tenqui.flowtone.data.online.credential.LoginIdentityVerificationRequest
+import ink.tenqui.flowtone.data.online.credential.LoginIdentityVerificationResponse
+import ink.tenqui.flowtone.data.online.credential.LoginIdentityVerificationSpec
 import ink.tenqui.flowtone.data.online.credential.LoginMethodOutputField
 import ink.tenqui.flowtone.data.online.credential.ManualCookieFieldMapping
 import ink.tenqui.flowtone.data.online.credential.ManualLoginInputDefinition
@@ -29,6 +33,7 @@ import ink.tenqui.flowtone.data.online.credential.NamedCredentialRequestField
 import ink.tenqui.flowtone.data.online.credential.NamedCredentialRequestContract
 import ink.tenqui.flowtone.data.online.credential.CredentialInjection
 import ink.tenqui.flowtone.data.online.credential.CredentialTargetOrigin
+import ink.tenqui.flowtone.data.online.network.ExtensionHttpMethod
 import ink.tenqui.flowtone.data.online.permission.NetworkOriginPermission
 import ink.tenqui.flowtone.data.online.permission.NetworkOriginPermissionParser
 import org.json.JSONObject
@@ -65,9 +70,9 @@ internal object ExtensionManifestV2Parser {
         val configuration = parseConfiguration(json.optJSONObject("configuration"))
         val credentialRequests = parseCredentialRequests(json)
         val credentialAtLeastOneGroups = parseCredentialAtLeastOneGroups(json)
-        CredentialRequestValidator.requireValid(credentialRequests, credentialAtLeastOneGroups)
-        ExtensionLoginMethodValidator.requireValid(loginMethods)
         val networkPermissions = parseNetworkPermissions(json)
+        CredentialRequestValidator.requireValid(credentialRequests, credentialAtLeastOneGroups)
+        ExtensionLoginMethodValidator.requireValid(loginMethods, networkPermissions)
         val manifest = ExtensionManifestJson.commonManifest(
             json = json,
             capabilities = capabilityIds,
@@ -211,16 +216,19 @@ internal object ExtensionManifestV2Parser {
                     val injection = when (field.getString("injection")) {
                         "cookie" -> CredentialInjection.Cookie
                         "bearer" -> CredentialInjection.Bearer
+                        "authorization" -> CredentialInjection.Authorization
                         else -> throw IllegalArgumentException("未知认证方式")
                     }
                     require(field.opt("required") is Boolean)
                     require(!field.has("cookieName") || field.opt("cookieName") is String)
+                    require(!field.has("scheme") || field.opt("scheme") is String)
                     NamedCredentialRequestField(
                         id = field.getString("id"),
                         type = fieldType,
                         required = field.getBoolean("required"),
                         injection = injection,
-                        cookieName = if (field.has("cookieName")) field.getString("cookieName") else null
+                        cookieName = if (field.has("cookieName")) field.getString("cookieName") else null,
+                        scheme = if (field.has("scheme")) field.getString("scheme") else null
                     )
                 }
                 require(fields.map { it.id }.distinct().size == fields.size) { "具名字段 ID 不能重复" }
@@ -270,8 +278,22 @@ internal object ExtensionManifestV2Parser {
     }
 
     private val LoginMethodRequiredKeys = setOf("id", "realm", "platformName", "label")
-    private val LoginMethodAllowedKeys = LoginMethodRequiredKeys + setOf("description", "outputs", "execution")
+    private val LoginMethodAllowedKeys = LoginMethodRequiredKeys + setOf(
+        "description",
+        "outputs",
+        "identityVerification",
+        "execution"
+    )
     private val LoginOutputAllowedKeys = setOf("id", "type", "required")
+    private val IdentityVerificationAllowedKeys = setOf("request", "response")
+    private val IdentityVerificationRequestRequiredKeys = setOf("url", "injections")
+    private val IdentityVerificationRequestAllowedKeys =
+        IdentityVerificationRequestRequiredKeys + setOf("method", "headers")
+    private val IdentityInjectionRequiredKeys = setOf("fieldId", "injection")
+    private val IdentityInjectionAllowedKeys = IdentityInjectionRequiredKeys + setOf("cookieName", "scheme")
+    private val IdentityVerificationResponseRequiredKeys = setOf("accountId")
+    private val IdentityVerificationResponseAllowedKeys =
+        IdentityVerificationResponseRequiredKeys + setOf("accountName", "avatar")
     private val ManualExecutionAllowedKeys = setOf("kind", "inputs")
     private val ManualInputRequiredKeys = setOf("id", "label", "mapping")
     private val ManualInputAllowedKeys = ManualInputRequiredKeys + setOf("description", "placeholder", "secret")
@@ -295,6 +317,7 @@ internal object ExtensionManifestV2Parser {
             }
             val description = entry.optionalStrictString("description", "loginMethods[$index].description")?.trim()
             val outputs = parseLoginMethodOutputs(entry, index)
+            val identityVerification = parseLoginIdentityVerification(entry, index)
             val execution = parseLoginMethodExecution(entry, index)
             ExtensionLoginMethodDeclaration(
                 id = entry.getString("id"),
@@ -303,6 +326,7 @@ internal object ExtensionManifestV2Parser {
                 label = entry.getString("label").trim(),
                 description = description,
                 outputs = outputs,
+                identityVerification = identityVerification,
                 execution = execution
             )
         }
@@ -332,6 +356,105 @@ internal object ExtensionManifestV2Parser {
                 required = item.getBoolean("required")
             )
         }
+    }
+
+    private fun parseLoginIdentityVerification(
+        entry: JSONObject,
+        methodIndex: Int
+    ): LoginIdentityVerificationSpec? {
+        if (!entry.has("identityVerification")) return null
+        val path = "loginMethods[$methodIndex].identityVerification"
+        val verifyJson = entry.opt("identityVerification") as? JSONObject
+            ?: throw IllegalArgumentException("$path 必须是对象")
+        require(verifyJson.keys().asSequence().toSet() == IdentityVerificationAllowedKeys) {
+            "$path 字段集合非法"
+        }
+
+        val reqPath = "$path.request"
+        val reqJson = verifyJson.opt("request") as? JSONObject
+            ?: throw IllegalArgumentException("$reqPath 必须是对象")
+        val reqKeys = reqJson.keys().asSequence().toSet()
+        require(
+            IdentityVerificationRequestRequiredKeys.all { it in reqKeys } &&
+                reqKeys.all { it in IdentityVerificationRequestAllowedKeys }
+        ) {
+            "$reqPath 字段集合非法"
+        }
+        val url = reqJson.opt("url") as? String
+            ?: throw IllegalArgumentException("$reqPath.url 必须是字符串")
+        val method = when (val rawMethod = reqJson.optionalStrictString("method", "$reqPath.method")) {
+            null, "GET" -> ExtensionHttpMethod.Get
+            "POST" -> ExtensionHttpMethod.Post
+            else -> throw IllegalArgumentException("$reqPath.method 仅支持 GET 或 POST：$rawMethod")
+        }
+        val headers = if (reqJson.has("headers")) {
+            val headersJson = reqJson.opt("headers") as? JSONObject
+                ?: throw IllegalArgumentException("$reqPath.headers 必须是对象")
+            buildMap {
+                headersJson.keys().forEach { headerName ->
+                    val headerVal = headersJson.opt(headerName) as? String
+                        ?: throw IllegalArgumentException("$reqPath.headers.$headerName 必须是字符串")
+                    put(headerName, headerVal)
+                }
+            }
+        } else {
+            emptyMap()
+        }
+        val rawInjections = reqJson.opt("injections") as? org.json.JSONArray
+            ?: throw IllegalArgumentException("$reqPath.injections 必须是数组")
+        val injections = List(rawInjections.length()) { injIndex ->
+            val injPath = "$reqPath.injections[$injIndex]"
+            val injJson = rawInjections.opt(injIndex) as? JSONObject
+                ?: throw IllegalArgumentException("$injPath 必须是对象")
+            val injKeys = injJson.keys().asSequence().toSet()
+            require(
+                IdentityInjectionRequiredKeys.all { it in injKeys } &&
+                    injKeys.all { it in IdentityInjectionAllowedKeys } &&
+                    injJson.opt("fieldId") is String &&
+                    injJson.opt("injection") is String
+            ) {
+                "$injPath 字段非法"
+            }
+            val injectionKind = when (injJson.getString("injection")) {
+                "cookie" -> CredentialInjection.Cookie
+                "bearer" -> CredentialInjection.Bearer
+                "authorization" -> CredentialInjection.Authorization
+                else -> throw IllegalArgumentException("$injPath.injection 不支持")
+            }
+            val cookieName = injJson.optionalStrictString("cookieName", "$injPath.cookieName")
+            val scheme = injJson.optionalStrictString("scheme", "$injPath.scheme")
+            LoginIdentityInjection(
+                fieldId = injJson.getString("fieldId"),
+                injection = injectionKind,
+                cookieName = cookieName,
+                scheme = scheme
+            )
+        }
+
+        val respPath = "$path.response"
+        val respJson = verifyJson.opt("response") as? JSONObject
+            ?: throw IllegalArgumentException("$respPath 必须是对象")
+        val respKeys = respJson.keys().asSequence().toSet()
+        require(
+            IdentityVerificationResponseRequiredKeys.all { it in respKeys } &&
+                respKeys.all { it in IdentityVerificationResponseAllowedKeys } &&
+                respJson.opt("accountId") is String
+        ) {
+            "$respPath 字段非法"
+        }
+        return LoginIdentityVerificationSpec(
+            request = LoginIdentityVerificationRequest(
+                url = url,
+                method = method,
+                headers = headers,
+                injections = injections
+            ),
+            response = LoginIdentityVerificationResponse(
+                accountIdPath = respJson.getString("accountId"),
+                accountNamePath = respJson.optionalStrictString("accountName", "$respPath.accountName"),
+                avatarPath = respJson.optionalStrictString("avatar", "$respPath.avatar")
+            )
+        )
     }
 
     private fun parseLoginMethodExecution(entry: JSONObject, methodIndex: Int): ExtensionLoginExecutionSpec? {

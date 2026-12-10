@@ -22,7 +22,18 @@ class CredentialSourceRepository(
         if (source.isLegacyUnsupported || source.realm != request.contract.realm) {
             return CredentialSourceMatch(false, false, false)
         }
-        val available = namedSecretFields(source.id).associateBy { it.field.id }
+        val available = try {
+            namedSecretFields(source.id).associateBy { it.field.id }
+        } catch (_: Exception) {
+            val sortedFields = request.named.fields.sortedBy { it.id }
+            return CredentialSourceMatch(
+                contractCompatible = true,
+                metadataCompatible = true,
+                secretReady = false,
+                unavailableRequiredFields = sortedFields.filter { it.required }.map { it.id },
+                optionalIssues = sortedFields.filter { !it.required }.map { it.id }
+            )
+        }
         val missing = mutableListOf<String>()
         val unavailable = mutableListOf<String>()
         val optional = mutableListOf<String>()
@@ -117,6 +128,7 @@ class CredentialSourceRepository(
         extensionId: String,
         input: CredentialSourceInput,
         secrets: Map<NamedSecretField, CharArray>,
+        remoteIdentity: VerifiedRemoteAccountIdentity? = null,
         verifyBeforeCommit: () -> Unit = {}
     ): CredentialSource {
         val normalized = input.normalized()
@@ -126,7 +138,12 @@ class CredentialSourceRepository(
 
         val reservedId = sourceStore.allocateUniqueId()
         CredentialSourceValidator.requireValid(
-            CredentialSource(id = reservedId, label = normalized.label, realm = normalized.realm)
+            CredentialSource(
+                id = reservedId,
+                label = normalized.label,
+                realm = normalized.realm,
+                remoteIdentity = remoteIdentity
+            )
         )
         return CredentialGrantLifecycleLocks.withGrantBinding(extensionId, reservedId) {
             verifyBeforeCommit()
@@ -140,7 +157,7 @@ class CredentialSourceRepository(
                         "字段保存后不可用"
                     }
                 }
-                sourceStore.createWithId(reservedId, normalized)
+                sourceStore.createWithId(reservedId, normalized, remoteIdentity)
             } catch (error: Throwable) {
                 val cleanupFailure = runCatching {
                     sourceStore.delete(reservedId)
@@ -153,6 +170,70 @@ class CredentialSourceRepository(
             }
         }
     }
+
+    /**
+     * 更新同一已核验远程账户的具名敏感字段与最新身份核验快照：
+     * - 保留既有 sourceId、realm、用户自定义 label 与兼容的既有 CredentialGrant；
+     * - 仅替换或移除 [managedOutputFields] 覆盖的输出字段，不触碰无关具名字段；
+     * - 通过 [CredentialGrantLifecycleLocks] 与不可变代际指针原子切换防止并发读取到新旧混合凭据；
+     * - 任一步骤失败均完整回滚密文指针与元数据，不留部分更新。
+     */
+    internal fun updateAccountWithNamedSecrets(
+        extensionId: String,
+        sourceId: String,
+        expectedRealm: String,
+        managedOutputFields: Set<NamedSecretField>,
+        secrets: Map<NamedSecretField, CharArray>,
+        verifiedIdentity: VerifiedRemoteAccountIdentity,
+        verifyBeforeCommit: () -> Unit = {}
+    ): CredentialSource {
+        val normalizedRealm = CredentialRealm.normalize(expectedRealm)
+        require(CredentialRealm.isValid(normalizedRealm)) { "realm 非法" }
+        require(CredentialSourceValidator.validateRemoteIdentity(verifiedIdentity).isEmpty()) {
+            "远程账户身份记录无效"
+        }
+        require(managedOutputFields.isNotEmpty() && secrets.isNotEmpty()) { "登录输出字段不能为空" }
+
+        return CredentialGrantLifecycleLocks.withGrantBinding(extensionId, sourceId) {
+            verifyBeforeCommit()
+            val current = sourceStore.get(sourceId)
+                ?: throw NoSuchElementException("目标账户已不存在")
+            require(!current.isLegacyUnsupported && current.realm == normalizedRealm) {
+                "目标账户服务范围不匹配"
+            }
+            val currentRemoteId = current.remoteIdentity?.remoteAccountId
+            require(!currentRemoteId.isNullOrBlank() && currentRemoteId == verifiedIdentity.remoteAccountId) {
+                "目标账户远程身份不匹配，禁止覆盖"
+            }
+
+            secretStore.recoverInactiveArtifacts(sourceId)
+            val swapToken = secretStore.stageAndActivateManagedSecrets(
+                sourceId = sourceId,
+                managedOutputFields = managedOutputFields,
+                newSecrets = secrets
+            )
+            val updatedSource = try {
+                sourceStore.updateRemoteIdentity(sourceId, verifiedIdentity)
+            } catch (error: Throwable) {
+                val rollbackFailure = runCatching {
+                    secretStore.rollbackGenerationSwap(swapToken)
+                }.exceptionOrNull()
+                if (rollbackFailure != null) {
+                    error.addSuppressed(rollbackFailure)
+                }
+                throw error
+            }
+            secretStore.finalizeGenerationSwap(swapToken)
+            updatedSource
+        }
+    }
+
+    internal fun recoverAccountSecretStorage(sourceId: String) =
+        CredentialGrantLifecycleLocks.withSource(sourceId) {
+            if (sourceStore.get(sourceId)?.isLegacyUnsupported == false) {
+                secretStore.recoverInactiveArtifacts(sourceId)
+            }
+        }
 
     private fun saveLocked(id: String?, input: CredentialSourceInput): CredentialSource {
         CredentialSourceValidator.requireValid(input)

@@ -103,61 +103,292 @@ class CredentialSecretStore internal constructor(
         }
     }
 
+    internal data class SecretGenerationSwapToken(
+        val sourceId: String,
+        val previousPointerTarget: String?,
+        val newGenerationName: String
+    )
+
+    private sealed interface ActiveDirectoryResolution {
+        data class Resolved(
+            val directory: File,
+            val pointerTarget: String?
+        ) : ActiveDirectoryResolution
+
+        data object Corrupted : ActiveDirectoryResolution
+    }
+
+    private fun resolveActiveDirectory(sourceId: String): ActiveDirectoryResolution {
+        validateSourceId(sourceId)
+        val srcDir = sourceDirectory(sourceId)
+        if (!srcDir.exists()) {
+            return ActiveDirectoryResolution.Resolved(
+                directory = File(srcDir, LegacyNamedDirectoryName),
+                pointerTarget = null
+            )
+        }
+        if (!srcDir.isDirectory) return ActiveDirectoryResolution.Corrupted
+        val pointerFile = File(srcDir, ActiveGenerationPointerFileName)
+        if (!pointerFile.exists()) {
+            return ActiveDirectoryResolution.Resolved(
+                directory = File(srcDir, LegacyNamedDirectoryName),
+                pointerTarget = null
+            )
+        }
+        if (!pointerFile.isFile || pointerFile.length() !in 1..128) {
+            return ActiveDirectoryResolution.Corrupted
+        }
+        val targetName = runCatching {
+            pointerFile.readText(StandardCharsets.UTF_8).trim()
+        }.getOrNull() ?: return ActiveDirectoryResolution.Corrupted
+        if (!GenerationDirectoryPattern.matches(targetName)) {
+            return ActiveDirectoryResolution.Corrupted
+        }
+        val targetDir = File(srcDir, targetName)
+        if (!targetDir.isDirectory) {
+            return ActiveDirectoryResolution.Corrupted
+        }
+        return ActiveDirectoryResolution.Resolved(
+            directory = targetDir,
+            pointerTarget = targetName
+        )
+    }
+
+    private fun requireActiveDirectory(sourceId: String): File =
+        when (val resolution = resolveActiveDirectory(sourceId)) {
+            is ActiveDirectoryResolution.Resolved -> resolution.directory
+            ActiveDirectoryResolution.Corrupted ->
+                throw CredentialSecretStoreException(CredentialSecretFailure.StorageUnavailable)
+        }
+
     internal fun namedFields(sourceId: String): List<NamedSecretStatus> {
-        val directory = namedDirectory(sourceId)
+        val directory = requireActiveDirectory(sourceId)
+        return namedFieldsInDirectory(sourceId, directory)
+    }
+
+    private fun namedFieldsInDirectory(sourceId: String, directory: File): List<NamedSecretStatus> {
         if (!directory.exists()) return emptyList()
-        check(directory.isDirectory) { "动态凭据存储不可用" }
-        val files = directory.listFiles() ?: error("动态凭据存储不可用")
+        if (!directory.isDirectory) {
+            throw CredentialSecretStoreException(CredentialSecretFailure.StorageUnavailable)
+        }
+        val files = directory.listFiles()
+            ?: throw CredentialSecretStoreException(CredentialSecretFailure.StorageUnavailable)
         return files.filter { it.isFile && it.name.endsWith(".secret") }.map { file ->
             val parts = file.name.removeSuffix(".secret").split("~")
             check(parts.size == 2) { "动态凭据元数据不可识别" }
-            val field = NamedSecretField(parts[0], NamedSecretType.entries.firstOrNull { it.name == parts[1] }
-                ?: error("动态凭据类型不可识别"))
-            NamedSecretStatus(field, namedState(sourceId, field), oauthGuard(sourceId, field).exists())
+            val field = NamedSecretField(
+                parts[0],
+                NamedSecretType.entries.firstOrNull { it.name == parts[1] }
+                    ?: error("动态凭据类型不可识别")
+            )
+            val restricted = oauthGuardInDirectory(directory, field).exists()
+            NamedSecretStatus(field, namedStateInDirectory(sourceId, directory, field), restricted)
         }.also { fields -> check(fields.map { it.field.id }.distinct().size == fields.size) }
     }
 
     internal fun putNamed(sourceId: String, field: NamedSecretField, plaintext: String) {
-        val existing = namedFields(sourceId)
+        val directory = requireActiveDirectory(sourceId)
+        val existing = namedFieldsInDirectory(sourceId, directory)
         require(existing.none { it.field.id == field.id && it.field != field }) { "字段类型不可修改" }
         require(existing.size < 64 || existing.any { it.field == field }) { "动态字段数量超过上限" }
-        putFile(namedFile(sourceId, field), sourceId, namedAad(field), plaintext)
+        putFile(namedFileInDirectory(directory, field), sourceId, namedAad(field), plaintext)
     }
 
     internal fun putNamed(sourceId: String, field: NamedSecretField, plaintextChars: CharArray) {
-        val existing = namedFields(sourceId)
+        val directory = requireActiveDirectory(sourceId)
+        val existing = namedFieldsInDirectory(sourceId, directory)
         require(existing.none { it.field.id == field.id && it.field != field }) { "字段类型不可修改" }
         require(existing.size < 64 || existing.any { it.field == field }) { "动态字段数量超过上限" }
-        putFileChars(namedFile(sourceId, field), sourceId, namedAad(field), plaintextChars)
+        putFileChars(namedFileInDirectory(directory, field), sourceId, namedAad(field), plaintextChars)
+    }
+
+    /**
+     * 在独立暂存代际目录中完整准备新密文集合（保留无关具名字段、替换本次产出字段、移除本次未产出的可选输出字段），
+     * 全部回读核验通过后通过单次原子指针切换激活新代际，不原地逐个覆盖在用密文文件。
+     */
+    internal fun stageAndActivateManagedSecrets(
+        sourceId: String,
+        managedOutputFields: Set<NamedSecretField>,
+        newSecrets: Map<NamedSecretField, CharArray>
+    ): SecretGenerationSwapToken {
+        val active = when (val resolved = resolveActiveDirectory(sourceId)) {
+            is ActiveDirectoryResolution.Resolved -> resolved
+            ActiveDirectoryResolution.Corrupted ->
+                throw CredentialSecretStoreException(CredentialSecretFailure.StorageUnavailable)
+        }
+        require(newSecrets.isNotEmpty()) { "更新凭据不能为空" }
+        require(newSecrets.keys.all { it in managedOutputFields }) { "存在未声明的更新输出字段" }
+
+        val managedById = managedOutputFields.associateBy { it.id }
+        require(managedById.size == managedOutputFields.size) { "输出字段定义重复" }
+
+        val existingStatuses = namedFieldsInDirectory(sourceId, active.directory)
+        existingStatuses.forEach { existing ->
+            val managedField = managedById[existing.field.id]
+            if (managedField != null) {
+                require(existing.field == managedField) { "字段类型冲突" }
+                require(!existing.oauthRestricted) { "旧受限凭据字段需先删除后再更新" }
+            }
+        }
+        val unrelatedStatuses = existingStatuses.filter { it.field.id !in managedById }
+        require(unrelatedStatuses.size + newSecrets.size <= 64) { "动态字段数量超过上限" }
+
+        val srcDir = sourceDirectory(sourceId)
+        ensureDirectory(srcDir)
+        val suffix = UUID.randomUUID().toString()
+        val stageDir = File(srcDir, "stage-$suffix")
+        val newGenerationName = "gen-$suffix"
+        val newGenerationDir = File(srcDir, newGenerationName)
+
+        try {
+            ensureDirectory(stageDir)
+            unrelatedStatuses.forEach { status ->
+                val srcSecret = namedFileInDirectory(active.directory, status.field)
+                val dstSecret = namedFileInDirectory(stageDir, status.field)
+                if (srcSecret.isFile) {
+                    Files.copy(srcSecret.toPath(), dstSecret.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }
+                val srcOAuth = oauthGuardInDirectory(active.directory, status.field)
+                if (srcOAuth.isFile) {
+                    val dstOAuth = oauthGuardInDirectory(stageDir, status.field)
+                    Files.copy(srcOAuth.toPath(), dstOAuth.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }
+                if (status.state == CredentialSecretState.Configured) {
+                    check(namedStateInDirectory(sourceId, stageDir, status.field) == CredentialSecretState.Configured) {
+                        "无关字段复制校验失败"
+                    }
+                }
+            }
+
+            newSecrets.forEach { (field, chars) ->
+                putFileChars(namedFileInDirectory(stageDir, field), sourceId, namedAad(field), chars)
+                check(namedStateInDirectory(sourceId, stageDir, field) == CredentialSecretState.Configured) {
+                    "更新字段保存校验失败"
+                }
+            }
+
+            try {
+                Files.move(stageDir.toPath(), newGenerationDir.toPath(), StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: Exception) {
+                Files.move(stageDir.toPath(), newGenerationDir.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+
+            val pointerFile = File(srcDir, ActiveGenerationPointerFileName)
+            atomicWrite(pointerFile, newGenerationName.toByteArray(StandardCharsets.UTF_8))
+
+            return SecretGenerationSwapToken(
+                sourceId = sourceId,
+                previousPointerTarget = active.pointerTarget,
+                newGenerationName = newGenerationName
+            )
+        } catch (error: Throwable) {
+            runCatching { deleteDirectoryContentsAndSelf(stageDir) }
+            runCatching { deleteDirectoryContentsAndSelf(newGenerationDir) }
+            if (error is CredentialSecretStoreException || error is IllegalArgumentException) {
+                throw error
+            }
+            throw CredentialSecretStoreException(CredentialSecretFailure.StorageUnavailable, error)
+        }
+    }
+
+    internal fun rollbackGenerationSwap(token: SecretGenerationSwapToken) {
+        validateSourceId(token.sourceId)
+        val srcDir = sourceDirectory(token.sourceId)
+        val pointerFile = File(srcDir, ActiveGenerationPointerFileName)
+        try {
+            if (token.previousPointerTarget == null) {
+                Files.deleteIfExists(pointerFile.toPath())
+                deleteTemporaryFiles(pointerFile)
+            } else {
+                atomicWrite(pointerFile, token.previousPointerTarget.toByteArray(StandardCharsets.UTF_8))
+            }
+        } finally {
+            runCatching { deleteDirectoryContentsAndSelf(File(srcDir, token.newGenerationName)) }
+        }
+    }
+
+    internal fun finalizeGenerationSwap(token: SecretGenerationSwapToken) {
+        recoverInactiveArtifacts(token.sourceId)
+    }
+
+    /**
+     * 清理异常退出后可能遗留的未提交 stage-* 目录、临时文件及已退役的旧代际目录。
+     * 若当前指针完好，活动代际数据保持 100% 原样；若指针已损坏，不冒然删除任何目录并保持 Unavailable 状态。
+     */
+    internal fun recoverInactiveArtifacts(sourceId: String) {
+        val active = resolveActiveDirectory(sourceId) as? ActiveDirectoryResolution.Resolved ?: return
+        val srcDir = sourceDirectory(sourceId)
+        if (!srcDir.isDirectory) return
+        val activeDirName = active.directory.name
+        val pointerFile = File(srcDir, ActiveGenerationPointerFileName)
+        runCatching { deleteTemporaryFiles(pointerFile) }
+        srcDir.listFiles().orEmpty().forEach { child ->
+            when {
+                child.isDirectory && child.name.startsWith("stage-") ->
+                    runCatching { deleteDirectoryContentsAndSelf(child) }
+                child.isDirectory && child.name.startsWith("gen-") && child.name != activeDirName ->
+                    runCatching { deleteDirectoryContentsAndSelf(child) }
+                child.isDirectory && child.name == LegacyNamedDirectoryName && active.pointerTarget != null ->
+                    runCatching { deleteDirectoryContentsAndSelf(child) }
+            }
+        }
     }
 
     /** 仅用于识别旧 Host OAuth 遗留的 .oauth 伴生标记，保持旧受限凭据默认拒绝使用并可由用户显式删除。 */
-    internal fun isOAuthRestricted(sourceId: String, field: NamedSecretField): Boolean = oauthGuard(sourceId, field).exists()
+    internal fun isOAuthRestricted(sourceId: String, field: NamedSecretField): Boolean =
+        when (val resolved = resolveActiveDirectory(sourceId)) {
+            is ActiveDirectoryResolution.Resolved -> oauthGuardInDirectory(resolved.directory, field).exists()
+            ActiveDirectoryResolution.Corrupted -> {
+                val srcDir = sourceDirectory(sourceId)
+                srcDir.isDirectory && srcDir.listFiles().orEmpty().any { child ->
+                    child.isDirectory && oauthGuardInDirectory(child, field).exists()
+                }
+            }
+        }
 
-    internal fun namedState(sourceId: String, field: NamedSecretField): CredentialSecretState {
-        val file = namedFile(sourceId, field)
+    internal fun namedState(sourceId: String, field: NamedSecretField): CredentialSecretState =
+        when (val resolved = resolveActiveDirectory(sourceId)) {
+            is ActiveDirectoryResolution.Resolved -> namedStateInDirectory(sourceId, resolved.directory, field)
+            ActiveDirectoryResolution.Corrupted -> CredentialSecretState.Unavailable
+        }
+
+    private fun namedStateInDirectory(
+        sourceId: String,
+        directory: File,
+        field: NamedSecretField
+    ): CredentialSecretState {
+        val file = namedFileInDirectory(directory, field)
         return try {
-            val parent = requireNotNull(file.parentFile)
-            if (parent.exists() && !parent.isDirectory) return CredentialSecretState.Unavailable
+            if (directory.exists() && !directory.isDirectory) return CredentialSecretState.Unavailable
             if (!file.exists()) return CredentialSecretState.NotConfigured
-            val bytes = decrypt(file.readBytes(), sourceId, namedAad(field) + if (isOAuthRestricted(sourceId, field)) ":oauth" else "")
+            val restricted = oauthGuardInDirectory(directory, field).exists()
+            val bytes = decrypt(file.readBytes(), sourceId, namedAad(field) + if (restricted) ":oauth" else "")
             bytes.fill(0)
             CredentialSecretState.Configured
-        } catch (_: Exception) { CredentialSecretState.Unavailable }
+        } catch (_: Exception) {
+            CredentialSecretState.Unavailable
+        }
     }
 
     internal fun readNamed(sourceId: String, field: NamedSecretField): CredentialSecretReadResult {
+        val directory = when (val resolved = resolveActiveDirectory(sourceId)) {
+            is ActiveDirectoryResolution.Resolved -> resolved.directory
+            ActiveDirectoryResolution.Corrupted ->
+                return CredentialSecretReadResult.Unavailable(CredentialSecretFailure.StorageUnavailable)
+        }
         return try {
-            val file = namedFile(sourceId, field)
-            val parent = requireNotNull(file.parentFile)
-            if (parent.exists() && !parent.isDirectory) {
+            val file = namedFileInDirectory(directory, field)
+            if (directory.exists() && !directory.isDirectory) {
                 return CredentialSecretReadResult.Unavailable(CredentialSecretFailure.StorageUnavailable)
             }
             if (!file.exists()) return CredentialSecretReadResult.NotConfigured
-            val bytes = decrypt(file.readBytes(), sourceId, namedAad(field) + if (isOAuthRestricted(sourceId, field)) ":oauth" else "")
+            val restricted = oauthGuardInDirectory(directory, field).exists()
+            val bytes = decrypt(file.readBytes(), sourceId, namedAad(field) + if (restricted) ":oauth" else "")
             try {
                 CredentialSecretReadResult.Available(String(bytes, StandardCharsets.UTF_8))
-            } finally { bytes.fill(0) }
+            } finally {
+                bytes.fill(0)
+            }
         } catch (e: SecretReadException) {
             CredentialSecretReadResult.Unavailable(e.reason)
         } catch (_: Exception) {
@@ -166,28 +397,30 @@ class CredentialSecretStore internal constructor(
     }
 
     internal fun deleteNamed(sourceId: String, field: NamedSecretField) {
-        val file = namedFile(sourceId, field)
+        val directory = requireActiveDirectory(sourceId)
+        val pointerExists = File(sourceDirectory(sourceId), ActiveGenerationPointerFileName).exists()
+        val file = namedFileInDirectory(directory, field)
         try {
             Files.deleteIfExists(file.toPath())
             deleteTemporaryFiles(file)
-            val guard = oauthGuard(sourceId, field)
+            val guard = oauthGuardInDirectory(directory, field)
             Files.deleteIfExists(guard.toPath())
             deleteTemporaryFiles(guard)
-            removeEmptyParent(file.parentFile)
-            removeEmptyParent(sourceDirectory(sourceId))
+            if (!pointerExists) {
+                removeEmptyParent(directory)
+                removeEmptyParent(sourceDirectory(sourceId))
+            }
         } catch (e: Exception) {
             throw CredentialSecretStoreException(CredentialSecretFailure.StorageUnavailable, e)
         }
     }
 
-    private fun namedDirectory(sourceId: String): File {
-        validateSourceId(sourceId)
-        return File(sourceDirectory(sourceId), "named-v1")
-    }
-    private fun namedFile(sourceId: String, field: NamedSecretField): File =
-        File(namedDirectory(sourceId), field.id + "~" + field.type.name + ".secret")
-    private fun oauthGuard(sourceId: String, field: NamedSecretField): File =
-        File(namedDirectory(sourceId), field.id + "~" + field.type.name + ".oauth")
+    private fun namedFileInDirectory(directory: File, field: NamedSecretField): File =
+        File(directory, field.id + "~" + field.type.name + ".secret")
+
+    private fun oauthGuardInDirectory(directory: File, field: NamedSecretField): File =
+        File(directory, field.id + "~" + field.type.name + ".oauth")
+
     private fun namedAad(field: NamedSecretField): String = "named-v1:" + field.id + ":" + field.type.name
 
     fun deleteAll(sourceId: String) {
@@ -196,21 +429,25 @@ class CredentialSecretStore internal constructor(
         if (!directory.exists()) return
         try {
             if (!directory.isDirectory) throw GeneralSecurityException()
-            // 用户显式删除账户时，一并清理旧版本遗留的固定字段密文文件。
+            // 用户显式删除账户时，一并清理旧版本遗留的固定字段密文文件及多代际指针目录。
             LegacySecretFileNames.forEach { name ->
                 val file = File(directory, "$name.secret")
                 Files.deleteIfExists(file.toPath())
                 deleteTemporaryFiles(file)
             }
-            val named = namedDirectory(sourceId)
-            if (named.exists()) {
-                if (!named.isDirectory) throw GeneralSecurityException()
-                val entries = named.listFiles() ?: throw GeneralSecurityException()
-                entries.forEach { entry ->
-                    if (!entry.isFile || (!entry.name.endsWith(".secret") && !entry.name.endsWith(".oauth") && !entry.name.endsWith(".tmp"))) throw GeneralSecurityException()
-                    Files.deleteIfExists(entry.toPath())
+            val pointerFile = File(directory, ActiveGenerationPointerFileName)
+            Files.deleteIfExists(pointerFile.toPath())
+            deleteTemporaryFiles(pointerFile)
+
+            directory.listFiles().orEmpty().forEach { child ->
+                when {
+                    child.isDirectory && (
+                        child.name == LegacyNamedDirectoryName ||
+                            child.name.startsWith("gen-") ||
+                            child.name.startsWith("stage-")
+                        ) -> deleteDirectoryContentsAndSelf(child)
+                    child.isFile && child.name.endsWith(".tmp") -> Files.deleteIfExists(child.toPath())
                 }
-                Files.deleteIfExists(named.toPath())
             }
             val remaining = directory.listFiles() ?: throw GeneralSecurityException()
             if (remaining.isNotEmpty()) throw GeneralSecurityException()
@@ -218,6 +455,24 @@ class CredentialSecretStore internal constructor(
         } catch (e: Exception) {
             throw CredentialSecretStoreException(CredentialSecretFailure.StorageUnavailable, e)
         }
+    }
+
+    private fun deleteDirectoryContentsAndSelf(dir: File) {
+        if (!dir.exists()) return
+        if (!dir.isDirectory) throw GeneralSecurityException()
+        val entries = dir.listFiles() ?: throw GeneralSecurityException()
+        entries.forEach { entry ->
+            if (!entry.isFile || (
+                    !entry.name.endsWith(".secret") &&
+                        !entry.name.endsWith(".oauth") &&
+                        !entry.name.endsWith(".tmp")
+                    )
+            ) {
+                throw GeneralSecurityException()
+            }
+            Files.deleteIfExists(entry.toPath())
+        }
+        Files.deleteIfExists(dir.toPath())
     }
 
     private fun decrypt(envelopeBytes: ByteArray, sourceId: String, aadField: String): ByteArray {
@@ -352,6 +607,9 @@ class CredentialSecretStore internal constructor(
         private const val EnvelopeHeaderSize = 16
         private const val MaxEnvelopeBytes = 32 * 1024 * 1024
         private const val AadDomain = "flowtone.credential.secret.v1"
+        private const val LegacyNamedDirectoryName = "named-v1"
+        private const val ActiveGenerationPointerFileName = "active-v2.ptr"
+        private val GenerationDirectoryPattern = Regex("gen-[a-zA-Z0-9-]{8,64}")
         private val SafeSourceId = Regex("cs_[a-zA-Z0-9-]{8,128}")
         private val LegacySecretFileNames = listOf("password", "cookie")
 

@@ -80,13 +80,17 @@ class ManualLoginExecutionTest {
         val demoManifest = findRepoTestExtension("login-manual-demo").resolve("manifest.json").readText()
         val installed = installedFromManifest(demoManifest)
 
-        assertEquals(2, installed.descriptor.loginMethods.size)
-        assertTrue(installed.descriptor.loginMethods.all { it.isExecutableInCurrentHost })
+        assertEquals(3, installed.descriptor.loginMethods.size)
+        assertTrue(
+            installed.descriptor.loginMethods.all {
+                it.isExecutableInCurrentHost(installed.descriptor.networkPermissions)
+            }
+        )
 
         val platforms = ExtensionLoginMethodCatalog.aggregatePlatforms(listOf(installed))
         assertEquals(1, platforms.size)
         val methods = platforms.single().methods
-        assertEquals(2, methods.size)
+        assertEquals(3, methods.size)
         assertTrue(methods.all { it.executionAvailable })
         assertNotNull(methods[0].description)
 
@@ -544,11 +548,11 @@ class ManualLoginExecutionTest {
             )
         )
 
-        // 覆盖安装新版本（保留 installationInstanceId，但扩展版本变更为 0.2.0）
+        // 覆盖安装新版本（保留 installationInstanceId，但扩展版本变更为 0.3.0）
         val updatedManifest = findRepoTestExtension("login-manual-demo")
             .resolve("manifest.json")
             .readText()
-            .replace("\"0.1.0\"", "\"0.2.0\"")
+            .replace("\"0.2.0\"", "\"0.3.0\"")
         val updated = harness.installCustomManifest("login-manual-demo-v2", updatedManifest)
         assertEquals(demo.installationInstanceId, updated.installationInstanceId)
         assertNotEquals(demo.manifest.version, updated.manifest.version)

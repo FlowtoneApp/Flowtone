@@ -4,15 +4,215 @@ import ink.tenqui.flowtone.data.online.ExtensionRequirementLevel
 import java.net.URI
 import java.util.Locale
 
-enum class CredentialInjection { Cookie, Bearer }
+enum class CredentialInjection { Cookie, Bearer, Authorization }
 
 data class NamedCredentialRequestField(
     val id: String,
     val type: NamedSecretType,
     val required: Boolean,
     val injection: CredentialInjection,
-    val cookieName: String? = null
+    val cookieName: String? = null,
+    val scheme: String? = null
 )
+
+fun NamedCredentialRequestField.injectionDisplayLabel(): String = when (injection) {
+    CredentialInjection.Cookie -> "Cookie (${cookieName.orEmpty()})"
+    CredentialInjection.Bearer -> "Bearer"
+    CredentialInjection.Authorization -> "Authorization (${scheme.orEmpty()})"
+}
+
+internal object CredentialHttpHeaderRules {
+    val RfcCookieName = Regex("[!#\\$%&'*+.^_`|~0-9A-Za-z-]{1,128}")
+    val AuthorizationScheme = Regex("[A-Za-z][A-Za-z0-9._-]{0,31}")
+
+    fun isValidCookieName(value: String): Boolean =
+        value.length <= 128 && RfcCookieName.matches(value)
+
+    fun isValidAuthorizationScheme(value: String): Boolean =
+        value.isNotEmpty() &&
+            !value.any(Char::isISOControl) &&
+            AuthorizationScheme.matches(value)
+
+    fun isValidCookieOctet(c: Char): Boolean {
+        val code = c.code
+        return code == 0x21 ||
+            code in 0x23..0x2B ||
+            code in 0x2D..0x3A ||
+            code in 0x3C..0x5B ||
+            code in 0x5D..0x7E
+    }
+
+    fun isValidCookieValue(chars: CharArray, start: Int = 0, end: Int = chars.size): Boolean {
+        if (start < 0 || end > chars.size || start > end) return false
+        for (index in start until end) {
+            if (!isValidCookieOctet(chars[index])) return false
+        }
+        return true
+    }
+
+    fun isValidCookieValue(value: String): Boolean {
+        for (element in value) {
+            if (!isValidCookieOctet(element)) return false
+        }
+        return true
+    }
+
+    fun isValidAuthTokenSlice(chars: CharArray, start: Int = 0, end: Int = chars.size): Boolean {
+        if (start < 0 || end > chars.size || start >= end) return false
+        var paddingStarted = false
+        for (index in start until end) {
+            val c = chars[index]
+            if (c == '=') {
+                if (index == start) return false
+                paddingStarted = true
+            } else {
+                if (paddingStarted) return false
+                val allowed = c in 'A'..'Z' ||
+                    c in 'a'..'z' ||
+                    c in '0'..'9' ||
+                    c == '.' || c == '_' || c == '~' || c == '+' || c == '/' || c == '-'
+                if (!allowed) return false
+            }
+        }
+        return true
+    }
+
+    fun isValidAuthTokenValue(value: String): Boolean {
+        if (value.isEmpty()) return false
+        var paddingStarted = false
+        for (index in value.indices) {
+            val c = value[index]
+            if (c == '=') {
+                if (index == 0) return false
+                paddingStarted = true
+            } else {
+                if (paddingStarted) return false
+                val allowed = c in 'A'..'Z' ||
+                    c in 'a'..'z' ||
+                    c in '0'..'9' ||
+                    c == '.' || c == '_' || c == '~' || c == '+' || c == '/' || c == '-'
+                if (!allowed) return false
+            }
+        }
+        return true
+    }
+}
+
+/**
+ * 统一构造正式 CredentialGrant 与暂存登录身份验证的受管认证请求头，
+ * 确保两处执行完全一致的 Scheme 字符集、Token/Cookie 值格式与单头唯一性校验。
+ */
+internal class CredentialHttpHeaderAssembler {
+    private val cookieNames = LinkedHashSet<String>()
+    private val cookiePairs = ArrayList<String>()
+    private var authorizationHeader: String? = null
+
+    fun add(
+        actualType: NamedSecretType,
+        injection: CredentialInjection,
+        cookieName: String?,
+        scheme: String?,
+        secret: String
+    ) {
+        when (injection) {
+            CredentialInjection.Cookie -> {
+                if (actualType != NamedSecretType.Cookie ||
+                    scheme != null ||
+                    cookieName == null ||
+                    !CredentialHttpHeaderRules.isValidCookieName(cookieName) ||
+                    !cookieNames.add(cookieName) ||
+                    !CredentialHttpHeaderRules.isValidCookieValue(secret)
+                ) {
+                    throw CredentialResolutionException(CredentialResolutionError.CREDENTIAL_SCHEME_UNSUPPORTED)
+                }
+                cookiePairs += "$cookieName=$secret"
+            }
+            CredentialInjection.Bearer -> {
+                if (actualType != NamedSecretType.Token ||
+                    cookieName != null ||
+                    scheme != null ||
+                    authorizationHeader != null ||
+                    !CredentialHttpHeaderRules.isValidAuthTokenValue(secret)
+                ) {
+                    throw CredentialResolutionException(CredentialResolutionError.CREDENTIAL_SCHEME_UNSUPPORTED)
+                }
+                authorizationHeader = "Bearer $secret"
+            }
+            CredentialInjection.Authorization -> {
+                if (actualType != NamedSecretType.Token ||
+                    cookieName != null ||
+                    scheme == null ||
+                    !CredentialHttpHeaderRules.isValidAuthorizationScheme(scheme) ||
+                    authorizationHeader != null ||
+                    !CredentialHttpHeaderRules.isValidAuthTokenValue(secret)
+                ) {
+                    throw CredentialResolutionException(CredentialResolutionError.CREDENTIAL_SCHEME_UNSUPPORTED)
+                }
+                authorizationHeader = "$scheme $secret"
+            }
+        }
+    }
+
+    fun add(
+        actualType: NamedSecretType,
+        injection: CredentialInjection,
+        cookieName: String?,
+        scheme: String?,
+        secretChars: CharArray
+    ) {
+        when (injection) {
+            CredentialInjection.Cookie -> {
+                if (actualType != NamedSecretType.Cookie ||
+                    scheme != null ||
+                    cookieName == null ||
+                    !CredentialHttpHeaderRules.isValidCookieName(cookieName) ||
+                    !cookieNames.add(cookieName) ||
+                    !CredentialHttpHeaderRules.isValidCookieValue(secretChars)
+                ) {
+                    throw CredentialResolutionException(CredentialResolutionError.CREDENTIAL_SCHEME_UNSUPPORTED)
+                }
+                cookiePairs += "$cookieName=${String(secretChars)}"
+            }
+            CredentialInjection.Bearer -> {
+                if (actualType != NamedSecretType.Token ||
+                    cookieName != null ||
+                    scheme != null ||
+                    authorizationHeader != null ||
+                    !CredentialHttpHeaderRules.isValidAuthTokenSlice(secretChars)
+                ) {
+                    throw CredentialResolutionException(CredentialResolutionError.CREDENTIAL_SCHEME_UNSUPPORTED)
+                }
+                authorizationHeader = "Bearer ${String(secretChars)}"
+            }
+            CredentialInjection.Authorization -> {
+                if (actualType != NamedSecretType.Token ||
+                    cookieName != null ||
+                    scheme == null ||
+                    !CredentialHttpHeaderRules.isValidAuthorizationScheme(scheme) ||
+                    authorizationHeader != null ||
+                    !CredentialHttpHeaderRules.isValidAuthTokenSlice(secretChars)
+                ) {
+                    throw CredentialResolutionException(CredentialResolutionError.CREDENTIAL_SCHEME_UNSUPPORTED)
+                }
+                authorizationHeader = "$scheme ${String(secretChars)}"
+            }
+        }
+    }
+
+    fun build(requireAtLeastOneHeader: Boolean): CommittedCredentialHeaders {
+        if (requireAtLeastOneHeader && cookiePairs.isEmpty() && authorizationHeader == null) {
+            throw CredentialResolutionException(CredentialResolutionError.CREDENTIAL_MISSING)
+        }
+        val headers = LinkedHashMap<String, String>(2)
+        if (cookiePairs.isNotEmpty()) {
+            headers["Cookie"] = cookiePairs.joinToString("; ")
+        }
+        authorizationHeader?.let { value ->
+            headers["Authorization"] = value
+        }
+        return CommittedCredentialHeaders(headers)
+    }
+}
 
 /** 精确目标与字段声明不代表用户已经授予凭据权限。 */
 data class NamedCredentialRequestContract(
@@ -136,19 +336,36 @@ object CredentialRequestValidator {
                 when (field.injection) {
                     CredentialInjection.Cookie -> if (
                         field.type != NamedSecretType.Cookie ||
+                        field.scheme != null ||
                         field.cookieName == null ||
-                        !Regex("[!#\\$%&'*+.^_`|~0-9A-Za-z-]{1,128}").matches(field.cookieName) ||
+                        !CredentialHttpHeaderRules.isValidCookieName(field.cookieName) ||
                         !cookies.add(field.cookieName)
                     ) {
                         add(CredentialRequestViolation("$path.namedFields", "Cookie 映射非法或重复"))
                     }
-                    CredentialInjection.Bearer -> if (field.type != NamedSecretType.Token || field.cookieName != null) {
+                    CredentialInjection.Bearer -> if (
+                        field.type != NamedSecretType.Token ||
+                        field.cookieName != null ||
+                        field.scheme != null
+                    ) {
                         add(CredentialRequestViolation("$path.namedFields", "Bearer 映射非法"))
+                    }
+                    CredentialInjection.Authorization -> if (
+                        field.type != NamedSecretType.Token ||
+                        field.cookieName != null ||
+                        field.scheme == null ||
+                        !CredentialHttpHeaderRules.isValidAuthorizationScheme(field.scheme)
+                    ) {
+                        add(CredentialRequestViolation("$path.namedFields", "Authorization Scheme 映射非法"))
                     }
                 }
             }
-            if (named.fields.count { it.injection == CredentialInjection.Bearer } > 1) {
-                add(CredentialRequestViolation("$path.namedFields", "Bearer 映射重复"))
+            if (named.fields.count {
+                    it.injection == CredentialInjection.Bearer ||
+                        it.injection == CredentialInjection.Authorization
+                } > 1
+            ) {
+                add(CredentialRequestViolation("$path.namedFields", "Authorization 映射重复"))
             }
             if (request.id.length > CredentialRequestLimits.MaxIdLength || !SafeId.matches(request.id)) {
                 add(CredentialRequestViolation("$path.id", "ID 必须使用安全稳定字符且长度不超过上限"))

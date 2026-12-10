@@ -7,6 +7,7 @@ import ink.tenqui.flowtone.data.online.packageformat.ExtensionPackageSnapshotHan
 import ink.tenqui.flowtone.data.online.packageformat.InstalledExtension
 import ink.tenqui.flowtone.data.online.credential.CredentialAtLeastOneGroup
 import ink.tenqui.flowtone.data.online.credential.CredentialRequestDefinition
+import ink.tenqui.flowtone.data.online.credential.injectionDisplayLabel
 import ink.tenqui.flowtone.data.online.configuration.ConfigurationFieldType
 import ink.tenqui.flowtone.data.online.configuration.ConfigurationRequirementLevel
 import ink.tenqui.flowtone.data.online.permission.NetworkSecurity
@@ -88,7 +89,7 @@ internal fun extensionCredentialRequestPresentation(
         label = request.label,
         realm = contract.realm,
         fields = listOf("目标：${named.origin}") + named.fields.sortedBy { it.id }.map { field ->
-            val mapping = if (field.cookieName != null) "Cookie (${field.cookieName})" else "Bearer"
+            val mapping = field.injectionDisplayLabel()
             "${field.id} · ${field.type.name} · $mapping · ${if (field.required) "必需" else "可选"}"
         },
         requirement = request.effectiveRequirement,

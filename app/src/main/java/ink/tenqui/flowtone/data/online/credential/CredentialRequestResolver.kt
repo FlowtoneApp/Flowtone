@@ -63,8 +63,7 @@ internal class CredentialRequestResolver(
                     fail(CredentialResolutionError.CREDENTIAL_NOT_AUTHORIZED)
                 }
                 val available = sources.namedSecretFields(source.id).associateBy { it.field.id }
-                val cookies = mutableListOf<String>()
-                var bearer: String? = null
+                val headerAssembler = CredentialHttpHeaderAssembler()
                 for (field in named.fields.sortedBy { it.id }) {
                     val stored = available[field.id]
                     if (stored?.oauthRestricted == true) {
@@ -80,22 +79,15 @@ internal class CredentialRequestResolver(
                         }
                         is CredentialSecretReadResult.Unavailable -> fail(CredentialResolutionError.CREDENTIAL_UNAVAILABLE)
                     }
-                    when (field.injection) {
-                        CredentialInjection.Cookie -> {
-                            val name = field.cookieName ?: fail(CredentialResolutionError.CREDENTIAL_SCHEME_UNSUPPORTED)
-                            if (field.type != NamedSecretType.Cookie || !CookieValue.matches(secret)) fail(CredentialResolutionError.CREDENTIAL_SCHEME_UNSUPPORTED)
-                            cookies += "$name=$secret"
-                        }
-                        CredentialInjection.Bearer -> {
-                            if (field.type != NamedSecretType.Token || bearer != null || !BearerValue.matches(secret)) fail(CredentialResolutionError.CREDENTIAL_SCHEME_UNSUPPORTED)
-                            bearer = secret
-                        }
-                    }
+                    headerAssembler.add(
+                        actualType = field.type,
+                        injection = field.injection,
+                        cookieName = field.cookieName,
+                        scheme = field.scheme,
+                        secret = secret
+                    )
                 }
-                val headers = mutableMapOf<String, String>()
-                if (cookies.isNotEmpty()) headers["Cookie"] = cookies.joinToString("; ")
-                bearer?.let { headers["Authorization"] = "Bearer $it" }
-                CommittedCredentialHeaders(headers)
+                headerAssembler.build(requireAtLeastOneHeader = false)
             }
         } catch (e: CredentialResolutionException) {
             throw e
@@ -105,8 +97,4 @@ internal class CredentialRequestResolver(
     }
 
     private fun fail(code: CredentialResolutionError): Nothing = throw CredentialResolutionException(code)
-    private companion object {
-        val CookieValue = Regex("[\\x21\\x23-\\x2B\\x2D-\\x3A\\x3C-\\x5B\\x5D-\\x7E]*")
-        val BearerValue = Regex("[A-Za-z0-9._~+/-]+=*")
-    }
 }

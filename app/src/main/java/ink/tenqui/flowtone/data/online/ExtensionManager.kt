@@ -31,6 +31,7 @@ import ink.tenqui.flowtone.data.online.runtime.ExtensionResultCache
 import ink.tenqui.flowtone.data.online.runtime.ExtensionPrivateCache
 import ink.tenqui.flowtone.data.online.configuration.ExtensionConfigStore
 import ink.tenqui.flowtone.data.online.credential.AggregatedLoginPlatform
+import ink.tenqui.flowtone.data.online.credential.CredentialGrantRepository
 import ink.tenqui.flowtone.data.online.credential.CredentialGrantStore
 import ink.tenqui.flowtone.data.online.credential.CredentialRequestResolver
 import ink.tenqui.flowtone.data.online.credential.CredentialSourceRepository
@@ -39,6 +40,7 @@ import ink.tenqui.flowtone.data.online.credential.CredentialResolutionError
 import ink.tenqui.flowtone.data.online.credential.CredentialGrantLifecycleLocks
 import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodCatalog
 import ink.tenqui.flowtone.data.online.login.LoginExecutionCoordinator
+import ink.tenqui.flowtone.data.online.login.StagedLoginIdentityVerifier
 import ink.tenqui.flowtone.data.online.runtime.JavaScriptArtistAvatarExtension
 import ink.tenqui.flowtone.data.online.runtime.JavaScriptArtistMetadataExtension
 import ink.tenqui.flowtone.data.online.runtime.JavaScriptExtensionRuntime
@@ -156,13 +158,19 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
     private val configStore = ExtensionConfigStore.from(appContext)
     private val credentialGrantStore = CredentialGrantStore.from(appContext)
     private val credentialSourceRepository = CredentialSourceRepository.from(appContext)
+    private val credentialGrantRepository = CredentialGrantRepository(
+        credentialGrantStore,
+        credentialSourceRepository
+    )
     private val credentialRequestResolver = CredentialRequestResolver(
         credentialGrantStore, credentialSourceRepository
     ) { id -> installer.scan().firstOrNull { it.manifest.id == id } }
     internal val loginExecutionCoordinator = LoginExecutionCoordinator(
         sourceRepository = credentialSourceRepository,
         installedExtensions = ::installedExtensions,
-        onAccountContextChanged = ::invalidateCredentialContext
+        onAccountContextChanged = ::invalidateCredentialContext,
+        grantRepository = credentialGrantRepository,
+        identityVerifier = StagedLoginIdentityVerifier(gateway = gateway)
     )
     private val mutex = Mutex()
     private val accountContextGeneration = AtomicLong()
@@ -240,6 +248,9 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
                 check(installer.uninstall(retiredExtensionId)) { "无法清理已停用的内置调试扩展" }
             }
             configStore.delete(retiredExtensionId)
+            credentialSourceRepository.list().forEach { source ->
+                runCatching { credentialSourceRepository.recoverAccountSecretStorage(source.id) }
+            }
         }
         check(
             reloadRuntimeLocked(

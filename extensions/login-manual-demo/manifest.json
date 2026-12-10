@@ -2,9 +2,9 @@
   "formatVersion": 2,
   "id": "flowtone.test.login.manual",
   "name": "示例手动登录扩展",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "开发者 C",
-  "description": "用于验证阶段 6A 手动凭据登录闭环的独立纯登录测试扩展，支持整段 Cookie 提取与多字段手动录入，不内置于正式应用。",
+  "description": "用于验证阶段 6A/6B 手动凭据登录、声明式远程账户身份核验与已有账户凭据更新的独立纯登录测试扩展，不内置于正式应用。",
   "entry": "main.js",
   "capabilities": [],
   "loginMethods": [
@@ -97,6 +97,98 @@
           }
         ]
       }
+    },
+    {
+      "id": "manual_verified_session",
+      "realm": "music.example.com",
+      "platformName": "示例音乐平台 A",
+      "label": "带身份验证的凭据登录",
+      "description": "在本地提取凭据后向声明的 HTTPS 接口验证远程账户身份，并支持匹配更新同一远程账户凭据。",
+      "outputs": [
+        {
+          "id": "cookie.session_id",
+          "type": "cookie",
+          "required": true
+        },
+        {
+          "id": "cookie.csrf_token",
+          "type": "cookie",
+          "required": false
+        },
+        {
+          "id": "token.access",
+          "type": "token",
+          "required": false
+        }
+      ],
+      "identityVerification": {
+        "request": {
+          "url": "https://api.example.com/v1/me",
+          "method": "GET",
+          "headers": {
+            "Accept": "application/json"
+          },
+          "injections": [
+            {
+              "fieldId": "cookie.session_id",
+              "injection": "cookie",
+              "cookieName": "sid"
+            },
+            {
+              "fieldId": "token.access",
+              "injection": "bearer"
+            }
+          ]
+        },
+        "response": {
+          "accountId": "$.data.user.id",
+          "accountName": "$.data.user.display_name",
+          "avatar": "$.data.user.avatar_url"
+        }
+      },
+      "execution": {
+        "kind": "manual",
+        "inputs": [
+          {
+            "id": "cookie_header",
+            "label": "会话 Cookie",
+            "description": "粘贴包含 sid=... 的 Cookie 字符串（可选包含 csrf=...）",
+            "placeholder": "sid=...; csrf=...",
+            "secret": true,
+            "mapping": {
+              "kind": "cookie_header",
+              "cookieMappings": [
+                {
+                  "cookieName": "sid",
+                  "outputFieldId": "cookie.session_id"
+                },
+                {
+                  "cookieName": "csrf",
+                  "outputFieldId": "cookie.csrf_token"
+                }
+              ]
+            }
+          },
+          {
+            "id": "access_token",
+            "label": "访问令牌",
+            "description": "可选的 Bearer 访问令牌",
+            "placeholder": "选填",
+            "secret": true,
+            "mapping": {
+              "kind": "direct",
+              "outputFieldId": "token.access"
+            }
+          }
+        ]
+      }
     }
-  ]
+  ],
+  "permissions": {
+    "network": {
+      "origins": [
+        "https://api.example.com"
+      ]
+    }
+  }
 }

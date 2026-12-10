@@ -164,14 +164,27 @@ class CredentialGrantStore(private val directory: File) {
         val fields = buildSet {
             repeat(array.length()) { index ->
                 val item = array.getJSONObject(index)
-                require(item.keys().asSequence().toSet() == setOf("id", "type", "required", "injection", "cookieName"))
+                val itemKeys = item.keys().asSequence().toSet()
+                require(
+                    RequiredNamedFieldKeys.all { it in itemKeys } &&
+                        itemKeys.all { it in AllowedNamedFieldKeys }
+                )
                 require(listOf("id", "type", "injection").all { item.opt(it) is String })
                 require(item.opt("required") is Boolean && (item.isNull("cookieName") || item.opt("cookieName") is String))
-                require(add(NamedCredentialRequestField(
-                    item.getString("id"), NamedSecretType.valueOf(item.getString("type")), item.getBoolean("required"),
-                    CredentialInjection.valueOf(item.getString("injection")),
-                    if (item.isNull("cookieName")) null else item.getString("cookieName")
-                )))
+                require(!item.has("scheme") || item.isNull("scheme") || item.opt("scheme") is String)
+                val scheme = if (!item.has("scheme") || item.isNull("scheme")) null else item.getString("scheme")
+                require(
+                    add(
+                        NamedCredentialRequestField(
+                            id = item.getString("id"),
+                            type = NamedSecretType.valueOf(item.getString("type")),
+                            required = item.getBoolean("required"),
+                            injection = CredentialInjection.valueOf(item.getString("injection")),
+                            cookieName = if (item.isNull("cookieName")) null else item.getString("cookieName"),
+                            scheme = scheme
+                        )
+                    )
+                )
             }
         }
         return NamedCredentialRequestContract(json.getString("origin"), fields)
@@ -216,9 +229,15 @@ class CredentialGrantStore(private val directory: File) {
                 .put("named", grant.requestContract.named?.let { named ->
                     JSONObject().put("origin", named.origin).put("fields", JSONArray().also { array ->
                         named.fields.sortedBy { it.id }.forEach { field ->
-                            array.put(JSONObject().put("id", field.id).put("type", field.type.name)
-                                .put("required", field.required).put("injection", field.injection.name)
-                                .put("cookieName", field.cookieName ?: JSONObject.NULL))
+                            array.put(
+                                JSONObject()
+                                    .put("id", field.id)
+                                    .put("type", field.type.name)
+                                    .put("required", field.required)
+                                    .put("injection", field.injection.name)
+                                    .put("cookieName", field.cookieName ?: JSONObject.NULL)
+                                    .put("scheme", field.scheme ?: JSONObject.NULL)
+                            )
                         }
                     })
                 } ?: JSONObject.NULL)
@@ -265,6 +284,8 @@ class CredentialGrantStore(private val directory: File) {
         private val ContractKeys = setOf(
             "credentialType", "realm", "requestedFieldIds", "identityConstraints"
         )
+        private val RequiredNamedFieldKeys = setOf("id", "type", "required", "injection", "cookieName")
+        private val AllowedNamedFieldKeys = RequiredNamedFieldKeys + "scheme"
         private val Locks = java.util.concurrent.ConcurrentHashMap<String, Any>()
 
         private fun lockFor(directory: File): Any = Locks.computeIfAbsent(

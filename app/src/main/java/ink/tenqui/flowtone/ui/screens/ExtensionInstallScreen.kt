@@ -119,6 +119,7 @@ internal fun ExtensionInstallScreen(
             if (hasLoginMethods) {
                 ExtensionPreviewLoginMethodsSection(
                     methods = preview.loginMethods,
+                    networkPermissions = preview.networkPermissions,
                     modifier = pageScope.elementModifier(order++, orderCount).padding(top = 26.dp)
                 )
             }
@@ -419,6 +420,7 @@ private fun ExtensionPreviewCredentialsSection(
 @Composable
 private fun ExtensionPreviewLoginMethodsSection(
     methods: List<ExtensionLoginMethodDeclaration>,
+    networkPermissions: Set<ink.tenqui.flowtone.data.online.permission.NetworkOriginPermission>,
     modifier: Modifier = Modifier
 ) {
     OptionGroup(title = "登录方式声明 · ${methods.size} 项", modifier = modifier) {
@@ -426,7 +428,11 @@ private fun ExtensionPreviewLoginMethodsSection(
             methods.forEachIndexed { index, method ->
                 Column {
                     Text(method.label, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                    val modeSummary = if (method.isExecutableInCurrentHost) "手动录入凭据" else "仅登记入口，暂不可执行"
+                    val modeSummary = when {
+                        !method.isExecutableInCurrentHost(networkPermissions) -> "仅登记入口，暂不可执行"
+                        method.identityVerification != null -> "手动录入凭据 · 支持远程身份核验"
+                        else -> "手动录入凭据"
+                    }
                     Text(
                         "平台：${method.platformName} · $modeSummary",
                         style = MaterialTheme.typography.bodySmall,

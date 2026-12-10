@@ -30,27 +30,51 @@ class CredentialSourceStore(
     internal fun allocateUniqueId(): String =
         generateUniqueId(readSources().mapTo(hashSetOf()) { it.id })
 
-    internal fun createWithId(id: String, input: CredentialSourceInput): CredentialSource {
+    internal fun createWithId(
+        id: String,
+        input: CredentialSourceInput,
+        remoteIdentity: VerifiedRemoteAccountIdentity? = null
+    ): CredentialSource {
         val normalized = input.normalized()
         CredentialSourceValidator.requireValid(normalized)
         val existing = readSources()
         require(existing.none { it.id == id }) { "凭据 ID 已存在" }
-        return createInternal(id = id, normalized = normalized, existing = existing)
+        return createInternal(
+            id = id,
+            normalized = normalized,
+            remoteIdentity = remoteIdentity,
+            existing = existing
+        )
     }
 
     private fun createInternal(
         id: String,
         normalized: CredentialSourceInput,
-        existing: List<CredentialSource>
+        existing: List<CredentialSource>,
+        remoteIdentity: VerifiedRemoteAccountIdentity? = null
     ): CredentialSource {
         val source = CredentialSource(
             id = id,
             label = normalized.label,
-            realm = normalized.realm
+            realm = normalized.realm,
+            remoteIdentity = remoteIdentity
         )
         CredentialSourceValidator.requireValid(source)
         writeSources(existing + source)
         return source
+    }
+
+    internal fun updateRemoteIdentity(
+        id: String,
+        remoteIdentity: VerifiedRemoteAccountIdentity
+    ): CredentialSource {
+        val existing = readSources()
+        val current = existing.firstOrNull { it.id == id } ?: throw NoSuchElementException("凭据不存在")
+        require(!current.isLegacyUnsupported) { "旧版固定凭据不可更新远程身份" }
+        val updated = current.copy(remoteIdentity = remoteIdentity)
+        CredentialSourceValidator.requireValid(updated)
+        writeSources(existing.map { if (it.id == id) updated else it })
+        return updated
     }
 
     fun update(id: String, input: CredentialSourceInput): CredentialSource {
@@ -105,14 +129,51 @@ class CredentialSourceStore(
             val endpoint = legacyPublicFields["endpoint"] ?: return@runCatching null
             if (!isValidLegacyEndpoint(endpoint)) return@runCatching null
         }
+        val remoteIdentity = if (rawType == GenericAccountType &&
+            json.has("remoteIdentity") &&
+            !json.isNull("remoteIdentity")
+        ) {
+            parseRemoteIdentity(json.getJSONObject("remoteIdentity"))
+        } else {
+            null
+        }
         CredentialSource(
             id = json.getString("id"),
             label = json.getString("label"),
             realm = json.optString("realm").takeIf(String::isNotBlank),
+            remoteIdentity = remoteIdentity,
             legacyType = rawType.takeIf { it != GenericAccountType },
             legacyPublicFields = legacyPublicFields
         ).takeIf { CredentialSourceValidator.validate(it).isEmpty() }
     }.getOrNull()
+
+    private fun parseRemoteIdentity(json: JSONObject): VerifiedRemoteAccountIdentity {
+        val allowedKeys = setOf(
+            "remoteAccountId",
+            "displayName",
+            "avatarUrl",
+            "verifiedAtEpochMillis",
+            "verifiedByExtensionId",
+            "verifiedByLoginMethodId"
+        )
+        require(json.keys().asSequence().all { it in allowedKeys }) { "未知远程账户身份字段" }
+        return VerifiedRemoteAccountIdentity(
+            remoteAccountId = json.getString("remoteAccountId"),
+            displayName = if (json.has("displayName") && !json.isNull("displayName")) {
+                json.getString("displayName")
+            } else {
+                null
+            },
+            avatarUrl = if (json.has("avatarUrl") && !json.isNull("avatarUrl")) {
+                json.getString("avatarUrl")
+            } else {
+                null
+            },
+            verifiedAtEpochMillis = json.getLong("verifiedAtEpochMillis"),
+            verifiedByExtensionId = json.getString("verifiedByExtensionId"),
+            verifiedByLoginMethodId = json.getString("verifiedByLoginMethodId")
+        )
+    }
 
     private fun writeSources(sources: List<CredentialSource>) {
         sources.forEach(CredentialSourceValidator::requireValid)
@@ -126,6 +187,16 @@ class CredentialSourceStore(
                         put("type", source.legacyType ?: GenericAccountType)
                         put("label", source.label)
                         source.realm?.let { put("realm", it) }
+                        source.remoteIdentity?.let { identity ->
+                            put("remoteIdentity", JSONObject().apply {
+                                put("remoteAccountId", identity.remoteAccountId)
+                                identity.displayName?.let { put("displayName", it) }
+                                identity.avatarUrl?.let { put("avatarUrl", it) }
+                                put("verifiedAtEpochMillis", identity.verifiedAtEpochMillis)
+                                put("verifiedByExtensionId", identity.verifiedByExtensionId)
+                                put("verifiedByLoginMethodId", identity.verifiedByLoginMethodId)
+                            })
+                        }
                         put("publicFields", JSONObject().apply {
                             source.legacyPublicFields.forEach { (field, value) -> put(field, value) }
                         })

@@ -5,32 +5,24 @@ import android.content.Context
 import android.content.ContextWrapper
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -57,7 +49,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import ink.tenqui.flowtone.app.ExtensionDiscardChangesConfirmation
 import ink.tenqui.flowtone.data.online.ExtensionManager
-import ink.tenqui.flowtone.data.online.credential.CredentialSource
+import ink.tenqui.flowtone.data.online.credential.CredentialGrantRepository
 import ink.tenqui.flowtone.data.online.credential.CredentialSourceRepository
 import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodIdentity
 import ink.tenqui.flowtone.data.online.credential.ManualLoginInputMapping
@@ -71,18 +63,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/**
- * 面向普通用户的手动登录界面头部文案。
- * 严禁直接包含内部 realm、CredentialSource ID、NamedSecretField 内部 ID 或字段映射结构。
- */
-internal data class ManualLoginHeaderPresentation(
-    val platformName: String,
-    val methodTitle: String,
-    val providerLine: String,
-    val methodDescription: String?,
-    val localHandlingNotice: String
-)
-
 internal data class ManualLoginInputPresentation(
     val inputKey: String,
     val label: String,
@@ -90,23 +70,6 @@ internal data class ManualLoginInputPresentation(
     val description: String?,
     val placeholder: String?,
     val secret: Boolean
-)
-
-internal data class ManualLoginCompletionPresentation(
-    val title: String,
-    val accountLabel: String,
-    val platformName: String,
-    val summaryText: String
-)
-
-internal fun buildManualLoginHeaderPresentation(
-    contract: BoundManualLoginContract
-): ManualLoginHeaderPresentation = ManualLoginHeaderPresentation(
-    platformName = contract.platformName,
-    methodTitle = contract.displayTitle,
-    providerLine = "由 ${contract.extensionAuthor} 提供 · 来源扩展：${contract.extensionName}",
-    methodDescription = contract.methodDescription,
-    localHandlingNotice = "输入内容仅在本地解析并加密保存，不会启动扩展脚本、发起网络请求或自动向任何扩展授权。"
 )
 
 internal fun buildManualLoginInputPresentations(
@@ -131,32 +94,6 @@ internal fun buildManualLoginInputPresentations(
     }
 }
 
-internal fun buildManualLoginCompletionPresentation(
-    contract: BoundManualLoginContract,
-    savedAccount: CredentialSource
-): ManualLoginCompletionPresentation = ManualLoginCompletionPresentation(
-    title = "凭据已保存",
-    accountLabel = savedAccount.label,
-    platformName = contract.platformName,
-    summaryText = "已创建新账户“${savedAccount.label}”（所属平台：${contract.platformName}）。" +
-        "当前凭据仅完成本地格式校验与加密存储，未向远程平台验证账户身份，也未自动向任何扩展授予访问权限。"
-)
-
-internal fun eligibleExtensionsForSavedAccount(
-    savedAccount: CredentialSource,
-    installedExtensions: List<InstalledExtension>,
-    sourceRepository: CredentialSourceRepository
-): List<InstalledExtension> {
-    if (savedAccount.isLegacyUnsupported) return emptyList()
-    return installedExtensions
-        .filter { installed ->
-            installed.descriptor.credentialRequests.any { request ->
-                sourceRepository.match(savedAccount, request).fullyReady
-            }
-        }
-        .sortedBy { it.manifest.name.lowercase() }
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun CredentialManualLoginScreen(
@@ -177,6 +114,7 @@ internal fun CredentialManualLoginScreen(
     val extensionManager = remember(context) { ExtensionManager.get(context) }
     val coordinator = remember(extensionManager) { extensionManager.loginExecutionCoordinator }
     val sourceRepository = remember(context) { CredentialSourceRepository.from(context) }
+    val grantRepository = remember(context) { CredentialGrantRepository.from(context) }
     val runtimeState by extensionManager.runtimeState.collectAsState()
     val executionState by coordinator.state.collectAsState()
 
@@ -188,12 +126,19 @@ internal fun CredentialManualLoginScreen(
     var savingAccount by remember(methodIdentity) { mutableStateOf(false) }
     var exitingByUserCancel by remember(methodIdentity) { mutableStateOf(false) }
     var retainedHeader by remember(methodIdentity) { mutableStateOf<ManualLoginHeaderPresentation?>(null) }
-    var eligibleExtensions by remember(methodIdentity) { mutableStateOf<List<InstalledExtension>>(emptyList()) }
+    var retainedSaveForm by remember(methodIdentity) {
+        mutableStateOf<LoginExecutionState.AwaitingSaveConfirmation?>(null)
+    }
+    var eligibleItems by remember(methodIdentity) { mutableStateOf<List<LoginEligibleExtensionItem>>(emptyList()) }
 
     // 敏感输入缓冲仅驻留于当前 Composable 内存周期，禁止使用 rememberSaveable / Bundle / SavedStateHandle。
     val inputStates = remember(currentTaskId) { mutableMapOf<String, TextFieldState>() }
     val secretVisibility = remember(currentTaskId) { mutableStateMapOf<String, Boolean>() }
     var accountNameDraft by remember(currentTaskId) { mutableStateOf("") }
+    var saveModeSelection by remember(currentTaskId) {
+        mutableStateOf<LoginSaveModeSelection>(LoginSaveModeSelection.SaveAsNew)
+    }
+    var initializedConfirmationForTask by remember(currentTaskId) { mutableStateOf(false) }
 
     fun fieldStateFor(inputKey: String): TextFieldState =
         inputStates.getOrPut(inputKey) { TextFieldState() }
@@ -204,6 +149,7 @@ internal fun CredentialManualLoginScreen(
         }
         secretVisibility.clear()
         accountNameDraft = ""
+        initializedConfirmationForTask = false
     }
 
     LaunchedEffect(methodIdentity) {
@@ -211,12 +157,15 @@ internal fun CredentialManualLoginScreen(
         currentTaskId = coordinator.startLogin(methodIdentity)
     }
 
-    // 缓存最近一次非敏感头部展示信息，使退场动画期间保持平滑连续而不保留任何敏感文本。
-    val activeContract = when (val state = executionState) {
-        is LoginExecutionState.Interacting -> state.contract.takeIf { state.taskId == currentTaskId }
-        is LoginExecutionState.AwaitingSaveConfirmation -> state.contract.takeIf { state.taskId == currentTaskId }
-        is LoginExecutionState.Saving -> state.contract.takeIf { state.taskId == currentTaskId }
-        is LoginExecutionState.Completed -> state.contract.takeIf { state.taskId == currentTaskId }
+    val stateForCurrentTask = executionState.takeIf { extractStateTaskId(it) == currentTaskId }
+
+    val activeContract = when (val state = stateForCurrentTask) {
+        is LoginExecutionState.Interacting -> state.contract
+        is LoginExecutionState.VerifyingIdentity -> state.contract
+        is LoginExecutionState.IdentityVerificationFailed -> state.contract
+        is LoginExecutionState.AwaitingSaveConfirmation -> state.contract
+        is LoginExecutionState.Saving -> state.contract
+        is LoginExecutionState.Completed -> state.contract
         else -> null
     }
     LaunchedEffect(activeContract) {
@@ -225,20 +174,32 @@ internal fun CredentialManualLoginScreen(
         }
     }
 
-    val completedAccount = (executionState as? LoginExecutionState.Completed)
-        ?.takeIf { it.taskId == currentTaskId }
-        ?.savedAccount
+    val awaitingConfirmation = stateForCurrentTask as? LoginExecutionState.AwaitingSaveConfirmation
+    LaunchedEffect(awaitingConfirmation) {
+        if (awaitingConfirmation != null) {
+            retainedSaveForm = awaitingConfirmation
+            if (!initializedConfirmationForTask) {
+                saveModeSelection = defaultLoginSaveModeSelection(awaitingConfirmation.matchedAccounts)
+                if (accountNameDraft.isBlank()) {
+                    accountNameDraft = awaitingConfirmation.verifiedIdentity?.displayName.orEmpty()
+                }
+                initializedConfirmationForTask = true
+            }
+        }
+    }
 
-    LaunchedEffect(completedAccount?.id, runtimeState.generation) {
+    val completedAccount = (stateForCurrentTask as? LoginExecutionState.Completed)?.savedAccount
+    LaunchedEffect(completedAccount?.id, runtimeState.generation, runtimeState.accountContextGeneration) {
         val saved = completedAccount
-        if (saved == null) {
-            eligibleExtensions = emptyList()
+        eligibleItems = if (saved == null) {
+            emptyList()
         } else {
-            eligibleExtensions = withContext(Dispatchers.IO) {
-                eligibleExtensionsForSavedAccount(
+            withContext(Dispatchers.IO) {
+                buildLoginEligibleExtensionItems(
                     savedAccount = saved,
                     installedExtensions = extensionManager.installedExtensions(),
-                    sourceRepository = sourceRepository
+                    sourceRepository = sourceRepository,
+                    grantRepository = grantRepository
                 )
             }
         }
@@ -277,7 +238,6 @@ internal fun CredentialManualLoginScreen(
     }
 
     val hasAnyTypedInput = inputStates.values.any { it.text.isNotEmpty() } || accountNameDraft.isNotBlank()
-    val stateForCurrentTask = executionState.takeIf { extractStateTaskId(it) == currentTaskId }
 
     fun requestBack() {
         if (savingAccount || submittingInputs || stateForCurrentTask is LoginExecutionState.Saving) {
@@ -288,11 +248,15 @@ internal fun CredentialManualLoginScreen(
                 onDiscardChangesConfirmationChange(null)
                 onFinish()
             }
+            is LoginExecutionState.VerifyingIdentity -> {
+                cancelNowAndNavigateBack()
+            }
+            is LoginExecutionState.IdentityVerificationFailed,
             is LoginExecutionState.AwaitingSaveConfirmation -> {
                 onDiscardChangesConfirmationChange(
                     ExtensionDiscardChangesConfirmation(
                         title = "取消登录？",
-                        message = "当前尚未保存的凭据将被清除，不会创建任何账户。",
+                        message = "当前尚未保存的凭据将被清除，不会创建或修改任何账户。",
                         onKeepEditing = { onDiscardChangesConfirmationChange(null) },
                         onDiscard = ::cancelNowAndNavigateBack
                     )
@@ -354,7 +318,7 @@ internal fun CredentialManualLoginScreen(
                 submittingInputs = false
             }
             if (accepted) {
-                // 已成功提取至协调器暂存槽，立即擦除输入框明文副本；若用户点击“返回修改”可重新录入。
+                initializedConfirmationForTask = false
                 inputStates.values.forEach { state ->
                     state.edit { replace(0, length, "") }
                 }
@@ -362,15 +326,21 @@ internal fun CredentialManualLoginScreen(
         }
     }
 
-    fun confirmSave() {
+    fun confirmCommitAction() {
         if (savingAccount || currentTaskId == 0L) return
         val taskId = currentTaskId
+        val mode = saveModeSelection
         val draftName = accountNameDraft
         savingAccount = true
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    coordinator.confirmSaveNewAccount(taskId, draftName)
+                    when (mode) {
+                        is LoginSaveModeSelection.UpdateExisting ->
+                            coordinator.confirmUpdateExistingAccount(taskId, mode.sourceId)
+                        LoginSaveModeSelection.SaveAsNew ->
+                            coordinator.confirmSaveNewAccount(taskId, draftName)
+                    }
                 }
             } finally {
                 savingAccount = false
@@ -406,292 +376,121 @@ internal fun CredentialManualLoginScreen(
                     val header = buildManualLoginHeaderPresentation(current.contract)
                     val inputs = buildManualLoginInputPresentations(current.contract)
                     item(key = "header") {
-                        ManualLoginHeaderCard(
+                        CredentialLoginHeaderCard(
                             header = header,
                             modifier = pageScope.elementModifier(0, 2)
                         )
                     }
                     item(key = "inputs") {
-                        OptionGroup(
-                            title = "录入凭据",
+                        ManualLoginInputFormGroup(
+                            inputs = inputs,
+                            fieldStateFor = ::fieldStateFor,
+                            secretVisibility = secretVisibility,
+                            errorInputId = current.errorInputId,
+                            validationError = current.validationError,
+                            submittingInputs = submittingInputs,
                             modifier = pageScope.elementModifier(1, 2)
-                        ) {
-                            inputs.forEachIndexed { index, input ->
-                                key(input.inputKey) {
-                                    val fieldState = fieldStateFor(input.inputKey)
-                                    val isFieldError = current.errorInputId == input.inputKey &&
-                                        current.validationError != null
-                                    val visible = secretVisibility[input.inputKey] == true
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(top = if (index == 0) 4.dp else 14.dp)
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                text = input.label,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                fontWeight = FontWeight.Medium,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            Text(
-                                                text = input.requirementLabel,
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = if (input.requirementLabel == "必填") {
-                                                    MaterialTheme.colorScheme.primary
-                                                } else {
-                                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                                }
-                                            )
-                                        }
-                                        input.description?.let { desc ->
-                                            Text(
-                                                text = desc,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.padding(top = 3.dp)
-                                            )
-                                        }
-                                        if (input.secret) {
-                                            OutlinedSecureTextField(
-                                                state = fieldState,
-                                                label = { Text(input.label) },
-                                                placeholder = input.placeholder?.let { hint ->
-                                                    { Text(hint, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                                                },
-                                                textObfuscationMode = if (visible) {
-                                                    TextObfuscationMode.Visible
-                                                } else {
-                                                    TextObfuscationMode.Hidden
-                                                },
-                                                trailingIcon = {
-                                                    TextButton(
-                                                        onClick = {
-                                                            secretVisibility[input.inputKey] = !visible
-                                                        },
-                                                        enabled = !submittingInputs
-                                                    ) {
-                                                        Text(if (visible) "隐藏" else "显示")
-                                                    }
-                                                },
-                                                isError = isFieldError,
-                                                supportingText = if (isFieldError) {
-                                                    { Text(current.validationError.orEmpty()) }
-                                                } else {
-                                                    null
-                                                },
-                                                enabled = !submittingInputs,
-                                                modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
-                                            )
-                                        } else {
-                                            OutlinedTextField(
-                                                state = fieldState,
-                                                label = { Text(input.label) },
-                                                placeholder = input.placeholder?.let { hint ->
-                                                    { Text(hint, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                                                },
-                                                lineLimits = TextFieldLineLimits.MultiLine(
-                                                    minHeightInLines = 1,
-                                                    maxHeightInLines = 4
-                                                ),
-                                                isError = isFieldError,
-                                                supportingText = if (isFieldError) {
-                                                    { Text(current.validationError.orEmpty()) }
-                                                } else {
-                                                    null
-                                                },
-                                                enabled = !submittingInputs,
-                                                modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
-                                            )
-                                        }
-                                    }
+                        )
+                    }
+                }
+
+                is LoginExecutionState.VerifyingIdentity -> {
+                    val header = buildManualLoginHeaderPresentation(current.contract)
+                    item(key = "header") {
+                        CredentialLoginHeaderCard(
+                            header = header,
+                            modifier = pageScope.elementModifier(0, 2)
+                        )
+                    }
+                    item(key = "verifying") {
+                        CredentialIdentityVerifyingCard(
+                            platformName = header.platformName,
+                            modifier = pageScope.elementModifier(1, 2)
+                        )
+                    }
+                }
+
+                is LoginExecutionState.IdentityVerificationFailed -> {
+                    val header = buildManualLoginHeaderPresentation(current.contract)
+                    item(key = "header") {
+                        CredentialLoginHeaderCard(
+                            header = header,
+                            modifier = pageScope.elementModifier(0, 2)
+                        )
+                    }
+                    item(key = "verify-failed") {
+                        CredentialIdentityVerificationFailedCard(
+                            failureKind = current.failureKind,
+                            userMessage = current.userMessage,
+                            onRetryVerification = {
+                                if (currentTaskId != 0L) {
+                                    coordinator.retryIdentityVerification(currentTaskId)
                                 }
-                            }
-                            if (current.validationError != null && current.errorInputId == null) {
-                                Text(
-                                    text = current.validationError,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.padding(top = 10.dp)
-                                )
-                            }
-                        }
+                            },
+                            onReturnToEditing = {
+                                if (currentTaskId != 0L) {
+                                    initializedConfirmationForTask = false
+                                    coordinator.returnToInputEditing(currentTaskId)
+                                }
+                            },
+                            modifier = pageScope.elementModifier(1, 2)
+                        )
                     }
                 }
 
                 is LoginExecutionState.AwaitingSaveConfirmation,
                 is LoginExecutionState.Saving -> {
+                    val formState = (current as? LoginExecutionState.AwaitingSaveConfirmation)
+                        ?: retainedSaveForm
                     val contract = (current as? LoginExecutionState.AwaitingSaveConfirmation)?.contract
                         ?: (current as LoginExecutionState.Saving).contract
-                    val validationError = (current as? LoginExecutionState.AwaitingSaveConfirmation)?.validationError
                     val isBusy = savingAccount || current is LoginExecutionState.Saving
                     val header = buildManualLoginHeaderPresentation(contract)
-
-                    item(key = "header") {
-                        ManualLoginHeaderCard(
-                            header = header,
-                            modifier = pageScope.elementModifier(0, 2)
-                        )
-                    }
-                    item(key = "save-account") {
-                        OptionGroup(
-                            title = "保存为新账户",
-                            modifier = pageScope.elementModifier(1, 2)
-                        ) {
-                            Text(
-                                text = "已完成本地凭据格式提取，尚未经过远程平台身份验证；请为新账户命名后保存。保存后不会自动向任何扩展授予访问权限。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            OutlinedTextField(
-                                value = accountNameDraft,
-                                onValueChange = { accountNameDraft = it },
-                                label = { Text("账户名称") },
-                                placeholder = { Text("例如：${contract.platformName} 账户") },
-                                isError = validationError != null,
-                                supportingText = {
-                                    Text(
-                                        validationError ?: "用于区分你保存的不同平台账户（1–80 个字符）"
-                                    )
-                                },
-                                singleLine = true,
-                                enabled = !isBusy,
-                                modifier = Modifier.fillMaxWidth().padding(top = 12.dp)
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                                horizontalArrangement = Arrangement.End
-                            ) {
-                                TextButton(
-                                    onClick = {
-                                        if (currentTaskId != 0L) {
-                                            coordinator.returnToInputEditing(currentTaskId)
-                                        }
-                                    },
-                                    enabled = !isBusy
-                                ) {
-                                    Text("重新录入凭据")
-                                }
+                    val candidates = buildMatchedAccountCandidatePresentations(
+                        contract = contract,
+                        matchedAccounts = formState?.matchedAccounts.orEmpty()
+                    )
+                    credentialLoginSaveConfirmationItems(
+                        pageScope = pageScope,
+                        header = header,
+                        verifiedIdentity = formState?.verifiedIdentity,
+                        candidatePresentations = candidates,
+                        saveModeSelection = saveModeSelection,
+                        onSaveModeChange = { saveModeSelection = it },
+                        accountNameDraft = accountNameDraft,
+                        onAccountNameChange = { accountNameDraft = it },
+                        validationError = (current as? LoginExecutionState.AwaitingSaveConfirmation)?.validationError,
+                        isBusy = isBusy,
+                        onReturnToInputEditing = {
+                            if (currentTaskId != 0L) {
+                                initializedConfirmationForTask = false
+                                coordinator.returnToInputEditing(currentTaskId)
                             }
                         }
-                    }
+                    )
                 }
 
                 is LoginExecutionState.Completed -> {
                     val completion = buildManualLoginCompletionPresentation(
                         contract = current.contract,
-                        savedAccount = current.savedAccount
+                        savedAccount = current.savedAccount,
+                        outcomeKind = current.outcomeKind
                     )
-                    val totalGroups = if (eligibleExtensions.isNotEmpty()) 2 else 1
-                    item(key = "completed-summary") {
-                        OptionGroup(
-                            title = completion.title,
-                            modifier = pageScope.elementModifier(0, totalGroups)
-                        ) {
-                            Text(
-                                text = completion.accountLabel,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "所属平台：${completion.platformName}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(top = 4.dp)
-                            )
-                            Text(
-                                text = completion.summaryText,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(top = 10.dp)
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                                horizontalArrangement = Arrangement.End
-                            ) {
-                                TextButton(
-                                    onClick = { onOpenAccountDetail(current.savedAccount.id) }
-                                ) {
-                                    Text("查看账户详情")
-                                }
-                            }
-                        }
-                    }
-
-                    if (eligibleExtensions.isNotEmpty()) {
-                        item(key = "eligible-extensions") {
-                            OptionGroup(
-                                title = "可手动授权的扩展",
-                                modifier = pageScope.elementModifier(1, totalGroups)
-                            ) {
-                                Text(
-                                    text = "以下已安装扩展的凭据请求与此账户匹配。如需允许扩展使用此账户，请前往对应扩展的凭据授权页面手动确认。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(bottom = 8.dp)
-                                )
-                                eligibleExtensions.forEachIndexed { index, installed ->
-                                    key(installed.manifest.id) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(vertical = 10.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Surface(
-                                                shape = RoundedCornerShape(14.dp),
-                                                color = MaterialTheme.colorScheme.surfaceContainer,
-                                                modifier = Modifier.size(42.dp)
-                                            ) {
-                                                Box(contentAlignment = Alignment.Center) {
-                                                    ExtensionInstalledIcon(
-                                                        installed = installed,
-                                                        modifier = Modifier.size(24.dp)
-                                                    )
-                                                }
-                                            }
-                                            Spacer(Modifier.width(12.dp))
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = installed.manifest.name,
-                                                    style = MaterialTheme.typography.bodyLarge,
-                                                    fontWeight = FontWeight.Medium,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                                Text(
-                                                    text = "尚未授权",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    modifier = Modifier.padding(top = 2.dp)
-                                                )
-                                            }
-                                            TextButton(
-                                                onClick = { onOpenExtensionCredentialGrants(installed) }
-                                            ) {
-                                                Text("前往凭据授权")
-                                            }
-                                        }
-                                    }
-                                    if (index != eligibleExtensions.lastIndex) {
-                                        HorizontalDivider(
-                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .45f)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    credentialLoginCompletedItems(
+                        pageScope = pageScope,
+                        completion = completion,
+                        savedAccountId = current.savedAccount.id,
+                        eligibleExtensionItems = eligibleItems,
+                        onOpenAccountDetail = onOpenAccountDetail,
+                        onOpenExtensionCredentialGrants = onOpenExtensionCredentialGrants
+                    )
                 }
 
                 is LoginExecutionState.Cancelled -> {
                     val snapshotHeader = retainedHeader
                     if (exitingByUserCancel && snapshotHeader != null) {
                         item(key = "exiting-header") {
-                            ManualLoginHeaderCard(
+                            CredentialLoginHeaderCard(
                                 header = snapshotHeader,
                                 modifier = pageScope.elementModifier(0, 1)
                             )
@@ -743,7 +542,7 @@ internal fun CredentialManualLoginScreen(
 
         when (val current = stateForCurrentTask) {
             is LoginExecutionState.Interacting -> {
-                ManualLoginBottomBar {
+                CredentialLoginBottomBar {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -766,10 +565,23 @@ internal fun CredentialManualLoginScreen(
                 }
             }
 
+            is LoginExecutionState.VerifyingIdentity,
+            is LoginExecutionState.IdentityVerificationFailed -> {
+                CredentialLoginBottomBar {
+                    OutlinedButton(
+                        onClick = ::cancelNowAndNavigateBack,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)
+                    ) {
+                        Text("取消登录")
+                    }
+                }
+            }
+
             is LoginExecutionState.AwaitingSaveConfirmation,
             is LoginExecutionState.Saving -> {
                 val isBusy = savingAccount || current is LoginExecutionState.Saving
-                ManualLoginBottomBar {
+                val isUpdatingExisting = saveModeSelection is LoginSaveModeSelection.UpdateExisting
+                CredentialLoginBottomBar {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -782,18 +594,25 @@ internal fun CredentialManualLoginScreen(
                             Text("取消")
                         }
                         Button(
-                            onClick = ::confirmSave,
+                            onClick = ::confirmCommitAction,
                             enabled = !isBusy,
                             modifier = Modifier.weight(1.4f).heightIn(min = 50.dp)
                         ) {
-                            Text(if (isBusy) "正在保存…" else "保存凭据")
+                            Text(
+                                when {
+                                    isBusy && isUpdatingExisting -> "正在更新…"
+                                    isBusy -> "正在保存…"
+                                    isUpdatingExisting -> "更新账户凭据"
+                                    else -> "保存新账户"
+                                }
+                            )
                         }
                     }
                 }
             }
 
             is LoginExecutionState.Completed -> {
-                ManualLoginBottomBar {
+                CredentialLoginBottomBar {
                     Button(
                         onClick = onFinish,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
@@ -805,7 +624,7 @@ internal fun CredentialManualLoginScreen(
 
             is LoginExecutionState.Cancelled -> {
                 if (!exitingByUserCancel) {
-                    ManualLoginBottomBar {
+                    CredentialLoginBottomBar {
                         Button(
                             onClick = ::requestBack,
                             modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
@@ -817,7 +636,7 @@ internal fun CredentialManualLoginScreen(
             }
 
             is LoginExecutionState.Failed -> {
-                ManualLoginBottomBar {
+                CredentialLoginBottomBar {
                     Button(
                         onClick = ::requestBack,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
@@ -834,55 +653,119 @@ internal fun CredentialManualLoginScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ManualLoginHeaderCard(
-    header: ManualLoginHeaderPresentation,
+private fun ManualLoginInputFormGroup(
+    inputs: List<ManualLoginInputPresentation>,
+    fieldStateFor: (String) -> TextFieldState,
+    secretVisibility: MutableMap<String, Boolean>,
+    errorInputId: String?,
+    validationError: String?,
+    submittingInputs: Boolean,
     modifier: Modifier = Modifier
 ) {
     OptionGroup(
-        title = header.platformName,
+        title = "录入凭据",
         modifier = modifier
     ) {
-        Text(
-            text = header.methodTitle,
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold
-        )
-        Text(
-            text = header.providerLine,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(top = 4.dp)
-        )
-        header.methodDescription?.let { desc ->
-            Text(
-                text = desc,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 8.dp)
-            )
+        inputs.forEachIndexed { index, input ->
+            key(input.inputKey) {
+                val fieldState = fieldStateFor(input.inputKey)
+                val isFieldError = errorInputId == input.inputKey && validationError != null
+                val visible = secretVisibility[input.inputKey] == true
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = if (index == 0) 4.dp else 14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = input.label,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = input.requirementLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (input.requirementLabel == "必填") {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                    input.description?.let { desc ->
+                        Text(
+                            text = desc,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 3.dp)
+                        )
+                    }
+                    if (input.secret) {
+                        OutlinedSecureTextField(
+                            state = fieldState,
+                            label = { Text(input.label) },
+                            placeholder = input.placeholder?.let { hint ->
+                                { Text(hint, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            },
+                            textObfuscationMode = if (visible) {
+                                TextObfuscationMode.Visible
+                            } else {
+                                TextObfuscationMode.Hidden
+                            },
+                            trailingIcon = {
+                                TextButton(
+                                    onClick = { secretVisibility[input.inputKey] = !visible },
+                                    enabled = !submittingInputs
+                                ) {
+                                    Text(if (visible) "隐藏" else "显示")
+                                }
+                            },
+                            isError = isFieldError,
+                            supportingText = if (isFieldError) {
+                                { Text(validationError.orEmpty()) }
+                            } else {
+                                null
+                            },
+                            enabled = !submittingInputs,
+                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
+                        )
+                    } else {
+                        OutlinedTextField(
+                            state = fieldState,
+                            label = { Text(input.label) },
+                            placeholder = input.placeholder?.let { hint ->
+                                { Text(hint, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            },
+                            lineLimits = TextFieldLineLimits.MultiLine(
+                                minHeightInLines = 1,
+                                maxHeightInLines = 4
+                            ),
+                            isError = isFieldError,
+                            supportingText = if (isFieldError) {
+                                { Text(validationError.orEmpty()) }
+                            } else {
+                                null
+                            },
+                            enabled = !submittingInputs,
+                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
+                        )
+                    }
+                }
+            }
         }
-        Text(
-            text = header.localHandlingNotice,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(top = 8.dp)
-        )
-    }
-}
-
-@Composable
-private fun ManualLoginBottomBar(
-    content: @Composable () -> Unit
-) {
-    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 12.dp)
-        ) {
-            content()
+        if (validationError != null && errorInputId == null) {
+            Text(
+                text = validationError,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(top = 10.dp)
+            )
         }
     }
 }
@@ -891,6 +774,8 @@ private fun extractStateTaskId(state: LoginExecutionState): Long? = when (state)
     LoginExecutionState.Idle -> null
     is LoginExecutionState.Preparing -> state.taskId
     is LoginExecutionState.Interacting -> state.taskId
+    is LoginExecutionState.VerifyingIdentity -> state.taskId
+    is LoginExecutionState.IdentityVerificationFailed -> state.taskId
     is LoginExecutionState.AwaitingSaveConfirmation -> state.taskId
     is LoginExecutionState.Saving -> state.taskId
     is LoginExecutionState.Completed -> state.taskId

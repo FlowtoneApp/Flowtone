@@ -197,7 +197,10 @@ object ExtensionInstallPreviewBuilder {
             incoming.credentialRequests,
             incoming.credentialAtLeastOneGroups
         )
-        ExtensionLoginMethodValidator.requireValid(incoming.loginMethods)
+        ExtensionLoginMethodValidator.requireValid(
+            incoming.loginMethods,
+            incoming.networkPermissions
+        )
         val fieldsById = incoming.configurationSchema.fields.associateBy(ConfigurationFieldDefinition::id)
         val requiredFields = incoming.configurationSchema.fields
             .filter {
