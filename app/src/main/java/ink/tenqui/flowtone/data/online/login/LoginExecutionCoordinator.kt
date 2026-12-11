@@ -1,5 +1,10 @@
 package ink.tenqui.flowtone.data.online.login
 
+import ink.tenqui.flowtone.data.online.browserlogin.BrowserCookieCaptureOutcome
+import ink.tenqui.flowtone.data.online.browserlogin.BrowserCookieCredentialExtractor
+import ink.tenqui.flowtone.data.online.browserlogin.BrowserLoginProfileManager
+import ink.tenqui.flowtone.data.online.browserlogin.BrowserLoginProfileSession
+import ink.tenqui.flowtone.data.online.browserlogin.BrowserMultiProfileUnsupportedException
 import ink.tenqui.flowtone.data.online.configuration.ExtensionConfigStore
 import ink.tenqui.flowtone.data.online.credential.CredentialGrantRepository
 import ink.tenqui.flowtone.data.online.credential.CredentialRealm
@@ -30,17 +35,26 @@ import ink.tenqui.flowtone.data.online.oauth.OAuthTokenExchanger
 import ink.tenqui.flowtone.data.online.oauth.resolveOAuthClientId
 import ink.tenqui.flowtone.data.online.packageformat.InstalledExtension
 import ink.tenqui.flowtone.data.online.permission.NetworkOriginPermission
+import ink.tenqui.flowtone.data.online.scriptlogin.LoginUiDocument
+import ink.tenqui.flowtone.data.online.scriptlogin.ScriptEventDispatchResult
+import ink.tenqui.flowtone.data.online.scriptlogin.ScriptLoginFailureKind
+import ink.tenqui.flowtone.data.online.scriptlogin.ScriptLoginSession
+import ink.tenqui.flowtone.data.online.scriptlogin.ScriptLoginSessionCallbacks
+import ink.tenqui.flowtone.data.online.scriptlogin.ScriptLoginSessionFactory
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 /**
@@ -105,6 +119,46 @@ internal data class BoundOAuthLoginContract(
         "BoundOAuthLoginContract(extensionId=${identity.extensionId}, methodId=${identity.loginMethodId})"
 }
 
+internal data class BoundBrowserLoginContract(
+    override val identity: ExtensionLoginMethodIdentity,
+    override val installationInstanceId: String,
+    override val extensionVersion: String,
+    override val realm: String,
+    override val platformName: String,
+    override val displayTitle: String,
+    override val methodLabel: String,
+    override val methodDescription: String?,
+    override val extensionName: String,
+    override val extensionAuthor: String,
+    override val networkPermissions: Set<NetworkOriginPermission>,
+    override val outputs: List<LoginMethodOutputField>,
+    override val identityVerification: LoginIdentityVerificationSpec?,
+    override val execution: ExtensionLoginExecutionSpec.Browser
+) : BoundLoginContract {
+    override fun toString(): String =
+        "BoundBrowserLoginContract(extensionId=${identity.extensionId}, methodId=${identity.loginMethodId})"
+}
+
+internal data class BoundScriptLoginContract(
+    override val identity: ExtensionLoginMethodIdentity,
+    override val installationInstanceId: String,
+    override val extensionVersion: String,
+    override val realm: String,
+    override val platformName: String,
+    override val displayTitle: String,
+    override val methodLabel: String,
+    override val methodDescription: String?,
+    override val extensionName: String,
+    override val extensionAuthor: String,
+    override val networkPermissions: Set<NetworkOriginPermission>,
+    override val outputs: List<LoginMethodOutputField>,
+    override val identityVerification: LoginIdentityVerificationSpec?,
+    override val execution: ExtensionLoginExecutionSpec.Script
+) : BoundLoginContract {
+    override fun toString(): String =
+        "BoundScriptLoginContract(extensionId=${identity.extensionId}, methodId=${identity.loginMethodId}, entry=${execution.entry})"
+}
+
 internal data class AffectedAccountAuthorizationPreview(
     val extensionId: String,
     val extensionName: String,
@@ -135,9 +189,17 @@ internal enum class LoginCancelReason {
 
 internal enum class LoginFailureReason {
     MethodUnavailable,
+    BrowserProfileUnsupported,
+    ScriptSandboxUnsupported,
     ConfigurationMissing,
     ExtensionChanged,
     StorageFailed
+}
+
+internal enum class BrowserSessionFailureKind {
+    ProfileCreationFailed,
+    RenderProcessGone,
+    UnrecoverableLoadError
 }
 
 internal enum class OAuthStepFailureKind {
@@ -185,6 +247,55 @@ internal sealed interface LoginExecutionState {
         val taskId: Long,
         val contract: BoundOAuthLoginContract,
         val failureKind: OAuthStepFailureKind,
+        val userMessage: String
+    ) : LoginExecutionState
+
+    data class BrowserReady(
+        val taskId: Long,
+        val contract: BoundBrowserLoginContract,
+        val isOpeningSession: Boolean = false
+    ) : LoginExecutionState
+
+    data class BrowserInteracting(
+        val taskId: Long,
+        val contract: BoundBrowserLoginContract,
+        val profileName: String,
+        val captureFeedbackMessage: String? = null
+    ) : LoginExecutionState
+
+    data class CapturingCredentials(
+        val taskId: Long,
+        val contract: BoundBrowserLoginContract,
+        val profileName: String
+    ) : LoginExecutionState
+
+    data class BrowserSessionFailed(
+        val taskId: Long,
+        val contract: BoundBrowserLoginContract,
+        val failureKind: BrowserSessionFailureKind,
+        val userMessage: String
+    ) : LoginExecutionState
+
+    data class ScriptStarting(
+        val taskId: Long,
+        val contract: BoundScriptLoginContract
+    ) : LoginExecutionState
+
+    data class ScriptInteracting(
+        val taskId: Long,
+        val contract: BoundScriptLoginContract,
+        val document: LoginUiDocument,
+        val isSubmittingEvent: Boolean = false,
+        val eventError: String? = null
+    ) : LoginExecutionState {
+        override fun toString(): String =
+            "ScriptInteracting(taskId=$taskId, contract=$contract, revision=${document.revision}, isSubmitting=$isSubmittingEvent)"
+    }
+
+    data class ScriptSessionFailed(
+        val taskId: Long,
+        val contract: BoundScriptLoginContract,
+        val failureKind: ScriptLoginFailureKind,
         val userMessage: String
     ) : LoginExecutionState
 
@@ -257,6 +368,9 @@ internal class LoginExecutionCoordinator(
     private val oauthTokenExchanger: OAuthTokenExchanger = OAuthTokenExchanger(),
     private val configStore: ExtensionConfigStore? = null,
     private val isExtensionEnabled: (InstalledExtension) -> Boolean = { !it.installationInstanceId.isNullOrBlank() },
+    private val browserProfileManager: BrowserLoginProfileManager? = null,
+    private val scriptSessionFactory: ScriptLoginSessionFactory? = null,
+    private val isScriptSandboxSupported: () -> Boolean = { scriptSessionFactory != null },
     verificationDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : AutoCloseable {
     private val lock = Any()
@@ -266,6 +380,8 @@ internal class LoginExecutionCoordinator(
     private var activeStagedSecrets: StagedLoginSecrets? = null
     private var activeOAuthBindingDraft: OAuthCredentialBindingDraft? = null
     private var activeOAuthSessionId: String? = null
+    private var activeBrowserProfileSession: BrowserLoginProfileSession? = null
+    private var activeScriptSession: ScriptLoginSession? = null
     private var activeAsyncJob: Job? = null
     private val _state = MutableStateFlow<LoginExecutionState>(LoginExecutionState.Idle)
     val state: StateFlow<LoginExecutionState> = _state.asStateFlow()
@@ -273,14 +389,62 @@ internal class LoginExecutionCoordinator(
     val hasStagedSecretsInMemory: Boolean
         get() = synchronized(lock) { activeStagedSecrets?.isClosed == false }
 
+    internal fun activeBrowserSessionForTask(taskId: Long): BrowserLoginProfileSession? =
+        synchronized(lock) {
+            activeBrowserProfileSession?.takeIf { session ->
+                activeTaskId == taskId && session.taskId == taskId && !session.isDestroyed
+            }
+        }
+
+    /**
+     * 附着到当前仍在进行的同一登录方法任务（例如屏幕旋转或普通页面重组后恢复），
+     * 若当前不存在匹配该登录方法的会话，则创建新的登录任务。
+     */
+    fun attachOrStartLogin(
+        methodIdentity: ExtensionLoginMethodIdentity,
+        expectedInstanceId: String? = null
+    ): Long {
+        val attachedTaskId = synchronized(lock) {
+            if (activeTaskId != 0L) {
+                val contract = activeContractLocked()
+                if (contract != null &&
+                    contract.identity == methodIdentity &&
+                    (expectedInstanceId == null || contract.installationInstanceId == expectedInstanceId)
+                ) {
+                    activeTaskId
+                } else {
+                    null
+                }
+            } else {
+                val completed = _state.value as? LoginExecutionState.Completed
+                if (completed != null &&
+                    completed.contract.identity == methodIdentity &&
+                    (expectedInstanceId == null || completed.contract.installationInstanceId == expectedInstanceId)
+                ) {
+                    completed.taskId
+                } else {
+                    null
+                }
+            }
+        }
+        if (attachedTaskId != null) {
+            return attachedTaskId
+        }
+        return startLogin(methodIdentity, expectedInstanceId)
+    }
+
     fun startLogin(
         methodIdentity: ExtensionLoginMethodIdentity,
         expectedInstanceId: String? = null
     ): Long {
         val currentInstalledList = installedExtensions()
-        return synchronized(lock) {
+        var previousBrowserSession: BrowserLoginProfileSession? = null
+        var previousScriptSession: ScriptLoginSession? = null
+        val createdTaskId = synchronized(lock) {
             cancelAsyncJobLocked()
             cancelOAuthSessionLocked()
+            previousBrowserSession = detachBrowserSessionLocked()
+            previousScriptSession = detachScriptSessionLocked()
             clearStagedSecretsLocked()
             val taskId = nextTaskId++
             activeTaskId = taskId
@@ -301,6 +465,22 @@ internal class LoginExecutionCoordinator(
                         userMessage = "所选登录方式当前不可用，提供该能力的扩展可能已变更、禁用或卸载。"
                     )
                 }
+                ContractResolution.BrowserMultiProfileUnsupported -> {
+                    activeTaskId = 0L
+                    _state.value = LoginExecutionState.Failed(
+                        taskId = taskId,
+                        reason = LoginFailureReason.BrowserProfileUnsupported,
+                        userMessage = ExtensionLoginMethodCatalog.BrowserMultiProfileUnsupportedReason
+                    )
+                }
+                ContractResolution.ScriptSandboxUnsupported -> {
+                    activeTaskId = 0L
+                    _state.value = LoginExecutionState.Failed(
+                        taskId = taskId,
+                        reason = LoginFailureReason.ScriptSandboxUnsupported,
+                        userMessage = ExtensionLoginMethodCatalog.ScriptSandboxUnsupportedReason
+                    )
+                }
                 is ContractResolution.MissingConfiguration -> {
                     activeTaskId = 0L
                     _state.value = LoginExecutionState.Failed(
@@ -310,20 +490,289 @@ internal class LoginExecutionCoordinator(
                     )
                 }
                 is ContractResolution.Resolved -> {
-                    _state.value = when (val contract = resolution.contract) {
-                        is BoundManualLoginContract -> LoginExecutionState.Interacting(
-                            taskId = taskId,
-                            contract = contract
-                        )
-                        is BoundOAuthLoginContract -> LoginExecutionState.OAuthReadyToAuthorize(
-                            taskId = taskId,
-                            contract = contract
-                        )
+                    when (val contract = resolution.contract) {
+                        is BoundManualLoginContract -> {
+                            _state.value = LoginExecutionState.Interacting(
+                                taskId = taskId,
+                                contract = contract
+                            )
+                        }
+                        is BoundOAuthLoginContract -> {
+                            _state.value = LoginExecutionState.OAuthReadyToAuthorize(
+                                taskId = taskId,
+                                contract = contract
+                            )
+                        }
+                        is BoundBrowserLoginContract -> {
+                            _state.value = LoginExecutionState.BrowserReady(
+                                taskId = taskId,
+                                contract = contract
+                            )
+                        }
+                        is BoundScriptLoginContract -> {
+                            val installed = currentInstalledList.first {
+                                it.manifest.id == contract.identity.extensionId
+                            }
+                            _state.value = LoginExecutionState.ScriptStarting(
+                                taskId = taskId,
+                                contract = contract
+                            )
+                            launchScriptSessionLocked(
+                                taskId = taskId,
+                                installed = installed,
+                                contract = contract
+                            )
+                        }
                     }
                 }
             }
             taskId
         }
+        previousScriptSession?.close()
+        scheduleBrowserSessionTeardown(previousBrowserSession)
+        return createdTaskId
+    }
+
+    /**
+     * 向当前活跃的一次性 Login Isolate 串行派发用户主动触发的表单动作事件。
+     * 无论接受或拒绝，调用方传入的 [rawValues] 字符数组都会在返回前被清零。
+     */
+    suspend fun submitScriptUserEvent(
+        taskId: Long,
+        documentRevision: Int,
+        actionId: String,
+        rawValues: Map<String, CharArray>
+    ): ScriptEventDispatchResult {
+        try {
+            val (contract, session) = synchronized(lock) {
+                val current = _state.value as? LoginExecutionState.ScriptInteracting
+                    ?: return ScriptEventDispatchResult.RejectedSessionInactive
+                val boundSession = activeScriptSession
+                if (current.taskId != taskId ||
+                    activeTaskId != taskId ||
+                    boundSession == null ||
+                    boundSession.taskId != taskId ||
+                    boundSession.isClosed
+                ) {
+                    return ScriptEventDispatchResult.RejectedSessionInactive
+                }
+                if (current.isSubmittingEvent) {
+                    return ScriptEventDispatchResult.RejectedBusy
+                }
+                current.contract to boundSession
+            }
+
+            if (!isContractStillLive(contract, installedExtensions())) {
+                invalidateForExtensionChange(taskId)
+                return ScriptEventDispatchResult.RejectedSessionInactive
+            }
+
+            val markedBusy = synchronized(lock) {
+                val current = _state.value as? LoginExecutionState.ScriptInteracting
+                if (current == null ||
+                    current.taskId != taskId ||
+                    activeTaskId != taskId ||
+                    activeScriptSession !== session ||
+                    session.isClosed
+                ) {
+                    false
+                } else if (current.isSubmittingEvent) {
+                    return ScriptEventDispatchResult.RejectedBusy
+                } else {
+                    _state.value = current.copy(isSubmittingEvent = true, eventError = null)
+                    true
+                }
+            }
+            if (!markedBusy) {
+                return ScriptEventDispatchResult.RejectedSessionInactive
+            }
+
+            val result = try {
+                session.dispatchUserEvent(
+                    documentRevision = documentRevision,
+                    actionId = actionId,
+                    rawValues = rawValues
+                )
+            } finally {
+                synchronized(lock) {
+                    val after = _state.value as? LoginExecutionState.ScriptInteracting
+                    if (after != null && after.taskId == taskId && after.isSubmittingEvent) {
+                        _state.value = after.copy(isSubmittingEvent = false)
+                    }
+                }
+            }
+
+            when (result) {
+                is ScriptEventDispatchResult.RejectedInvalidEvent -> synchronized(lock) {
+                    val current = _state.value as? LoginExecutionState.ScriptInteracting
+                    if (current != null && current.taskId == taskId && activeTaskId == taskId) {
+                        _state.value = current.copy(eventError = result.reason)
+                    }
+                }
+                ScriptEventDispatchResult.RejectedStaleRevision -> synchronized(lock) {
+                    val current = _state.value as? LoginExecutionState.ScriptInteracting
+                    if (current != null && current.taskId == taskId && activeTaskId == taskId) {
+                        _state.value = current.copy(eventError = "登录表单已更新，请基于最新界面重新操作。")
+                    }
+                }
+                else -> Unit
+            }
+            return result
+        } finally {
+            rawValues.values.forEach { it.fill('\u0000') }
+        }
+    }
+
+    /**
+     * 为网页登录任务分配全新的独立临时 WebView Profile，并进入 [LoginExecutionState.BrowserInteracting]。
+     */
+    fun beginBrowserInteraction(taskId: Long): Boolean {
+        val contract: BoundBrowserLoginContract = synchronized(lock) {
+            val browserContract = when (val current = _state.value) {
+                is LoginExecutionState.BrowserReady ->
+                    current.contract.takeIf { current.taskId == taskId && !current.isOpeningSession }
+                is LoginExecutionState.BrowserSessionFailed ->
+                    current.contract.takeIf { current.taskId == taskId }
+                is LoginExecutionState.IdentityVerificationFailed ->
+                    (current.contract as? BoundBrowserLoginContract)?.takeIf { current.taskId == taskId }
+                else -> null
+            } ?: return false
+            if (activeTaskId != taskId) return false
+            browserContract
+        }
+
+        if (!isContractStillLive(contract, installedExtensions())) {
+            invalidateForExtensionChange(taskId)
+            return false
+        }
+
+        val manager = browserProfileManager
+        if (manager == null || !manager.isMultiProfileSupported()) {
+            var oldSession: BrowserLoginProfileSession? = null
+            synchronized(lock) {
+                if (activeTaskId == taskId) {
+                    activeTaskId = 0L
+                    cancelAsyncJobLocked()
+                    oldSession = detachBrowserSessionLocked()
+                    clearStagedSecretsLocked()
+                    _state.value = LoginExecutionState.Failed(
+                        taskId = taskId,
+                        reason = LoginFailureReason.BrowserProfileUnsupported,
+                        userMessage = ExtensionLoginMethodCatalog.BrowserMultiProfileUnsupportedReason
+                    )
+                }
+            }
+            scheduleBrowserSessionTeardown(oldSession)
+            return false
+        }
+
+        return synchronized(lock) {
+            if (activeTaskId != taskId) return@synchronized false
+            val validSourceState = when (val current = _state.value) {
+                is LoginExecutionState.BrowserReady -> current.taskId == taskId && !current.isOpeningSession
+                is LoginExecutionState.BrowserSessionFailed -> current.taskId == taskId
+                is LoginExecutionState.IdentityVerificationFailed ->
+                    current.taskId == taskId && current.contract is BoundBrowserLoginContract
+                else -> false
+            }
+            if (!validSourceState) return@synchronized false
+
+            cancelAsyncJobLocked()
+            cancelOAuthSessionLocked()
+            val previousSession = detachBrowserSessionLocked()
+            clearStagedSecretsLocked()
+            _state.value = LoginExecutionState.BrowserReady(
+                taskId = taskId,
+                contract = contract,
+                isOpeningSession = true
+            )
+            activeAsyncJob = verificationScope.launch {
+                runOpenBrowserSession(
+                    taskId = taskId,
+                    contract = contract,
+                    manager = manager,
+                    previousSession = previousSession
+                )
+            }
+            true
+        }
+    }
+
+    /**
+     * 用户在网页登录容器中主动点击“完成登录”后，仅从当前任务独立临时 Profile 读取契约 `captureUrl` 对应的 Cookie：
+     * - 必填凭据尚未产生或 Cookie 存在歧义时保留当前网页会话并返回反馈文案；
+     * - 成功提取为 [StagedLoginSecrets] 后立即销毁 WebView 并删除临时 Profile，随后复用身份验证与账户保存链路。
+     */
+    fun completeBrowserCredentialCapture(taskId: Long): Boolean = synchronized(lock) {
+        val current = _state.value as? LoginExecutionState.BrowserInteracting
+            ?: return false
+        val boundSession = activeBrowserProfileSession ?: return false
+        if (current.taskId != taskId ||
+            activeTaskId != taskId ||
+            boundSession.taskId != taskId ||
+            boundSession.profileName != current.profileName ||
+            boundSession.isDestroyed
+        ) {
+            return false
+        }
+        cancelAsyncJobLocked()
+        _state.value = LoginExecutionState.CapturingCredentials(
+            taskId = taskId,
+            contract = current.contract,
+            profileName = boundSession.profileName
+        )
+        activeAsyncJob = verificationScope.launch {
+            runBrowserCredentialCapture(
+                taskId = taskId,
+                contract = current.contract,
+                session = boundSession
+            )
+        }
+        true
+    }
+
+    fun clearBrowserCaptureFeedback(taskId: Long) = synchronized(lock) {
+        val current = _state.value as? LoginExecutionState.BrowserInteracting ?: return
+        if (current.taskId == taskId && activeTaskId == taskId && current.captureFeedbackMessage != null) {
+            _state.value = current.copy(captureFeedbackMessage = null)
+        }
+    }
+
+    fun onBrowserRenderProcessGone(taskId: Long): Boolean =
+        onBrowserFatalSessionError(
+            taskId = taskId,
+            failureKind = BrowserSessionFailureKind.RenderProcessGone,
+            userMessage = "网页渲染进程意外退出，临时登录会话已安全清理。你可以重新开启新的独立网页登录会话，或取消本次登录。"
+        )
+
+    fun onBrowserFatalSessionError(
+        taskId: Long,
+        failureKind: BrowserSessionFailureKind,
+        userMessage: String
+    ): Boolean {
+        var sessionToCleanup: BrowserLoginProfileSession? = null
+        val transitioned = synchronized(lock) {
+            if (activeTaskId != taskId) return@synchronized false
+            val contract = when (val current = _state.value) {
+                is LoginExecutionState.BrowserInteracting ->
+                    current.contract.takeIf { current.taskId == taskId }
+                is LoginExecutionState.CapturingCredentials ->
+                    current.contract.takeIf { current.taskId == taskId }
+                else -> null
+            } ?: return@synchronized false
+            cancelAsyncJobLocked()
+            sessionToCleanup = detachBrowserSessionLocked()
+            clearStagedSecretsLocked()
+            _state.value = LoginExecutionState.BrowserSessionFailed(
+                taskId = taskId,
+                contract = contract,
+                failureKind = failureKind,
+                userMessage = userMessage
+            )
+            true
+        }
+        scheduleBrowserSessionTeardown(sessionToCleanup)
+        return transitioned
     }
 
     /**
@@ -628,31 +1077,77 @@ internal class LoginExecutionCoordinator(
         }
     }
 
-    fun returnToInputEditing(taskId: Long): Boolean = synchronized(lock) {
-        val contract: BoundLoginContract = when (val current = _state.value) {
-            is LoginExecutionState.AwaitingSaveConfirmation ->
-                current.contract.takeIf { current.taskId == taskId }
-            is LoginExecutionState.IdentityVerificationFailed ->
-                current.contract.takeIf { current.taskId == taskId }
-            is LoginExecutionState.OAuthExchangeFailed ->
-                current.contract.takeIf { current.taskId == taskId }
-            else -> null
-        } ?: return false
-        if (activeTaskId != taskId) return false
-        cancelAsyncJobLocked()
-        cancelOAuthSessionLocked()
-        clearStagedSecretsLocked()
-        _state.value = when (contract) {
-            is BoundManualLoginContract -> LoginExecutionState.Interacting(
-                taskId = taskId,
-                contract = contract
-            )
-            is BoundOAuthLoginContract -> LoginExecutionState.OAuthReadyToAuthorize(
-                taskId = taskId,
-                contract = contract
-            )
+    fun returnToInputEditing(taskId: Long): Boolean {
+        val currentInstalledList = installedExtensions()
+        var sessionToCleanup: BrowserLoginProfileSession? = null
+        var scriptSessionToCleanup: ScriptLoginSession? = null
+        var invalidatedContract = false
+        val returned = synchronized(lock) {
+            val contract: BoundLoginContract = when (val current = _state.value) {
+                is LoginExecutionState.AwaitingSaveConfirmation ->
+                    current.contract.takeIf { current.taskId == taskId }
+                is LoginExecutionState.IdentityVerificationFailed ->
+                    current.contract.takeIf { current.taskId == taskId }
+                is LoginExecutionState.OAuthExchangeFailed ->
+                    current.contract.takeIf { current.taskId == taskId }
+                is LoginExecutionState.BrowserSessionFailed ->
+                    current.contract.takeIf { current.taskId == taskId }
+                is LoginExecutionState.ScriptSessionFailed ->
+                    current.contract.takeIf { current.taskId == taskId }
+                else -> null
+            } ?: return@synchronized false
+            if (activeTaskId != taskId) return@synchronized false
+            if (!isContractStillLive(contract, currentInstalledList)) {
+                invalidatedContract = true
+                return@synchronized false
+            }
+            cancelAsyncJobLocked()
+            cancelOAuthSessionLocked()
+            sessionToCleanup = detachBrowserSessionLocked()
+            scriptSessionToCleanup = detachScriptSessionLocked()
+            clearStagedSecretsLocked()
+            when (contract) {
+                is BoundManualLoginContract -> {
+                    _state.value = LoginExecutionState.Interacting(
+                        taskId = taskId,
+                        contract = contract
+                    )
+                }
+                is BoundOAuthLoginContract -> {
+                    _state.value = LoginExecutionState.OAuthReadyToAuthorize(
+                        taskId = taskId,
+                        contract = contract
+                    )
+                }
+                is BoundBrowserLoginContract -> {
+                    _state.value = LoginExecutionState.BrowserReady(
+                        taskId = taskId,
+                        contract = contract
+                    )
+                }
+                is BoundScriptLoginContract -> {
+                    val installed = currentInstalledList.first {
+                        it.manifest.id == contract.identity.extensionId
+                    }
+                    _state.value = LoginExecutionState.ScriptStarting(
+                        taskId = taskId,
+                        contract = contract
+                    )
+                    launchScriptSessionLocked(
+                        taskId = taskId,
+                        installed = installed,
+                        contract = contract
+                    )
+                }
+            }
+            true
         }
-        true
+        scriptSessionToCleanup?.close()
+        scheduleBrowserSessionTeardown(sessionToCleanup)
+        if (invalidatedContract) {
+            invalidateForExtensionChange(taskId)
+        }
+        return returned
     }
 
     /**
@@ -828,33 +1323,50 @@ internal class LoginExecutionCoordinator(
         }
     }
 
-    fun cancel(taskId: Long? = null): Boolean = synchronized(lock) {
-        if (activeTaskId == 0L) return false
-        if (taskId != null && activeTaskId != taskId) return false
-        val cancelledId = activeTaskId
-        activeTaskId = 0L
-        cancelAsyncJobLocked()
-        cancelOAuthSessionLocked()
-        clearStagedSecretsLocked()
-        _state.value = LoginExecutionState.Cancelled(
-            taskId = cancelledId,
-            reason = LoginCancelReason.UserCancelled
-        )
-        true
-    }
-
-    fun resetToIdleIfTerminal(taskId: Long? = null) = synchronized(lock) {
-        val current = _state.value
-        val matchesTask = taskId == null || extractTaskId(current) == taskId
-        val isTerminal = current is LoginExecutionState.Completed ||
-            current is LoginExecutionState.Cancelled ||
-            current is LoginExecutionState.Failed
-        if (isTerminal && matchesTask && activeTaskId == 0L) {
+    fun cancel(taskId: Long? = null): Boolean {
+        var sessionToCleanup: BrowserLoginProfileSession? = null
+        var scriptSessionToCleanup: ScriptLoginSession? = null
+        val cancelled = synchronized(lock) {
+            if (activeTaskId == 0L) return@synchronized false
+            if (taskId != null && activeTaskId != taskId) return@synchronized false
+            val cancelledId = activeTaskId
+            activeTaskId = 0L
             cancelAsyncJobLocked()
             cancelOAuthSessionLocked()
+            sessionToCleanup = detachBrowserSessionLocked()
+            scriptSessionToCleanup = detachScriptSessionLocked()
             clearStagedSecretsLocked()
-            _state.value = LoginExecutionState.Idle
+            _state.value = LoginExecutionState.Cancelled(
+                taskId = cancelledId,
+                reason = LoginCancelReason.UserCancelled
+            )
+            true
         }
+        scriptSessionToCleanup?.close()
+        scheduleBrowserSessionTeardown(sessionToCleanup)
+        return cancelled
+    }
+
+    fun resetToIdleIfTerminal(taskId: Long? = null) {
+        var sessionToCleanup: BrowserLoginProfileSession? = null
+        var scriptSessionToCleanup: ScriptLoginSession? = null
+        synchronized(lock) {
+            val current = _state.value
+            val matchesTask = taskId == null || extractTaskId(current) == taskId
+            val isTerminal = current is LoginExecutionState.Completed ||
+                current is LoginExecutionState.Cancelled ||
+                current is LoginExecutionState.Failed
+            if (isTerminal && matchesTask && activeTaskId == 0L) {
+                cancelAsyncJobLocked()
+                cancelOAuthSessionLocked()
+                sessionToCleanup = detachBrowserSessionLocked()
+                scriptSessionToCleanup = detachScriptSessionLocked()
+                clearStagedSecretsLocked()
+                _state.value = LoginExecutionState.Idle
+            }
+        }
+        scriptSessionToCleanup?.close()
+        scheduleBrowserSessionTeardown(sessionToCleanup)
     }
 
     /** 扩展安装、更新、禁用、卸载、配置变更或运行时重载时同步核查活跃登录任务，失效任务立即终止并清零暂存数据。 */
@@ -868,30 +1380,503 @@ internal class LoginExecutionCoordinator(
         }
     }
 
-    fun onExtensionRemoved(extensionId: String) = synchronized(lock) {
-        val contract = activeContractLocked() ?: return
-        if (contract.identity.extensionId == extensionId) {
-            val taskId = activeTaskId
-            activeTaskId = 0L
-            cancelAsyncJobLocked()
-            cancelOAuthSessionLocked()
-            clearStagedSecretsLocked()
-            _state.value = LoginExecutionState.Cancelled(
-                taskId = taskId,
-                reason = LoginCancelReason.ExtensionUninstalledOrChanged
-            )
+    fun onExtensionRemoved(extensionId: String) {
+        var sessionToCleanup: BrowserLoginProfileSession? = null
+        var scriptSessionToCleanup: ScriptLoginSession? = null
+        synchronized(lock) {
+            val contract = activeContractLocked() ?: return
+            if (contract.identity.extensionId == extensionId) {
+                val taskId = activeTaskId
+                activeTaskId = 0L
+                cancelAsyncJobLocked()
+                cancelOAuthSessionLocked()
+                sessionToCleanup = detachBrowserSessionLocked()
+                scriptSessionToCleanup = detachScriptSessionLocked()
+                clearStagedSecretsLocked()
+                _state.value = LoginExecutionState.Cancelled(
+                    taskId = taskId,
+                    reason = LoginCancelReason.ExtensionUninstalledOrChanged
+                )
+            }
         }
+        scriptSessionToCleanup?.close()
+        scheduleBrowserSessionTeardown(sessionToCleanup)
     }
 
     override fun close() {
+        var orphanSession: BrowserLoginProfileSession? = null
+        var orphanScriptSession: ScriptLoginSession? = null
         synchronized(lock) {
             activeTaskId = 0L
             cancelAsyncJobLocked()
             cancelOAuthSessionLocked()
+            orphanSession = detachBrowserSessionLocked()
+            orphanScriptSession = detachScriptSessionLocked()
             clearStagedSecretsLocked()
             _state.value = LoginExecutionState.Idle
         }
-        verificationScope.cancel()
+        orphanScriptSession?.close()
+        if (orphanSession != null && !orphanSession!!.isDestroyed) {
+            val session = orphanSession!!
+            verificationScope.launch {
+                try {
+                    withContext(NonCancellable) {
+                        runCatching { session.destroyAndDeleteProfile() }
+                    }
+                } finally {
+                    verificationScope.cancel()
+                }
+            }
+        } else {
+            verificationScope.cancel()
+        }
+    }
+
+    private fun launchScriptSessionLocked(
+        taskId: Long,
+        installed: InstalledExtension,
+        contract: BoundScriptLoginContract
+    ) {
+        activeAsyncJob = verificationScope.launch {
+            runStartScriptSession(
+                taskId = taskId,
+                installed = installed,
+                contract = contract
+            )
+        }
+    }
+
+    private suspend fun runStartScriptSession(
+        taskId: Long,
+        installed: InstalledExtension,
+        contract: BoundScriptLoginContract
+    ) {
+        val currentJob = coroutineContext[Job]
+        if (!isContractStillLive(contract, installedExtensions())) {
+            invalidateForExtensionChange(taskId)
+            return
+        }
+        val stillStarting = synchronized(lock) {
+            val current = _state.value as? LoginExecutionState.ScriptStarting
+            activeTaskId == taskId && current != null && current.taskId == taskId
+        }
+        if (!stillStarting) return
+
+        val factory = scriptSessionFactory?.takeIf { isScriptSandboxSupported() }
+        if (factory == null) {
+            synchronized(lock) {
+                val current = _state.value as? LoginExecutionState.ScriptStarting
+                if (activeTaskId == taskId && current != null && current.taskId == taskId) {
+                    if (activeAsyncJob === currentJob) {
+                        activeAsyncJob = null
+                    }
+                    _state.value = LoginExecutionState.ScriptSessionFailed(
+                        taskId = taskId,
+                        contract = contract,
+                        failureKind = ScriptLoginFailureKind.EngineUnavailable,
+                        userMessage = ExtensionLoginMethodCatalog.ScriptSandboxUnsupportedReason
+                    )
+                }
+            }
+            return
+        }
+
+        val callbacks = object : ScriptLoginSessionCallbacks {
+            override fun onUiDocumentRendered(document: LoginUiDocument) {
+                if (!isContractStillLive(contract, installedExtensions())) {
+                    invalidateForExtensionChange(taskId)
+                    return
+                }
+                synchronized(lock) {
+                    if (activeTaskId != taskId) return@synchronized
+                    val keepSubmittingFlag = when (val current = _state.value) {
+                        is LoginExecutionState.ScriptStarting -> {
+                            if (current.taskId != taskId) return@synchronized
+                            // start() 初始轮次尚未退出 turnMutex 前保持忙碌标记，防止新界面刚曝光即与收尾竞争。
+                            true
+                        }
+                        is LoginExecutionState.ScriptInteracting -> {
+                            if (current.taskId != taskId) return@synchronized
+                            current.isSubmittingEvent
+                        }
+                        else -> return@synchronized
+                    }
+                    _state.value = LoginExecutionState.ScriptInteracting(
+                        taskId = taskId,
+                        contract = contract,
+                        document = document,
+                        isSubmittingEvent = keepSubmittingFlag
+                    )
+                }
+            }
+
+            override fun onCredentialsCompleted(stagedSecrets: StagedLoginSecrets) {
+                val contractLive = isContractStillLive(contract, installedExtensions())
+                var finishedSession: ScriptLoginSession? = null
+                var shouldInvalidate = false
+                synchronized(lock) {
+                    val activeForScript = activeTaskId == taskId &&
+                        ((_state.value as? LoginExecutionState.ScriptStarting)?.taskId == taskId ||
+                            (_state.value as? LoginExecutionState.ScriptInteracting)?.taskId == taskId)
+                    if (!activeForScript) {
+                        stagedSecrets.close()
+                        return@synchronized
+                    }
+                    if (!contractLive) {
+                        stagedSecrets.close()
+                        shouldInvalidate = true
+                        return@synchronized
+                    }
+                    finishedSession = detachScriptSessionLocked()
+                    clearStagedSecretsLocked()
+                    activeStagedSecrets = stagedSecrets
+                    // 脚本登录产出的凭据严禁自动获得 OAuth Refresh Binding。
+                    activeOAuthBindingDraft = null
+                    if (contract.identityVerification == null) {
+                        if (activeAsyncJob === currentJob) {
+                            activeAsyncJob = null
+                        }
+                        _state.value = LoginExecutionState.AwaitingSaveConfirmation(
+                            taskId = taskId,
+                            contract = contract,
+                            stagedFieldCount = stagedSecrets.fieldCount
+                        )
+                    } else {
+                        _state.value = LoginExecutionState.VerifyingIdentity(
+                            taskId = taskId,
+                            contract = contract
+                        )
+                        launchIdentityVerificationLocked(taskId, contract, stagedSecrets)
+                    }
+                }
+                finishedSession?.close()
+                if (shouldInvalidate) {
+                    invalidateForExtensionChange(taskId)
+                }
+            }
+
+            override fun onSessionFailed(kind: ScriptLoginFailureKind, userMessage: String) {
+                val contractLive = isContractStillLive(contract, installedExtensions())
+                if (!contractLive) {
+                    invalidateForExtensionChange(taskId)
+                    return
+                }
+                var failedSession: ScriptLoginSession? = null
+                synchronized(lock) {
+                    val activeForScript = activeTaskId == taskId &&
+                        ((_state.value as? LoginExecutionState.ScriptStarting)?.taskId == taskId ||
+                            (_state.value as? LoginExecutionState.ScriptInteracting)?.taskId == taskId)
+                    if (!activeForScript) return@synchronized
+                    failedSession = detachScriptSessionLocked()
+                    if (activeAsyncJob === currentJob) {
+                        activeAsyncJob = null
+                    }
+                    _state.value = LoginExecutionState.ScriptSessionFailed(
+                        taskId = taskId,
+                        contract = contract,
+                        failureKind = kind,
+                        userMessage = userMessage
+                    )
+                }
+                failedSession?.close()
+            }
+        }
+
+        val createdSession = try {
+            factory.createSession(
+                taskId = taskId,
+                installed = installed,
+                scriptEntry = contract.execution.entry,
+                outputs = contract.outputs,
+                networkPermissions = contract.networkPermissions,
+                isTaskAndContractLive = { checkScriptTaskAndContractLive(taskId, contract) },
+                callbacks = callbacks
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            null
+        }
+
+        if (createdSession == null) {
+            synchronized(lock) {
+                val current = _state.value as? LoginExecutionState.ScriptStarting
+                if (activeTaskId == taskId && current != null && current.taskId == taskId) {
+                    if (activeAsyncJob === currentJob) {
+                        activeAsyncJob = null
+                    }
+                    _state.value = LoginExecutionState.ScriptSessionFailed(
+                        taskId = taskId,
+                        contract = contract,
+                        failureKind = ScriptLoginFailureKind.EngineUnavailable,
+                        userMessage = "无法初始化一次性登录沙盒，请检查系统 WebView / JavaScriptEngine 支持。"
+                    )
+                }
+            }
+            return
+        }
+
+        val contractLive = isContractStillLive(contract, installedExtensions())
+        val attached = synchronized(lock) {
+            val current = _state.value as? LoginExecutionState.ScriptStarting
+            if (!contractLive || activeTaskId != taskId || current == null || current.taskId != taskId) {
+                false
+            } else {
+                activeScriptSession = createdSession
+                true
+            }
+        }
+        if (!attached) {
+            createdSession.close()
+            if (!contractLive && synchronized(lock) { activeTaskId == taskId }) {
+                invalidateForExtensionChange(taskId)
+            }
+            return
+        }
+
+        try {
+            createdSession.start()
+        } finally {
+            synchronized(lock) {
+                if (activeAsyncJob === currentJob) {
+                    activeAsyncJob = null
+                }
+                val afterStart = _state.value as? LoginExecutionState.ScriptInteracting
+                if (afterStart != null && afterStart.taskId == taskId && afterStart.isSubmittingEvent) {
+                    _state.value = afterStart.copy(isSubmittingEvent = false)
+                }
+            }
+        }
+    }
+
+    private fun checkScriptTaskAndContractLive(
+        taskId: Long,
+        contract: BoundScriptLoginContract
+    ): Boolean {
+        val taskActive = synchronized(lock) {
+            activeTaskId == taskId &&
+                ((_state.value as? LoginExecutionState.ScriptStarting)?.taskId == taskId ||
+                    (_state.value as? LoginExecutionState.ScriptInteracting)?.taskId == taskId)
+        }
+        if (!taskActive) return false
+        if (!isContractStillLive(contract, installedExtensions())) {
+            invalidateForExtensionChange(taskId)
+            return false
+        }
+        return true
+    }
+
+    private suspend fun runOpenBrowserSession(
+        taskId: Long,
+        contract: BoundBrowserLoginContract,
+        manager: BrowserLoginProfileManager,
+        previousSession: BrowserLoginProfileSession?
+    ) {
+        if (previousSession != null && !previousSession.isDestroyed) {
+            withContext(NonCancellable) {
+                runCatching { previousSession.destroyAndDeleteProfile() }
+            }
+        }
+        val stillOpening = synchronized(lock) {
+            val current = _state.value as? LoginExecutionState.BrowserReady
+            activeTaskId == taskId && current != null && current.taskId == taskId && current.isOpeningSession
+        }
+        if (!stillOpening) return
+        if (!isContractStillLive(contract, installedExtensions())) {
+            invalidateForExtensionChange(taskId)
+            return
+        }
+
+        val createdResult = withContext(NonCancellable) {
+            runCatching { manager.createIsolatedSession(taskId) }
+        }
+        createdResult.fold(
+            onFailure = { error ->
+                synchronized(lock) {
+                    val current = _state.value as? LoginExecutionState.BrowserReady
+                    if (activeTaskId != taskId || current == null || current.taskId != taskId) {
+                        return@synchronized
+                    }
+                    activeAsyncJob = null
+                    if (error is BrowserMultiProfileUnsupportedException) {
+                        activeTaskId = 0L
+                        _state.value = LoginExecutionState.Failed(
+                            taskId = taskId,
+                            reason = LoginFailureReason.BrowserProfileUnsupported,
+                            userMessage = ExtensionLoginMethodCatalog.BrowserMultiProfileUnsupportedReason
+                        )
+                    } else {
+                        _state.value = LoginExecutionState.BrowserSessionFailed(
+                            taskId = taskId,
+                            contract = contract,
+                            failureKind = BrowserSessionFailureKind.ProfileCreationFailed,
+                            userMessage = "无法创建独立的临时网页登录会话，请重试或改用其他登录方式。"
+                        )
+                    }
+                }
+            },
+            onSuccess = { createdSession ->
+                val contractLive = isContractStillLive(contract, installedExtensions())
+                val attached = synchronized(lock) {
+                    val current = _state.value as? LoginExecutionState.BrowserReady
+                    if (!contractLive ||
+                        activeTaskId != taskId ||
+                        current == null ||
+                        current.taskId != taskId ||
+                        !current.isOpeningSession
+                    ) {
+                        false
+                    } else {
+                        activeAsyncJob = null
+                        activeBrowserProfileSession = createdSession
+                        _state.value = LoginExecutionState.BrowserInteracting(
+                            taskId = taskId,
+                            contract = contract,
+                            profileName = createdSession.profileName
+                        )
+                        true
+                    }
+                }
+                if (!attached) {
+                    withContext(NonCancellable) {
+                        runCatching { createdSession.destroyAndDeleteProfile() }
+                    }
+                    if (!contractLive && synchronized(lock) { activeTaskId == taskId }) {
+                        invalidateForExtensionChange(taskId)
+                    }
+                }
+            }
+        )
+    }
+
+    private suspend fun runBrowserCredentialCapture(
+        taskId: Long,
+        contract: BoundBrowserLoginContract,
+        session: BrowserLoginProfileSession
+    ) {
+        if (!isContractStillLive(contract, installedExtensions())) {
+            invalidateForExtensionChange(taskId)
+            return
+        }
+        val stillCapturing = synchronized(lock) {
+            val current = _state.value as? LoginExecutionState.CapturingCredentials
+            activeTaskId == taskId &&
+                current != null &&
+                current.taskId == taskId &&
+                activeBrowserProfileSession === session &&
+                !session.isDestroyed
+        }
+        if (!stillCapturing) return
+
+        val cookieReadResult = try {
+            Result.success(session.readCookiesForUrl(contract.execution.captureUrl))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            Result.failure(error)
+        }
+
+        if (!isContractStillLive(contract, installedExtensions())) {
+            invalidateForExtensionChange(taskId)
+            return
+        }
+
+        if (cookieReadResult.isFailure) {
+            synchronized(lock) {
+                val current = _state.value as? LoginExecutionState.CapturingCredentials
+                if (activeTaskId == taskId &&
+                    current != null &&
+                    current.taskId == taskId &&
+                    activeBrowserProfileSession === session &&
+                    !session.isDestroyed
+                ) {
+                    activeAsyncJob = null
+                    _state.value = LoginExecutionState.BrowserInteracting(
+                        taskId = taskId,
+                        contract = contract,
+                        profileName = session.profileName,
+                        captureFeedbackMessage = "读取当前网页登录会话失败，请刷新网页后重试。"
+                    )
+                }
+            }
+            return
+        }
+
+        val outcome = BrowserCookieCredentialExtractor.extract(
+            outputs = contract.outputs,
+            execution = contract.execution,
+            actualCaptureUrl = contract.execution.captureUrl,
+            rawCookieHeader = cookieReadResult.getOrNull()
+        )
+
+        when (outcome) {
+            is BrowserCookieCaptureOutcome.MissingRequiredCookies -> {
+                returnToBrowserInteractingWithFeedback(taskId, contract, session, outcome.userMessage)
+            }
+            is BrowserCookieCaptureOutcome.InvalidCapturedCookie -> {
+                returnToBrowserInteractingWithFeedback(taskId, contract, session, outcome.userMessage)
+            }
+            is BrowserCookieCaptureOutcome.Captured -> {
+                val accepted = synchronized(lock) {
+                    val current = _state.value as? LoginExecutionState.CapturingCredentials
+                    if (activeTaskId != taskId ||
+                        current == null ||
+                        current.taskId != taskId ||
+                        activeBrowserProfileSession !== session
+                    ) {
+                        outcome.stagedSecrets.close()
+                        false
+                    } else {
+                        activeBrowserProfileSession = null
+                        activeAsyncJob = null
+                        clearStagedSecretsLocked()
+                        activeStagedSecrets = outcome.stagedSecrets
+                        activeOAuthBindingDraft = null
+                        if (contract.identityVerification == null) {
+                            _state.value = LoginExecutionState.AwaitingSaveConfirmation(
+                                taskId = taskId,
+                                contract = contract,
+                                stagedFieldCount = outcome.stagedSecrets.fieldCount
+                            )
+                        } else {
+                            _state.value = LoginExecutionState.VerifyingIdentity(
+                                taskId = taskId,
+                                contract = contract
+                            )
+                            launchIdentityVerificationLocked(taskId, contract, outcome.stagedSecrets)
+                        }
+                        true
+                    }
+                }
+                if (accepted) {
+                    withContext(NonCancellable) {
+                        runCatching { session.destroyAndDeleteProfile() }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun returnToBrowserInteractingWithFeedback(
+        taskId: Long,
+        contract: BoundBrowserLoginContract,
+        session: BrowserLoginProfileSession,
+        feedbackMessage: String
+    ) = synchronized(lock) {
+        val current = _state.value as? LoginExecutionState.CapturingCredentials ?: return
+        if (activeTaskId == taskId &&
+            current.taskId == taskId &&
+            activeBrowserProfileSession === session &&
+            !session.isDestroyed
+        ) {
+            activeAsyncJob = null
+            _state.value = LoginExecutionState.BrowserInteracting(
+                taskId = taskId,
+                contract = contract,
+                profileName = session.profileName,
+                captureFeedbackMessage = feedbackMessage
+            )
+        }
     }
 
     private fun launchOAuthTokenExchangeLocked(
@@ -1287,17 +2272,25 @@ internal class LoginExecutionCoordinator(
             !expectedSecrets.isClosed
     }
 
-    private fun invalidateForExtensionChange(taskId: Long) = synchronized(lock) {
-        if (activeTaskId != taskId) return
-        activeTaskId = 0L
-        cancelAsyncJobLocked()
-        cancelOAuthSessionLocked()
-        clearStagedSecretsLocked()
-        _state.value = LoginExecutionState.Failed(
-            taskId = taskId,
-            reason = LoginFailureReason.ExtensionChanged,
-            userMessage = "提供此登录方式的扩展已更新、禁用或卸载，登录已终止。"
-        )
+    private fun invalidateForExtensionChange(taskId: Long) {
+        var sessionToCleanup: BrowserLoginProfileSession? = null
+        var scriptSessionToCleanup: ScriptLoginSession? = null
+        synchronized(lock) {
+            if (activeTaskId != taskId) return@synchronized
+            activeTaskId = 0L
+            cancelAsyncJobLocked()
+            cancelOAuthSessionLocked()
+            sessionToCleanup = detachBrowserSessionLocked()
+            scriptSessionToCleanup = detachScriptSessionLocked()
+            clearStagedSecretsLocked()
+            _state.value = LoginExecutionState.Failed(
+                taskId = taskId,
+                reason = LoginFailureReason.ExtensionChanged,
+                userMessage = "提供此登录方式的扩展已更新、禁用或卸载，登录已终止。"
+            )
+        }
+        scriptSessionToCleanup?.close()
+        scheduleBrowserSessionTeardown(sessionToCleanup)
     }
 
     private fun activeContractLocked(): BoundLoginContract? = when (val current = _state.value) {
@@ -1306,6 +2299,13 @@ internal class LoginExecutionCoordinator(
         is LoginExecutionState.AwaitingBrowserCallback -> current.contract
         is LoginExecutionState.ExchangingToken -> current.contract
         is LoginExecutionState.OAuthExchangeFailed -> current.contract
+        is LoginExecutionState.BrowserReady -> current.contract
+        is LoginExecutionState.BrowserInteracting -> current.contract
+        is LoginExecutionState.CapturingCredentials -> current.contract
+        is LoginExecutionState.BrowserSessionFailed -> current.contract
+        is LoginExecutionState.ScriptStarting -> current.contract
+        is LoginExecutionState.ScriptInteracting -> current.contract
+        is LoginExecutionState.ScriptSessionFailed -> current.contract
         is LoginExecutionState.VerifyingIdentity -> current.contract
         is LoginExecutionState.IdentityVerificationFailed -> current.contract
         is LoginExecutionState.AwaitingSaveConfirmation -> current.contract
@@ -1321,6 +2321,13 @@ internal class LoginExecutionCoordinator(
         is LoginExecutionState.AwaitingBrowserCallback -> state.taskId
         is LoginExecutionState.ExchangingToken -> state.taskId
         is LoginExecutionState.OAuthExchangeFailed -> state.taskId
+        is LoginExecutionState.BrowserReady -> state.taskId
+        is LoginExecutionState.BrowserInteracting -> state.taskId
+        is LoginExecutionState.CapturingCredentials -> state.taskId
+        is LoginExecutionState.BrowserSessionFailed -> state.taskId
+        is LoginExecutionState.ScriptStarting -> state.taskId
+        is LoginExecutionState.ScriptInteracting -> state.taskId
+        is LoginExecutionState.ScriptSessionFailed -> state.taskId
         is LoginExecutionState.VerifyingIdentity -> state.taskId
         is LoginExecutionState.IdentityVerificationFailed -> state.taskId
         is LoginExecutionState.AwaitingSaveConfirmation -> state.taskId
@@ -1343,6 +2350,27 @@ internal class LoginExecutionCoordinator(
         }
     }
 
+    private fun detachBrowserSessionLocked(): BrowserLoginProfileSession? {
+        val session = activeBrowserProfileSession
+        activeBrowserProfileSession = null
+        return session
+    }
+
+    private fun detachScriptSessionLocked(): ScriptLoginSession? {
+        val session = activeScriptSession
+        activeScriptSession = null
+        return session
+    }
+
+    private fun scheduleBrowserSessionTeardown(session: BrowserLoginProfileSession?) {
+        if (session == null || session.isDestroyed) return
+        verificationScope.launch {
+            withContext(NonCancellable) {
+                runCatching { session.destroyAndDeleteProfile() }
+            }
+        }
+    }
+
     private fun clearStagedSecretsLocked() {
         activeStagedSecrets?.close()
         activeStagedSecrets = null
@@ -1352,6 +2380,8 @@ internal class LoginExecutionCoordinator(
     private sealed interface ContractResolution {
         data class Resolved(val contract: BoundLoginContract) : ContractResolution
         data class MissingConfiguration(val userMessage: String) : ContractResolution
+        data object BrowserMultiProfileUnsupported : ContractResolution
+        data object ScriptSandboxUnsupported : ContractResolution
         data object Unavailable : ContractResolution
     }
 
@@ -1371,10 +2401,26 @@ internal class LoginExecutionCoordinator(
         val declaration = findValidExecutableDeclaration(installed, methodIdentity.loginMethodId)
             ?: return ContractResolution.Unavailable
         val execution = declaration.execution ?: return ContractResolution.Unavailable
+        if (execution is ExtensionLoginExecutionSpec.Browser &&
+            browserProfileManager?.isMultiProfileSupported() != true
+        ) {
+            return ContractResolution.BrowserMultiProfileUnsupported
+        }
+        if (execution is ExtensionLoginExecutionSpec.Script &&
+            (scriptSessionFactory == null || !isScriptSandboxSupported())
+        ) {
+            return ContractResolution.ScriptSandboxUnsupported
+        }
 
         val normalizedRealm = CredentialRealm.normalize(declaration.realm)
+        val multiProfileSupported = browserProfileManager?.isMultiProfileSupported() == true
+        val scriptSupported = scriptSessionFactory != null && isScriptSandboxSupported()
         val aggregatedPlatform = ExtensionLoginMethodCatalog
-            .aggregatePlatforms(installedList)
+            .aggregatePlatforms(
+                installedExtensions = installedList,
+                browserMultiProfileSupported = multiProfileSupported,
+                scriptSandboxSupported = scriptSupported
+            )
             .firstOrNull { it.realm == normalizedRealm }
         val aggregatedMethod = aggregatedPlatform?.methods?.firstOrNull {
             it.identity == methodIdentity
@@ -1440,6 +2486,42 @@ internal class LoginExecutionCoordinator(
                     )
                 }
             }
+            is ExtensionLoginExecutionSpec.Browser -> ContractResolution.Resolved(
+                BoundBrowserLoginContract(
+                    identity = methodIdentity,
+                    installationInstanceId = instanceId,
+                    extensionVersion = installed.manifest.version,
+                    realm = normalizedRealm,
+                    platformName = platformName,
+                    displayTitle = displayTitle,
+                    methodLabel = methodLabel,
+                    methodDescription = methodDescription,
+                    extensionName = extensionName,
+                    extensionAuthor = extensionAuthor,
+                    networkPermissions = installed.descriptor.networkPermissions,
+                    outputs = declaration.outputs,
+                    identityVerification = declaration.identityVerification,
+                    execution = execution
+                )
+            )
+            is ExtensionLoginExecutionSpec.Script -> ContractResolution.Resolved(
+                BoundScriptLoginContract(
+                    identity = methodIdentity,
+                    installationInstanceId = instanceId,
+                    extensionVersion = installed.manifest.version,
+                    realm = normalizedRealm,
+                    platformName = platformName,
+                    displayTitle = displayTitle,
+                    methodLabel = methodLabel,
+                    methodDescription = methodDescription,
+                    extensionName = extensionName,
+                    extensionAuthor = extensionAuthor,
+                    networkPermissions = installed.descriptor.networkPermissions,
+                    outputs = declaration.outputs,
+                    identityVerification = declaration.identityVerification,
+                    execution = execution
+                )
+            )
         }
     }
 
@@ -1474,6 +2556,10 @@ internal class LoginExecutionCoordinator(
                 ).getOrNull()
                 liveClientId == contract.resolvedClientId
             }
+            is BoundBrowserLoginContract ->
+                browserProfileManager?.isMultiProfileSupported() == true
+            is BoundScriptLoginContract ->
+                scriptSessionFactory != null && isScriptSandboxSupported()
         }
     }
 
@@ -1485,7 +2571,9 @@ internal class LoginExecutionCoordinator(
             ?: return null
         if (!declaration.isExecutableInCurrentHost(
                 networkPermissions = installed.descriptor.networkPermissions,
-                configurationSchema = installed.descriptor.configurationSchema
+                configurationSchema = installed.descriptor.configurationSchema,
+                browserMultiProfileSupported = true,
+                scriptSandboxSupported = true
             )
         ) {
             return null

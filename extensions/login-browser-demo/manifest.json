@@ -1,0 +1,99 @@
+{
+  "formatVersion": 2,
+  "id": "flowtone.test.login.browser",
+  "name": "示例网页登录扩展",
+  "version": "0.1.0",
+  "author": "开发者 E",
+  "description": "用于验证阶段 6D 独立临时 WebView Profile 网页交互式登录与受控 Cookie 凭据提取的独立测试扩展，不内置于正式 APK。",
+  "entry": "main.js",
+  "capabilities": [],
+  "loginMethods": [
+    {
+      "id": "browser_token_cookie",
+      "realm": "music.example.com",
+      "platformName": "示例音乐平台 A",
+      "label": "网页账号登录",
+      "description": "在独立临时 WebView 会话中登录示例平台，提取会话 Cookie 映射为访问令牌并核验远程账户身份。",
+      "outputs": [
+        {
+          "id": "token.access",
+          "type": "token",
+          "required": true
+        },
+        {
+          "id": "cookie.device_hint",
+          "type": "cookie",
+          "required": false
+        }
+      ],
+      "identityVerification": {
+        "request": {
+          "url": "https://api.example.com/v1/me",
+          "method": "GET",
+          "headers": {
+            "Accept": "application/json"
+          },
+          "injections": [
+            {
+              "fieldId": "token.access",
+              "injection": "authorization",
+              "scheme": "OAuth"
+            }
+          ]
+        },
+        "response": {
+          "accountId": "$.data.user.id",
+          "accountName": "$.data.user.display_name",
+          "avatar": "$.data.user.avatar_url"
+        }
+      },
+      "execution": {
+        "kind": "browser",
+        "entryUrl": "https://example.com/signin",
+        "allowedNavigationOrigins": [
+          "https://example.com",
+          "https://*.example.com"
+        ],
+        "captureUrl": "https://example.com/",
+        "cookieMappings": [
+          {
+            "cookieName": "session_oauth_token",
+            "outputFieldId": "token.access"
+          },
+          {
+            "cookieName": "device_hint",
+            "outputFieldId": "cookie.device_hint"
+          }
+        ]
+      }
+    }
+  ],
+  "credentialRequests": [
+    {
+      "id": "api_session",
+      "type": "generic_account",
+      "realm": "music.example.com",
+      "origin": "https://api.example.com",
+      "label": "访问示例平台会话",
+      "description": "向 api.example.com 注入已授权的会话访问令牌",
+      "requirement": "optional",
+      "namedFields": [
+        {
+          "id": "token.access",
+          "type": "token",
+          "required": true,
+          "injection": "authorization",
+          "scheme": "OAuth"
+        }
+      ]
+    }
+  ],
+  "permissions": {
+    "network": {
+      "origins": [
+        "https://example.com",
+        "https://*.example.com"
+      ]
+    }
+  }
+}

@@ -300,6 +300,33 @@ class JavaScriptExtensionRuntime(
     }
 }
 
+internal fun buildExtensionRuntimeConfigurationJson(
+    installed: InstalledExtension,
+    configStore: ExtensionConfigStore?
+): String {
+    val snapshot = extensionRuntimeConfigurationSnapshot(
+        schema = installed.descriptor.configurationSchema,
+        savedValues = configStore?.load(installed.manifest.id).orEmpty()
+    )
+    return JSONObject().apply {
+        put("schemaValid", snapshot.schemaValid)
+        put("fields", JSONObject().apply {
+            snapshot.fields.forEach { (id, type) -> put(id, type.name) }
+        })
+        put("values", JSONObject().apply {
+            snapshot.values.forEach { (id, value) ->
+                put(
+                    id,
+                    when (value) {
+                        is ConfigurationValue.StringValue -> value.value
+                        is ConfigurationValue.BooleanValue -> value.value
+                    }
+                )
+            }
+        })
+    }.toString()
+}
+
 internal fun parseExtensionHttpRequest(payload: JSONObject?): ExtensionHttpRequest {
     require(payload != null)
     val methodValue = if (payload.has("method")) payload.opt("method") as? String else "GET"

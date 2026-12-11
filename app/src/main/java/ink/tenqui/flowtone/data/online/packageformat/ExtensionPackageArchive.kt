@@ -1,7 +1,12 @@
 package ink.tenqui.flowtone.data.online.packageformat
 
+import ink.tenqui.flowtone.data.online.credential.ExtensionLoginExecutionSpec
+import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodLimits
+import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodValidator
 import java.io.File
 import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.util.zip.ZipInputStream
 
 internal data class PreparedExtensionPackage(
@@ -34,7 +39,7 @@ internal object ExtensionPackageArchive {
         require(archive.isFile && archive.length() <= MaxArchiveBytes) { "扩展包不存在或过大" }
         if (unpackedDirectory.exists()) unpackedDirectory.deleteRecursively()
         unpackedDirectory.mkdirs()
-        extractSafely(archive, unpackedDirectory)
+        val extraScriptPaths = extractSafely(archive, unpackedDirectory)
         val manifestFile = unpackedDirectory.resolve("manifest.json")
         val mainFile = unpackedDirectory.resolve("main.js")
         require(manifestFile.isFile) { "扩展包缺少 manifest.json" }
@@ -43,7 +48,55 @@ internal object ExtensionPackageArchive {
         val descriptor = ExtensionManifestParser.parseNormalized(
             manifestFile.readText(Charsets.UTF_8)
         )
+        val declaredScriptEntries = validatePackagedLoginScripts(unpackedDirectory, descriptor)
+        extraScriptPaths.forEach { extraScript ->
+            require(extraScript in declaredScriptEntries) {
+                "扩展包包含未在 loginMethods 中声明的脚本文件：$extraScript"
+            }
+        }
         return PreparedExtensionPackage(archive, unpackedDirectory, descriptor)
+    }
+
+    fun validatePackagedLoginScripts(
+        packageDirectory: File,
+        descriptor: NormalizedExtensionDescriptor
+    ): Set<String> {
+        val declaredEntries = linkedSetOf<String>()
+        descriptor.loginMethods.forEach { method ->
+            val scriptSpec = method.execution as? ExtensionLoginExecutionSpec.Script ?: return@forEach
+            resolveVerifiedPackagedScript(packageDirectory, scriptSpec.entry)
+            declaredEntries += scriptSpec.entry
+        }
+        return declaredEntries
+    }
+
+    fun resolveVerifiedPackagedScript(packageDirectory: File, entryPath: String): File {
+        require(ExtensionLoginMethodValidator.isSafeScriptEntryPath(entryPath)) {
+            "登录脚本入口路径非法：$entryPath"
+        }
+        require(packageDirectory.isDirectory && !Files.isSymbolicLink(packageDirectory.toPath())) {
+            "扩展包目录无效"
+        }
+        val rootCanonical = packageDirectory.canonicalFile.toPath()
+        var current = packageDirectory
+        for (segment in entryPath.split('/')) {
+            current = File(current, segment)
+            require(!Files.isSymbolicLink(current.toPath())) {
+                "登录脚本路径包含非法符号链接：$entryPath"
+            }
+        }
+        val canonicalTarget = current.canonicalFile
+        require(canonicalTarget.toPath().startsWith(rootCanonical)) {
+            "登录脚本路径越界：$entryPath"
+        }
+        require(Files.isRegularFile(current.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            "扩展包缺少已声明的登录脚本文件：$entryPath"
+        }
+        val size = current.length()
+        require(size in 1L..MaxMainBytes) {
+            "登录脚本文件为空或超过 1 MiB 限制：$entryPath"
+        }
+        return canonicalTarget
     }
 
     fun requireSupportedFileName(fileName: String) {
@@ -52,9 +105,10 @@ internal object ExtensionPackageArchive {
         }
     }
 
-    private fun extractSafely(archive: File, destination: File) {
+    private fun extractSafely(archive: File, destination: File): Set<String> {
         val rootPath = destination.canonicalFile.toPath()
         val paths = mutableSetOf<String>()
+        val extraScriptFiles = linkedSetOf<String>()
         var entries = 0
         var total = 0L
         ZipInputStream(archive.inputStream().buffered()).use { zip ->
@@ -67,9 +121,18 @@ internal object ExtensionPackageArchive {
                     "扩展包包含非法路径"
                 }
                 require(paths.add(normalizedName)) { "扩展包包含重复路径" }
-                val allowedPath = normalizedName == "manifest.json" || normalizedName == "main.js" ||
-                    normalizedName == "assets" || normalizedName.startsWith("assets/")
-                require(allowedPath) { "扩展包包含不支持的文件：$normalizedName" }
+                val cleanDirName = normalizedName.trimEnd('/')
+                val isCoreOrAsset = normalizedName == "manifest.json" || normalizedName == "main.js" ||
+                    cleanDirName == "assets" || normalizedName.startsWith("assets/")
+                val isCandidateExtraScriptFile = !entry.isDirectory &&
+                    !isCoreOrAsset &&
+                    ExtensionLoginMethodValidator.isSafeScriptEntryPath(normalizedName)
+                val isCandidateScriptDir = entry.isDirectory &&
+                    !isCoreOrAsset &&
+                    isSafeScriptDirectoryPath(cleanDirName)
+                require(isCoreOrAsset || isCandidateExtraScriptFile || isCandidateScriptDir) {
+                    "扩展包包含不支持的文件：$normalizedName"
+                }
                 require(!normalizedName.lowercase().endsWithAny(".dex", ".jar", ".apk", ".so", ".wasm")) {
                     "扩展包包含禁止的可执行文件"
                 }
@@ -78,6 +141,14 @@ internal object ExtensionPackageArchive {
                 if (entry.isDirectory) {
                     target.mkdirs()
                 } else {
+                    if (isCandidateExtraScriptFile) {
+                        extraScriptFiles += normalizedName
+                    }
+                    val maxAllowedForEntry = if (isCandidateExtraScriptFile || normalizedName == "main.js") {
+                        MaxMainBytes
+                    } else {
+                        MaxFileBytes
+                    }
                     target.parentFile?.mkdirs()
                     target.outputStream().use { output ->
                         val buffer = ByteArray(8192)
@@ -87,7 +158,7 @@ internal object ExtensionPackageArchive {
                             if (read < 0) break
                             fileBytes += read
                             total += read
-                            require(fileBytes <= MaxFileBytes) { "扩展包单文件过大" }
+                            require(fileBytes <= maxAllowedForEntry) { "扩展包单文件过大" }
                             require(total <= MaxExtractedBytes) { "扩展包解压后过大" }
                             output.write(buffer, 0, read)
                         }
@@ -96,6 +167,15 @@ internal object ExtensionPackageArchive {
                 zip.closeEntry()
             }
         }
+        return extraScriptFiles
+    }
+
+    private fun isSafeScriptDirectoryPath(dirPath: String): Boolean {
+        if (dirPath.isEmpty() || '\\' in dirPath || ':' in dirPath || "//" in dirPath) return false
+        val segments = dirPath.split('/')
+        if (segments.size !in 1 until ExtensionLoginMethodLimits.MaxScriptPathSegments) return false
+        val segmentPattern = Regex("[a-zA-Z0-9][a-zA-Z0-9._-]*")
+        return segments.all { it.isNotEmpty() && it != "." && it != ".." && segmentPattern.matches(it) }
     }
 
     private fun copyLimited(source: InputStream, target: File, maximum: Long) {

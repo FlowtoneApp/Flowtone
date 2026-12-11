@@ -1,0 +1,142 @@
+{
+  "formatVersion": 2,
+  "id": "flowtone.test.login.script",
+  "name": "示例脚本登录扩展",
+  "version": "0.2.0",
+  "author": "开发者 F",
+  "description": "用于验证阶段 6E.1/6E.2 一次性 Login Isolate、最小权限白名单、Compose 原生声明式登录渲染器与受控临时认证网络会话的独立测试扩展，不内置于正式 APK。",
+  "entry": "main.js",
+  "capabilities": [],
+  "configuration": {
+    "fields": [
+      {
+        "id": "auth_region",
+        "type": "text",
+        "label": "认证区域",
+        "description": "示例服务认证节点区域标识（非敏感配置）",
+        "requirement": "optional",
+        "defaultValue": "ap-east"
+      },
+      {
+        "id": "internal_secret_note",
+        "type": "secret",
+        "label": "内部敏感配置",
+        "description": "用于验证 Login Isolate 严格禁止读取 Secret 类型扩展配置",
+        "requirement": "optional"
+      }
+    ]
+  },
+  "loginMethods": [
+    {
+      "id": "script_password_2fa",
+      "realm": "script-music.example.test",
+      "platformName": "示例脚本音乐平台",
+      "label": "账密与验证码分步登录",
+      "description": "在独立一次性登录沙盒中完成示例服务账户密码校验、二次验证码确认与远程身份核验。",
+      "outputs": [
+        {
+          "id": "token.access",
+          "type": "token",
+          "required": true
+        },
+        {
+          "id": "cookie.device_session",
+          "type": "cookie",
+          "required": false
+        }
+      ],
+      "identityVerification": {
+        "request": {
+          "url": "https://api.script-music.example.test/v1/account/profile",
+          "method": "GET",
+          "headers": {
+            "Accept": "application/json"
+          },
+          "injections": [
+            {
+              "fieldId": "token.access",
+              "injection": "bearer"
+            }
+          ]
+        },
+        "response": {
+          "accountId": "$.account.id",
+          "accountName": "$.account.display_name",
+          "avatar": "$.account.avatar_url"
+        }
+      },
+      "execution": {
+        "kind": "script",
+        "entry": "login.js"
+      }
+    },
+    {
+      "id": "script_one_time_code",
+      "realm": "script-music.example.test",
+      "platformName": "示例脚本音乐平台",
+      "label": "一次性通行码登录",
+      "description": "验证同一扩展声明多个独立脚本入口及子目录脚本打包校验。",
+      "outputs": [
+        {
+          "id": "token.access",
+          "type": "token",
+          "required": true
+        }
+      ],
+      "execution": {
+        "kind": "script",
+        "entry": "scripts/passcode-login.js"
+      }
+    },
+    {
+      "id": "script_offline_ui_demo",
+      "realm": "script-music.example.test",
+      "platformName": "示例脚本音乐平台",
+      "label": "声明式 UI 离线交互演示（虚构数据）",
+      "description": "无需外部测试服务器即可在真机完整验证账密录入、表单校验、服务端错误模拟与重新提交、6 位验证码、凭据交接及主动取消（仅使用虚构演示数据）。",
+      "outputs": [
+        {
+          "id": "token.access",
+          "type": "token",
+          "required": true
+        },
+        {
+          "id": "cookie.device_session",
+          "type": "cookie",
+          "required": false
+        }
+      ],
+      "execution": {
+        "kind": "script",
+        "entry": "scripts/offline-ui-demo.js"
+      }
+    }
+  ],
+  "credentialRequests": [
+    {
+      "id": "script_api_session",
+      "type": "generic_account",
+      "realm": "script-music.example.test",
+      "origin": "https://api.script-music.example.test",
+      "label": "访问示例脚本平台会话",
+      "description": "向 api.script-music.example.test 注入已授权的账户访问令牌",
+      "requirement": "optional",
+      "namedFields": [
+        {
+          "id": "token.access",
+          "type": "token",
+          "required": true,
+          "injection": "bearer"
+        }
+      ]
+    }
+  ],
+  "permissions": {
+    "network": {
+      "origins": [
+        "https://auth.script-music.example.test",
+        "https://api.script-music.example.test"
+      ]
+    }
+  }
+}

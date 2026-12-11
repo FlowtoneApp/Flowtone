@@ -435,10 +435,10 @@ internal fun CredentialPlatformLoginScreen(
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    val subtitle = if (method.executionAvailable) {
-                                        method.providerSubtitle
-                                    } else {
-                                        "${method.providerSubtitle} · 暂不可执行"
+                                    val subtitle = when {
+                                        method.executionAvailable -> method.providerSubtitle
+                                        method.unavailableReason != null -> "${method.providerSubtitle} · 当前环境不可用"
+                                        else -> "${method.providerSubtitle} · 暂不可执行"
                                     }
                                     Text(
                                         subtitle,
@@ -448,11 +448,16 @@ internal fun CredentialPlatformLoginScreen(
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.padding(top = 3.dp)
                                     )
-                                    method.description?.let { desc ->
+                                    val detailLine = method.unavailableReason ?: method.description
+                                    detailLine?.let { desc ->
                                         Text(
                                             desc,
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            color = if (method.unavailableReason != null) {
+                                                MaterialTheme.colorScheme.error
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
                                             maxLines = 2,
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.padding(top = 2.dp)
@@ -486,12 +491,13 @@ internal fun CredentialPlatformLoginScreen(
         ) {
             FlowtoneModalPanel {
                 Text(
-                    "暂不支持执行登录",
+                    if (method.unavailableReason != null) "当前登录方式不可用" else "暂不支持执行登录",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    "“${method.displayTitle}”（${method.providerSubtitle}，来源扩展：${method.extensionName}）已注册发现，但当前版本尚未开放扩展登录执行能力，不会创建账户或写入任何凭据。",
+                    method.unavailableReason
+                        ?: "“${method.displayTitle}”（${method.providerSubtitle}，来源扩展：${method.extensionName}）已注册发现，但当前版本尚未开放扩展登录执行能力，不会创建账户或写入任何凭据。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 10.dp)

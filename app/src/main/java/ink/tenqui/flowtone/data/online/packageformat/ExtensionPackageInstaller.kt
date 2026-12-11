@@ -38,6 +38,7 @@ class ExtensionPackageInstaller(private val extensionsRoot: File) {
                         directory.resolve("manifest.json").readText(Charsets.UTF_8)
                     )
                     require(directory.name == descriptor.identity.id && directory.resolve("main.js").isFile)
+                    ExtensionPackageArchive.validatePackagedLoginScripts(directory, descriptor)
                     val instanceId = readInstallationInstanceId(directory) ?:
                         createInstallationInstanceId(directory)
                     InstalledExtension(

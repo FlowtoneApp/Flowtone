@@ -7,10 +7,15 @@ import ink.tenqui.flowtone.data.online.packageformat.ExtensionPackageSnapshotHan
 import ink.tenqui.flowtone.data.online.packageformat.InstalledExtension
 import ink.tenqui.flowtone.data.online.credential.CredentialAtLeastOneGroup
 import ink.tenqui.flowtone.data.online.credential.CredentialRequestDefinition
+import ink.tenqui.flowtone.data.online.credential.ExtensionLoginExecutionSpec
+import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodDeclaration
 import ink.tenqui.flowtone.data.online.credential.injectionDisplayLabel
 import ink.tenqui.flowtone.data.online.configuration.ConfigurationFieldType
 import ink.tenqui.flowtone.data.online.configuration.ConfigurationRequirementLevel
+import ink.tenqui.flowtone.data.online.configuration.ConfigurationSchema
+import ink.tenqui.flowtone.data.online.permission.NetworkOriginPermission
 import ink.tenqui.flowtone.data.online.permission.NetworkSecurity
+import java.net.URI
 
 internal data class ExtensionInstallChangeItems(
     val capabilities: List<String> = emptyList(),
@@ -43,6 +48,108 @@ internal data class ExtensionConfigurationFieldPresentation(
     val requirement: ConfigurationRequirementLevel,
     val unavailable: Boolean
 )
+
+internal data class ExtensionLoginMethodPreviewPresentation(
+    val label: String,
+    val platformName: String,
+    val modeSummary: String,
+    val description: String?,
+    val securityBoundaryLines: List<String>
+)
+
+internal fun buildExtensionLoginMethodPreviewPresentations(
+    methods: List<ExtensionLoginMethodDeclaration>,
+    networkPermissions: Set<NetworkOriginPermission>,
+    configurationSchema: ConfigurationSchema? = null
+): List<ExtensionLoginMethodPreviewPresentation> = methods.map { method ->
+    val executable = method.isExecutableInCurrentHost(
+        networkPermissions = networkPermissions,
+        configurationSchema = configurationSchema
+    )
+    val verifySuffix = if (method.identityVerification != null) " · 支持远程身份核验" else ""
+    when (val execution = method.execution) {
+        null -> ExtensionLoginMethodPreviewPresentation(
+            label = method.label,
+            platformName = method.platformName,
+            modeSummary = "仅登记入口，暂不可执行",
+            description = method.description?.takeIf(String::isNotBlank),
+            securityBoundaryLines = emptyList()
+        )
+        is ExtensionLoginExecutionSpec.Manual -> ExtensionLoginMethodPreviewPresentation(
+            label = method.label,
+            platformName = method.platformName,
+            modeSummary = if (executable) "手动录入凭据$verifySuffix" else "手动录入契约无效，暂不可执行",
+            description = method.description?.takeIf(String::isNotBlank),
+            securityBoundaryLines = emptyList()
+        )
+        is ExtensionLoginExecutionSpec.OAuthPkce -> {
+            val authHost = runCatching { URI(execution.authorizationEndpoint).host }.getOrNull()
+                ?: execution.authorizationEndpoint
+            ExtensionLoginMethodPreviewPresentation(
+                label = method.label,
+                platformName = method.platformName,
+                modeSummary = if (executable) {
+                    "标准 OAuth 2.0（外部浏览器 PKCE）$verifySuffix"
+                } else {
+                    "OAuth 2.0 契约无效，暂不可执行"
+                },
+                description = method.description?.takeIf(String::isNotBlank),
+                securityBoundaryLines = if (executable) {
+                    listOf("授权服务域名：$authHost（使用系统浏览器或 Custom Tabs，不使用内置 WebView）")
+                } else {
+                    emptyList()
+                }
+            )
+        }
+        is ExtensionLoginExecutionSpec.Browser -> {
+            val originsText = execution.allowedNavigationOrigins
+                .map(Any::toString)
+                .sorted()
+                .joinToString("、")
+            ExtensionLoginMethodPreviewPresentation(
+                label = method.label,
+                platformName = method.platformName,
+                modeSummary = if (executable) {
+                    "网页交互式登录（独立临时 WebView 会话）$verifySuffix"
+                } else {
+                    "网页登录契约无效，暂不可执行"
+                },
+                description = method.description?.takeIf(String::isNotBlank),
+                securityBoundaryLines = if (executable) {
+                    listOf(
+                        "声明的网页登录域名：$originsText（登录入口：${execution.entryUrl}）",
+                        "允许获取凭据的目标：${execution.captureUrl}（仅在你点击“完成登录”时由宿主从当前临时会话读取已声明的会话 Cookie，忽略其他未声明项）",
+                        "第三方资源边界：网页在内置 WebView 中运行平台自身脚本时，可能加载网页引用的公网 HTTPS 第三方静态或验证资源；WebView 网络栈不等价于扩展 HTTP 网关的完整 Origin 隔离。",
+                        "网页与扩展脚本隔离：网页内仅执行网站自身脚本；扩展脚本无法控制 WebView、无法向网页注入脚本，也无法直接读取浏览器 Cookie，仅在保存账户并由你显式授权后按契约使用提取出的凭据。"
+                    )
+                } else {
+                    emptyList()
+                }
+            )
+        }
+        is ExtensionLoginExecutionSpec.Script -> {
+            ExtensionLoginMethodPreviewPresentation(
+                label = method.label,
+                platformName = method.platformName,
+                modeSummary = if (executable) {
+                    "一次性独立沙盒脚本登录$verifySuffix"
+                } else {
+                    "脚本登录契约无效，暂不可执行"
+                },
+                description = method.description?.takeIf(String::isNotBlank),
+                securityBoundaryLines = if (executable) {
+                    listOf(
+                        "包内登录脚本入口：${execution.entry}（仅允许运行已安装扩展包内文件，禁止远程动态加载脚本）",
+                        "输入与密码信任边界：仅当你在原生声明式登录表单中主动点击操作按钮时，该操作允许提交的账号、密码或验证码才会传入本次一次性独立登录沙盒，并允许脚本向此扩展已获准的 HTTPS 域名发送认证请求（宿主无法阻止受信任脚本将你主动提交的输入发往其已获准域名）。",
+                        "权限与数据隔离：登录沙盒与常驻曲库脚本完全隔离，无法读取已保存账户密文、无法使用既有凭据授权、无法写入持久化存储，表单敏感输入与动态界面均不落盘，登录结束即刻销毁沙盒且不会自动授予扩展凭据权限。"
+                    )
+                } else {
+                    emptyList()
+                }
+            )
+        }
+    }
+}
 
 internal data class ExtensionCredentialContractChangePresentation(
     val label: String,

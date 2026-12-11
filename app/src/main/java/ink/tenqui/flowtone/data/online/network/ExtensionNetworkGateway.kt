@@ -2,6 +2,7 @@ package ink.tenqui.flowtone.data.online.network
 
 import android.util.Log
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URL
 import ink.tenqui.flowtone.data.online.permission.ExtensionNetworkAccessPolicy
@@ -63,6 +64,27 @@ class ExtensionNetworkGateway(
         limiter = limiter,
         credentialCommitter = commit,
         credentialPreFlight = preFlight
+    )
+
+    /**
+     * 为单次 Login Isolate 任务创建独立网络上下文：
+     * - 严格限制在扩展已获准的公网 HTTPS Origin 内，并共享 [GlobalExtensionNetworkLimiter]；
+     * - 绝不绑定任何 [CredentialCommitter]，彻底阻断请求 Host 注入已保存账户凭据；
+     * - 允许登录脚本携带本次登录流程中临时获得的认证头（如多步登录临时 Token / Cookie），但全程禁止自动跟随重定向且不维护跨任务 CookieJar。
+     */
+    internal fun createLoginSessionClientFor(
+        extensionId: String,
+        taskId: Long,
+        allowedPermissions: Set<NetworkOriginPermission>,
+        isTaskValid: () -> Boolean
+    ): AdmissionAwareExtensionNetworkClient = BoundLoginSessionNetworkClient(
+        extensionId = extensionId,
+        taskId = taskId,
+        accessPolicy = ExtensionNetworkAccessPolicy(allowedPermissions),
+        transport = transport,
+        logger = logger,
+        limiter = limiter,
+        isTaskValid = isTaskValid
     )
 
     internal suspend fun executeHostManagedOAuthPost(
@@ -263,6 +285,150 @@ private fun validateCredentialRequest(request: ExtensionHttpRequest) {
     }
 }
 
+private class BoundLoginSessionNetworkClient(
+    private val extensionId: String,
+    private val taskId: Long,
+    private val accessPolicy: ExtensionNetworkAccessPolicy,
+    private val transport: ExtensionHttpTransport,
+    private val logger: ExtensionCoreLogger,
+    private val limiter: GlobalExtensionNetworkLimiter,
+    private val isTaskValid: () -> Boolean
+) : AdmissionAwareExtensionNetworkClient {
+    override suspend fun execute(request: ExtensionHttpRequest): ExtensionHttpResponse {
+        val admission = tryAcquireAdmission() ?: throw ExtensionNetworkResourceExhaustedException()
+        return executeAdmitted(request, admission)
+    }
+
+    override fun tryAcquireAdmission(): GlobalExtensionNetworkLimiter.Admission? {
+        if (!isTaskValid()) return null
+        val admission = limiter.tryAcquireInFlight()
+        if (admission == null) {
+            logger.log(
+                "extension.network.limit.rejected",
+                identityDetails() + " active=${limiter.snapshot().active} inFlight=${limiter.snapshot().inFlight} " +
+                    "maxActive=${limiter.maxActiveRequests} maxInFlight=${limiter.maxInFlightRequests}"
+            )
+        }
+        return admission
+    }
+
+    override suspend fun executeAdmitted(
+        request: ExtensionHttpRequest,
+        admission: GlobalExtensionNetworkLimiter.Admission
+    ): ExtensionHttpResponse {
+        val startedAt = System.nanoTime()
+        val requestDetails = requestLogDetails(request)
+        var sanitizedHeaders: MutableMap<String, String>? = null
+        return try {
+            if (!isTaskValid()) {
+                throw CancellationException("登录任务已失效")
+            }
+            if (request.credentialRequestId != null) {
+                throw CredentialResolutionException(CredentialResolutionError.CREDENTIAL_NOT_AUTHORIZED)
+            }
+            validateLoginSessionHttpRequest(request)
+            accessPolicy.requireAllowed(request.url)
+
+            logger.log("extension.http.prepared", identityDetails() + " $requestDetails")
+            val queued = runInterruptible(Dispatchers.IO) { admission.acquireActive() }
+            if (queued) {
+                val snapshot = limiter.snapshot()
+                logger.log(
+                    "extension.network.limit.queued",
+                    identityDetails() + " active=${snapshot.active} inFlight=${snapshot.inFlight} " +
+                        "maxActive=${limiter.maxActiveRequests} maxInFlight=${limiter.maxInFlightRequests}"
+                )
+            }
+            currentCoroutineContext().ensureActive()
+            if (!isTaskValid()) {
+                throw CancellationException("登录任务已取消或过期")
+            }
+
+            sanitizedHeaders = LinkedHashMap(request.headers)
+            val outgoing = request.copy(
+                headers = sanitizedHeaders,
+                credentialRequestId = null,
+                allowRedirects = false
+            )
+            logger.log("extension.http.started", identityDetails() + " $requestDetails")
+            val response = try {
+                transport.execute(outgoing, accessPolicy::requireAllowed)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (securityError: SecurityException) {
+                throw securityError
+            } catch (_: SocketTimeoutException) {
+                throw SocketTimeoutException("登录网络请求超时")
+            } catch (_: Exception) {
+                throw IOException("登录网络请求失败")
+            }
+
+            currentCoroutineContext().ensureActive()
+            if (!isTaskValid()) {
+                response.body.fill(0)
+                throw CancellationException("登录任务在响应返回时已失效")
+            }
+            val durationMs = elapsedMillis(startedAt)
+            logger.log(
+                "extension.http.response",
+                identityDetails() + " status=${response.statusCode} durationMs=$durationMs " +
+                    "requestBytes=${request.body?.size ?: 0} responseBytes=${response.body.size}"
+            )
+            response
+        } catch (error: Exception) {
+            logger.log(
+                "extension.http.failed",
+                identityDetails() + " failure=${error.javaClass.simpleName} durationMs=${elapsedMillis(startedAt)}"
+            )
+            throw error
+        } finally {
+            sanitizedHeaders?.clear()
+            admission.close()
+        }
+    }
+
+    private fun identityDetails(): String = "extension=$extensionId capability=login_isolate taskId=$taskId"
+}
+
+private val ForbiddenLoginSessionTransportHeaders = setOf(
+    "proxy-authorization",
+    "host",
+    "connection",
+    "proxy-connection",
+    "transfer-encoding",
+    "content-length"
+)
+
+private fun validateLoginSessionHttpRequest(request: ExtensionHttpRequest) {
+    val parsedUri = runCatching { URI(request.url) }.getOrNull()
+    require(
+        parsedUri != null &&
+            parsedUri.isAbsolute &&
+            parsedUri.scheme.equals("https", ignoreCase = true) &&
+            !parsedUri.host.isNullOrBlank() &&
+            parsedUri.rawUserInfo == null &&
+            parsedUri.rawFragment == null
+    ) {
+        "登录网络请求仅允许合法的 HTTPS URL"
+    }
+    require((request.body?.size ?: 0) <= MaxExtensionRequestBytes) { "请求体超过 256 KiB" }
+    require(request.method != ExtensionHttpMethod.Get || request.body == null) { "GET 不支持请求体" }
+    request.headers.forEach { (name, value) ->
+        require(name.lowercase(java.util.Locale.ROOT) !in ForbiddenLoginSessionTransportHeaders) {
+            "禁止覆盖受保护的传输层 HTTP 请求头"
+        }
+        require(
+            name.isNotEmpty() &&
+                name.length <= 64 &&
+                value.length <= 8192 &&
+                name.all { it.code in 33..126 && it !in "()<>@,;:\\\"/[]?={} \t" } &&
+                value.all { it == '\t' || it.code in 32..126 }
+        ) {
+            "HTTP 请求头非法"
+        }
+    }
+}
+
 private class BoundExtensionStreamClient(
     private val extensionId: String,
     private val capability: String,
@@ -378,7 +544,7 @@ internal class OkHttpExtensionTransport : ExtensionHttpTransport {
                 val builder = Request.Builder().url(currentUrl).method(request.method.name.uppercase(), body)
                 headers.forEach { (name, value) -> builder.header(name, value) }
                 client.newCall(builder.build()).execute().use { response ->
-                    if (request.credentialRequestId == null && request.method == ExtensionHttpMethod.Get && response.code in RedirectStatuses) {
+                    if (request.allowRedirects && request.credentialRequestId == null && request.method == ExtensionHttpMethod.Get && response.code in RedirectStatuses) {
                         require(redirectCount < MaxRedirects) { "HTTP 重定向次数过多" }
                         val location = response.header("Location") ?: error("HTTP 重定向缺少 Location")
                         val nextUrl = URL(URL(currentUrl), location).toString()

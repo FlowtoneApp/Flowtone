@@ -120,6 +120,7 @@ internal fun ExtensionInstallScreen(
                 ExtensionPreviewLoginMethodsSection(
                     methods = preview.loginMethods,
                     networkPermissions = preview.networkPermissions,
+                    configurationSchema = preview.configurationSchema,
                     modifier = pageScope.elementModifier(order++, orderCount).padding(top = 26.dp)
                 )
             }
@@ -421,25 +422,28 @@ private fun ExtensionPreviewCredentialsSection(
 private fun ExtensionPreviewLoginMethodsSection(
     methods: List<ExtensionLoginMethodDeclaration>,
     networkPermissions: Set<ink.tenqui.flowtone.data.online.permission.NetworkOriginPermission>,
+    configurationSchema: ink.tenqui.flowtone.data.online.configuration.ConfigurationSchema,
     modifier: Modifier = Modifier
 ) {
-    OptionGroup(title = "登录方式声明 · ${methods.size} 项", modifier = modifier) {
+    val views = remember(methods, networkPermissions, configurationSchema) {
+        buildExtensionLoginMethodPreviewPresentations(
+            methods = methods,
+            networkPermissions = networkPermissions,
+            configurationSchema = configurationSchema
+        )
+    }
+    OptionGroup(title = "登录方式声明 · ${views.size} 项", modifier = modifier) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            methods.forEachIndexed { index, method ->
+            views.forEachIndexed { index, view ->
                 Column {
-                    Text(method.label, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                    val modeSummary = when {
-                        !method.isExecutableInCurrentHost(networkPermissions) -> "仅登记入口，暂不可执行"
-                        method.identityVerification != null -> "手动录入凭据 · 支持远程身份核验"
-                        else -> "手动录入凭据"
-                    }
+                    Text(view.label, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
                     Text(
-                        "平台：${method.platformName} · $modeSummary",
+                        "平台：${view.platformName} · ${view.modeSummary}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 3.dp)
                     )
-                    method.description?.takeIf(String::isNotBlank)?.let { desc ->
+                    view.description?.let { desc ->
                         Text(
                             desc,
                             style = MaterialTheme.typography.bodySmall,
@@ -447,8 +451,16 @@ private fun ExtensionPreviewLoginMethodsSection(
                             modifier = Modifier.padding(top = 3.dp)
                         )
                     }
+                    view.securityBoundaryLines.forEach { line ->
+                        Text(
+                            "• $line",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
                 }
-                if (index != methods.lastIndex) HorizontalDivider(Modifier.padding(vertical = 10.dp))
+                if (index != views.lastIndex) HorizontalDivider(Modifier.padding(vertical = 10.dp))
             }
         }
         Text(

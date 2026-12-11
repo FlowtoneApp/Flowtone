@@ -82,6 +82,7 @@ internal fun ExtensionInstallOverlay(
                 NetworkPermissionSection(preview, presentation)
                 ConfigurationSection(preview, presentation)
                 CredentialRequestSection(preview)
+                LoginMethodsPreviewSection(preview)
                 if (preview.isUpdate && presentation.hasUpdateChanges) {
                     UpdateChangesSection(presentation)
                 }
@@ -291,6 +292,51 @@ internal fun CredentialRequestSection(preview: ExtensionInstallPreview) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 6.dp)
             )
+        }
+    }
+}
+
+@Composable
+internal fun LoginMethodsPreviewSection(preview: ExtensionInstallPreview) {
+    if (preview.loginMethods.isEmpty()) return
+    val views = remember(preview.loginMethods, preview.networkPermissions, preview.configurationSchema) {
+        buildExtensionLoginMethodPreviewPresentations(
+            methods = preview.loginMethods,
+            networkPermissions = preview.networkPermissions,
+            configurationSchema = preview.configurationSchema
+        )
+    }
+    InstallSection(title = "登录方式声明") {
+        views.forEachIndexed { index, view ->
+            if (index > 0) Spacer(modifier = Modifier.size(10.dp))
+            Text(
+                text = view.label,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                text = "平台：${view.platformName} · ${view.modeSummary}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 3.dp)
+            )
+            view.description?.let { desc ->
+                Text(
+                    text = desc,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 3.dp)
+                )
+            }
+            view.securityBoundaryLines.forEach { line ->
+                Text(
+                    text = "• $line",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
         }
     }
 }

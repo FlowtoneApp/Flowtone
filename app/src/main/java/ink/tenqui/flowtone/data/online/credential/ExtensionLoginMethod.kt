@@ -6,7 +6,9 @@ import ink.tenqui.flowtone.data.online.network.ExtensionHttpMethod
 import ink.tenqui.flowtone.data.online.oauth.FlowtoneOAuthRedirectUris
 import ink.tenqui.flowtone.data.online.packageformat.InstalledExtension
 import ink.tenqui.flowtone.data.online.permission.ExtensionNetworkAccessPolicy
+import ink.tenqui.flowtone.data.online.permission.NetworkHostScope
 import ink.tenqui.flowtone.data.online.permission.NetworkOriginPermission
+import ink.tenqui.flowtone.data.online.permission.NetworkSecurity
 import java.net.InetAddress
 import java.net.URI
 import java.util.Locale
@@ -20,6 +22,11 @@ data class LoginMethodOutputField(
 }
 
 data class ManualCookieFieldMapping(
+    val cookieName: String,
+    val outputFieldId: String
+)
+
+data class BrowserCookieFieldMapping(
     val cookieName: String,
     val outputFieldId: String
 )
@@ -101,6 +108,29 @@ sealed interface ExtensionLoginExecutionSpec {
             const val Kind = "oauth_pkce"
         }
     }
+
+    data class Browser(
+        val entryUrl: String,
+        val allowedNavigationOrigins: Set<NetworkOriginPermission>,
+        val captureUrl: String,
+        val cookieMappings: List<BrowserCookieFieldMapping>
+    ) : ExtensionLoginExecutionSpec {
+        override val kind: String get() = Kind
+
+        companion object {
+            const val Kind = "browser"
+        }
+    }
+
+    data class Script(
+        val entry: String
+    ) : ExtensionLoginExecutionSpec {
+        override val kind: String get() = Kind
+
+        companion object {
+            const val Kind = "script"
+        }
+    }
 }
 
 data class ExtensionLoginMethodDeclaration(
@@ -120,9 +150,13 @@ data class ExtensionLoginMethodDeclaration(
 
     fun isExecutableInCurrentHost(
         networkPermissions: Set<NetworkOriginPermission>,
-        configurationSchema: ConfigurationSchema? = null
+        configurationSchema: ConfigurationSchema? = null,
+        browserMultiProfileSupported: Boolean = true,
+        scriptSandboxSupported: Boolean = true
     ): Boolean =
         isSupportedExecutionKind() &&
+            (execution !is ExtensionLoginExecutionSpec.Browser || browserMultiProfileSupported) &&
+            (execution !is ExtensionLoginExecutionSpec.Script || scriptSandboxSupported) &&
             outputs.isNotEmpty() &&
             ExtensionLoginMethodValidator.validate(
                 methods = listOf(this),
@@ -132,7 +166,9 @@ data class ExtensionLoginMethodDeclaration(
 
     private fun isSupportedExecutionKind(): Boolean =
         execution is ExtensionLoginExecutionSpec.Manual ||
-            execution is ExtensionLoginExecutionSpec.OAuthPkce
+            execution is ExtensionLoginExecutionSpec.OAuthPkce ||
+            execution is ExtensionLoginExecutionSpec.Browser ||
+            execution is ExtensionLoginExecutionSpec.Script
 }
 
 data class ExtensionLoginMethodIdentity(
@@ -156,6 +192,10 @@ object ExtensionLoginMethodLimits {
     const val MaxExtraOAuthParams = 8
     const val MaxOAuthParamNameLength = 64
     const val MaxOAuthParamValueLength = 256
+    const val MaxBrowserUrlLength = 1024
+    const val MaxBrowserNavigationOrigins = 16
+    const val MaxScriptEntryLength = 128
+    const val MaxScriptPathSegments = 4
     const val MaxHeaderNameLength = 64
     const val MaxHeaderValueLength = 512
     const val MaxIdLength = 64
@@ -174,6 +214,7 @@ data class ExtensionLoginMethodViolation(
 object ExtensionLoginMethodValidator {
     private val SafeId = Regex("[a-zA-Z][a-zA-Z0-9._-]{0,63}")
     private val OAuthParamNamePattern = Regex("[a-zA-Z][a-zA-Z0-9._-]{0,63}")
+    private val ScriptPathSegmentPattern = Regex("[a-zA-Z0-9][a-zA-Z0-9._-]*")
     internal val RfcCookieName = CredentialHttpHeaderRules.RfcCookieName
     private val ForbiddenVerificationHeaders = setOf(
         "authorization",
@@ -331,6 +372,16 @@ object ExtensionLoginMethodValidator {
                 outputsById = outputsById,
                 networkPermissions = networkPermissions,
                 configurationSchema = configurationSchema,
+                path = "$path.execution"
+            )
+            is ExtensionLoginExecutionSpec.Browser -> validateBrowserExecution(
+                execution = execution,
+                outputsById = outputsById,
+                networkPermissions = networkPermissions,
+                path = "$path.execution"
+            )
+            is ExtensionLoginExecutionSpec.Script -> validateScriptExecution(
+                execution = execution,
                 path = "$path.execution"
             )
         }
@@ -741,6 +792,158 @@ object ExtensionLoginMethodValidator {
         )
     }
 
+    private fun MutableList<ExtensionLoginMethodViolation>.validateBrowserExecution(
+        execution: ExtensionLoginExecutionSpec.Browser,
+        outputsById: Map<String, LoginMethodOutputField>,
+        networkPermissions: Set<NetworkOriginPermission>?,
+        path: String
+    ) {
+        if (execution.allowedNavigationOrigins.isEmpty() ||
+            execution.allowedNavigationOrigins.size > ExtensionLoginMethodLimits.MaxBrowserNavigationOrigins
+        ) {
+            add(
+                ExtensionLoginMethodViolation(
+                    "$path.allowedNavigationOrigins",
+                    "网页登录导航域名白名单数量必须在 1..${ExtensionLoginMethodLimits.MaxBrowserNavigationOrigins} 之间"
+                )
+            )
+        }
+
+        var allNavigationOriginsValid = execution.allowedNavigationOrigins.isNotEmpty()
+        execution.allowedNavigationOrigins.forEachIndexed { idx, navPerm ->
+            val originPath = "$path.allowedNavigationOrigins[$idx]"
+            val host = navPerm.origin.host
+            if (navPerm.security != NetworkSecurity.Secure) {
+                allNavigationOriginsValid = false
+                add(ExtensionLoginMethodViolation(originPath, "网页登录导航域名必须使用 HTTPS"))
+            } else if (isLocalOrPrivateOriginHost(host)) {
+                allNavigationOriginsValid = false
+                add(ExtensionLoginMethodViolation(originPath, "网页登录禁止导航至本机或私有网络地址"))
+            } else if (navPerm.hostScope == NetworkHostScope.SubdomainsOnly &&
+                host.indexOf('.') !in 1 until host.lastIndex
+            ) {
+                allNavigationOriginsValid = false
+                add(ExtensionLoginMethodViolation(originPath, "网页登录子域通配必须绑定具体多级主域名"))
+            } else if (networkPermissions != null && !isNavigationPermissionCoveredByExtension(navPerm, networkPermissions)) {
+                add(
+                    ExtensionLoginMethodViolation(
+                        originPath,
+                        "网页登录导航域名 $navPerm 未包含在扩展已获准的 permissions.network.origins 中"
+                    )
+                )
+            }
+        }
+
+        val navPolicy = if (allNavigationOriginsValid) {
+            ExtensionNetworkAccessPolicy(execution.allowedNavigationOrigins)
+        } else {
+            null
+        }
+        val extPolicy = networkPermissions?.let(::ExtensionNetworkAccessPolicy)
+
+        if (!validateBrowserHttpsUrl(execution.entryUrl, allowQuery = true)) {
+            add(ExtensionLoginMethodViolation("$path.entryUrl", "网页登录入口地址必须是合法的公网 HTTPS URL"))
+        } else {
+            if (navPolicy != null && runCatching { navPolicy.requireAllowed(execution.entryUrl) }.isFailure) {
+                add(ExtensionLoginMethodViolation("$path.entryUrl", "entryUrl 必须包含在 allowedNavigationOrigins 白名单中"))
+            }
+            if (extPolicy != null && runCatching { extPolicy.requireAllowed(execution.entryUrl) }.isFailure) {
+                add(ExtensionLoginMethodViolation("$path.entryUrl", "entryUrl 未包含在扩展已获准的网络 Origin 权限中"))
+            }
+        }
+
+        if (!validateBrowserHttpsUrl(execution.captureUrl, allowQuery = false)) {
+            add(ExtensionLoginMethodViolation("$path.captureUrl", "凭据获取地址 captureUrl 必须是不含查询串或片段的公网 HTTPS URL"))
+        } else {
+            if (navPolicy != null && runCatching { navPolicy.requireAllowed(execution.captureUrl) }.isFailure) {
+                add(ExtensionLoginMethodViolation("$path.captureUrl", "captureUrl 必须包含在 allowedNavigationOrigins 白名单中"))
+            }
+            if (extPolicy != null && runCatching { extPolicy.requireAllowed(execution.captureUrl) }.isFailure) {
+                add(ExtensionLoginMethodViolation("$path.captureUrl", "captureUrl 未包含在扩展已获准的网络 Origin 权限中"))
+            }
+        }
+
+        if (execution.cookieMappings.isEmpty() ||
+            execution.cookieMappings.size > ExtensionLoginMethodLimits.MaxCookieMappings
+        ) {
+            add(ExtensionLoginMethodViolation("$path.cookieMappings", "网页登录 Cookie 映射数量非法"))
+            return
+        }
+        val seenCookieNames = mutableSetOf<String>()
+        val mappedOutputIds = mutableSetOf<String>()
+        execution.cookieMappings.forEachIndexed { idx, mapping ->
+            val itemPath = "$path.cookieMappings[$idx]"
+            if (mapping.cookieName.length > ExtensionLoginMethodLimits.MaxCookieNameLength ||
+                !RfcCookieName.matches(mapping.cookieName)
+            ) {
+                add(ExtensionLoginMethodViolation("$itemPath.cookieName", "Cookie 名称非法"))
+            } else if (!seenCookieNames.add(mapping.cookieName)) {
+                add(ExtensionLoginMethodViolation("$itemPath.cookieName", "Cookie 名称重复"))
+            }
+            val targetOutput = outputsById[mapping.outputFieldId]
+            if (targetOutput == null) {
+                add(ExtensionLoginMethodViolation("$itemPath.outputFieldId", "引用了未声明的输出字段"))
+            } else if (!mappedOutputIds.add(targetOutput.id)) {
+                add(ExtensionLoginMethodViolation("$itemPath.outputFieldId", "多个 Cookie 映射重复指向同一输出字段"))
+            }
+        }
+
+        outputsById.values.forEach { output ->
+            if (output.id !in mappedOutputIds) {
+                val reason = if (output.required) {
+                    "必填输出字段 ${output.id} 缺少对应的 Cookie 提取映射"
+                } else {
+                    "输出字段 ${output.id} 未被 cookieMappings 映射"
+                }
+                add(ExtensionLoginMethodViolation("$path.cookieMappings", reason))
+            }
+        }
+    }
+
+    private fun isNavigationPermissionCoveredByExtension(
+        requested: NetworkOriginPermission,
+        approvedPermissions: Set<NetworkOriginPermission>
+    ): Boolean {
+        return when (requested.hostScope) {
+            NetworkHostScope.Exact -> runCatching {
+                ExtensionNetworkAccessPolicy(approvedPermissions).requireAllowed(requested.origin.toString())
+            }.isSuccess
+            NetworkHostScope.SubdomainsOnly -> approvedPermissions.any { approved ->
+                approved.security == NetworkSecurity.Secure &&
+                    approved.hostScope == NetworkHostScope.SubdomainsOnly &&
+                    approved.origin.effectivePort == requested.origin.effectivePort &&
+                    (approved.origin.host == requested.origin.host ||
+                        requested.origin.host.endsWith(".${approved.origin.host}"))
+            }
+        }
+    }
+
+    private fun validateBrowserHttpsUrl(
+        url: String,
+        allowQuery: Boolean
+    ): Boolean {
+        if (url.isEmpty() ||
+            url != url.trim() ||
+            url.length > ExtensionLoginMethodLimits.MaxBrowserUrlLength ||
+            url.any(Char::isISOControl)
+        ) {
+            return false
+        }
+        val uri = runCatching { URI(url) }.getOrNull() ?: return false
+        if (!allowQuery && uri.rawQuery != null) return false
+        return validateVerificationHttpsUrl(url)
+    }
+
+    private fun isLocalOrPrivateOriginHost(host: String): Boolean {
+        val normalized = host.trimEnd('.').lowercase(Locale.ROOT)
+        if (normalized == "localhost" || normalized.endsWith(".localhost")) return true
+        val isIpLiteral = normalized.all { it.isDigit() || it == '.' } || ':' in normalized
+        if (!isIpLiteral) return false
+        val address = runCatching { InetAddress.getByName(normalized) }.getOrNull() ?: return true
+        return address.isAnyLocalAddress || address.isLoopbackAddress || address.isLinkLocalAddress ||
+            address.isSiteLocalAddress || address.isMulticastAddress
+    }
+
     private fun MutableList<ExtensionLoginMethodViolation>.validateOAuthEndpoint(
         url: String,
         networkPermissions: Set<NetworkOriginPermission>?,
@@ -808,6 +1011,49 @@ object ExtensionLoginMethodValidator {
         }
     }
 
+    fun isSafeScriptEntryPath(entry: String): Boolean {
+        if (entry.isEmpty() ||
+            entry != entry.trim() ||
+            entry.length > ExtensionLoginMethodLimits.MaxScriptEntryLength ||
+            entry.any(Char::isISOControl)
+        ) {
+            return false
+        }
+        if ('\\' in entry || ':' in entry || entry.startsWith('/') || entry.endsWith('/') || "//" in entry) {
+            return false
+        }
+        if (!entry.endsWith(".js") || entry == "manifest.json") {
+            return false
+        }
+        val segments = entry.split('/')
+        if (segments.size !in 1..ExtensionLoginMethodLimits.MaxScriptPathSegments) {
+            return false
+        }
+        if (segments.last().length <= 3) {
+            return false
+        }
+        return segments.all { segment ->
+            segment.isNotEmpty() &&
+                segment != "." &&
+                segment != ".." &&
+                ScriptPathSegmentPattern.matches(segment)
+        }
+    }
+
+    private fun MutableList<ExtensionLoginMethodViolation>.validateScriptExecution(
+        execution: ExtensionLoginExecutionSpec.Script,
+        path: String
+    ) {
+        if (!isSafeScriptEntryPath(execution.entry)) {
+            add(
+                ExtensionLoginMethodViolation(
+                    "$path.entry",
+                    "脚本登录入口必须是位于扩展包内的安全相对 .js 文件路径，禁止远程地址、绝对路径或路径穿越"
+                )
+            )
+        }
+    }
+
     fun requireValid(
         methods: List<ExtensionLoginMethodDeclaration>,
         networkPermissions: Set<NetworkOriginPermission>? = null,
@@ -832,7 +1078,8 @@ data class AggregatedLoginMethod(
     val extensionName: String,
     val extensionAuthor: String,
     val providerSubtitle: String,
-    val executionAvailable: Boolean = false
+    val executionAvailable: Boolean = false,
+    val unavailableReason: String? = null
 )
 
 data class AggregatedLoginPlatform(
@@ -844,6 +1091,10 @@ data class AggregatedLoginPlatform(
 object ExtensionLoginMethodCatalog {
     const val UnlinkedPlatformLabel = "未关联平台扩展"
     const val LegacyRetiredPlatformLabel = "旧版已停用凭据"
+    const val BrowserMultiProfileUnsupportedReason =
+        "当前设备系统 WebView 版本不支持独立多配置会话隔离（MULTI_PROFILE）。为防止混用其他登录会话的 Cookie，此网页登录方式暂不可用；请在系统应用商店更新 Android System WebView，或改用此平台的其他登录方式。"
+    const val ScriptSandboxUnsupportedReason =
+        "当前设备系统 WebView 组件不支持独立 JavaScript 安全沙盒（需支持消息通道与异步 Promise 执行）。为保证登录隔离安全，此脚本登录方式暂不可用；请在系统应用商店更新 Android System WebView，或改用此平台的其他登录方式。"
 
     private data class RawEntry(
         val extensionId: String,
@@ -855,7 +1106,11 @@ object ExtensionLoginMethodCatalog {
         val declaration: ExtensionLoginMethodDeclaration
     )
 
-    fun aggregatePlatforms(installedExtensions: Collection<InstalledExtension>): List<AggregatedLoginPlatform> {
+    fun aggregatePlatforms(
+        installedExtensions: Collection<InstalledExtension>,
+        browserMultiProfileSupported: Boolean = true,
+        scriptSandboxSupported: Boolean = true
+    ): List<AggregatedLoginPlatform> {
         val rawEntries = installedExtensions.flatMap { installed ->
             val manifest = installed.manifest
             val extensionName = manifest.name.trim()
@@ -913,6 +1168,19 @@ object ExtensionLoginMethodCatalog {
                         !hasAuthorConflict -> "$label（${entry.extensionName} · ${entry.extensionAuthor}）"
                         else -> "$label（${entry.extensionName} · ${entry.extensionId}）"
                     }
+                    val contractExecutable = !entry.installationInstanceId.isNullOrBlank() &&
+                        entry.declaration.isExecutableInCurrentHost(
+                            networkPermissions = entry.networkPermissions,
+                            configurationSchema = entry.configurationSchema,
+                            browserMultiProfileSupported = true,
+                            scriptSandboxSupported = true
+                        )
+                    val requiresUnsupportedBrowserProfile = contractExecutable &&
+                        entry.declaration.execution is ExtensionLoginExecutionSpec.Browser &&
+                        !browserMultiProfileSupported
+                    val requiresUnsupportedScriptSandbox = contractExecutable &&
+                        entry.declaration.execution is ExtensionLoginExecutionSpec.Script &&
+                        !scriptSandboxSupported
                     AggregatedLoginMethod(
                         identity = ExtensionLoginMethodIdentity(
                             extensionId = entry.extensionId,
@@ -927,11 +1195,14 @@ object ExtensionLoginMethodCatalog {
                         extensionName = entry.extensionName,
                         extensionAuthor = entry.extensionAuthor,
                         providerSubtitle = "由 ${entry.extensionAuthor} 提供",
-                        executionAvailable = !entry.installationInstanceId.isNullOrBlank() &&
-                            entry.declaration.isExecutableInCurrentHost(
-                                networkPermissions = entry.networkPermissions,
-                                configurationSchema = entry.configurationSchema
-                            )
+                        executionAvailable = contractExecutable &&
+                            !requiresUnsupportedBrowserProfile &&
+                            !requiresUnsupportedScriptSandbox,
+                        unavailableReason = when {
+                            requiresUnsupportedBrowserProfile -> BrowserMultiProfileUnsupportedReason
+                            requiresUnsupportedScriptSandbox -> ScriptSandboxUnsupportedReason
+                            else -> null
+                        }
                     )
                 }
                 AggregatedLoginPlatform(

@@ -24,6 +24,10 @@ import ink.tenqui.flowtone.data.online.packageformat.ExtensionInstallPreview
 import ink.tenqui.flowtone.data.online.packageformat.ExtensionPackageSnapshotHandle
 import ink.tenqui.flowtone.data.online.packageformat.ExtensionProviderVisualResolver
 import ink.tenqui.flowtone.data.online.packageformat.InstalledExtension
+import ink.tenqui.flowtone.data.online.browserlogin.AndroidWebKitLoginProfileManager
+import ink.tenqui.flowtone.data.online.browserlogin.BrowserLoginProfileCleanupStore
+import ink.tenqui.flowtone.data.online.scriptlogin.AndroidXLoginJsEngineFactory
+import ink.tenqui.flowtone.data.online.scriptlogin.DefaultScriptLoginSessionFactory
 import ink.tenqui.flowtone.data.online.capability.AtomicCapabilityId
 import ink.tenqui.flowtone.data.online.capability.CanonicalAtomicCapabilitySet
 import ink.tenqui.flowtone.data.online.capability.ExtensionRuntimeCapabilityPolicy
@@ -38,6 +42,7 @@ import ink.tenqui.flowtone.data.online.credential.CredentialSourceRepository
 import ink.tenqui.flowtone.data.online.credential.CredentialResolutionException
 import ink.tenqui.flowtone.data.online.credential.CredentialResolutionError
 import ink.tenqui.flowtone.data.online.credential.CredentialGrantLifecycleLocks
+import ink.tenqui.flowtone.data.online.credential.ExtensionLoginExecutionSpec
 import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodCatalog
 import ink.tenqui.flowtone.data.online.login.LoginExecutionCoordinator
 import ink.tenqui.flowtone.data.online.login.StagedLoginIdentityVerifier
@@ -175,6 +180,14 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
         currentInstalled = { id -> installer.scan().firstOrNull { it.manifest.id == id } },
         configStore = configStore
     )
+    private val browserLoginProfileManager = AndroidWebKitLoginProfileManager(
+        cleanupStore = BrowserLoginProfileCleanupStore.from(appContext)
+    )
+    private val scriptLoginSessionFactory = DefaultScriptLoginSessionFactory(
+        engineFactory = AndroidXLoginJsEngineFactory(sandboxHost),
+        gateway = gateway,
+        configStore = configStore
+    )
     internal val loginExecutionCoordinator = LoginExecutionCoordinator(
         sourceRepository = credentialSourceRepository,
         installedExtensions = ::installedExtensions,
@@ -182,7 +195,10 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
         grantRepository = credentialGrantRepository,
         identityVerifier = StagedLoginIdentityVerifier(gateway = gateway),
         oauthTokenExchanger = oauthTokenExchanger,
-        configStore = configStore
+        configStore = configStore,
+        browserProfileManager = browserLoginProfileManager,
+        scriptSessionFactory = scriptLoginSessionFactory,
+        isScriptSandboxSupported = sandboxHost::isScriptLoginRuntimeSupported
     )
     private val mutex = Mutex()
     private val accountContextGeneration = AtomicLong()
@@ -264,6 +280,13 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
                 runCatching { credentialSourceRepository.recoverAccountSecretStorage(source.id) }
             }
         }
+        runCatching { browserLoginProfileManager.reapStaleEphemeralProfiles() }
+            .onFailure { error ->
+                Log.w(
+                    LogTag,
+                    "extension.login.browser_profile.reap_failed type=${error.javaClass.simpleName}"
+                )
+            }
         check(
             reloadRuntimeLocked(
                 ExtensionRuntimeReloadReason.Initialize,
@@ -353,14 +376,20 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
     fun installedExtensionsSnapshot(): List<InstalledExtension> =
         cachedInstalledSnapshot ?: installedExtensions().also { snapshot ->
             cachedInstalledSnapshot = snapshot
-            cachedLoginPlatforms = ExtensionLoginMethodCatalog.aggregatePlatforms(snapshot)
+            cachedLoginPlatforms = aggregateLoginPlatforms(snapshot)
         }
 
     /** 基于已安装扩展快照派生按 realm 聚合后的登录平台与方法列表。 */
     fun loginPlatforms(): List<AggregatedLoginPlatform> =
-        cachedLoginPlatforms ?: ExtensionLoginMethodCatalog
-            .aggregatePlatforms(installedExtensionsSnapshot())
+        cachedLoginPlatforms ?: aggregateLoginPlatforms(installedExtensionsSnapshot())
             .also { cachedLoginPlatforms = it }
+
+    private fun aggregateLoginPlatforms(snapshot: List<InstalledExtension>): List<AggregatedLoginPlatform> =
+        ExtensionLoginMethodCatalog.aggregatePlatforms(
+            installedExtensions = snapshot,
+            browserMultiProfileSupported = browserLoginProfileManager.isMultiProfileSupported(),
+            scriptSandboxSupported = sandboxHost.isScriptLoginRuntimeSupported()
+        )
 
     suspend fun uninstall(extensionId: String): Boolean = mutex.withLock {
         withContext(NonCancellable) {
@@ -974,11 +1003,14 @@ class ExtensionManager private constructor(context: Context) : AutoCloseable {
             installed.forEach { extension ->
                 if (load(extension)) createdRuntimes += 1
             }
+            if (installed.any { ext -> ext.descriptor.loginMethods.any { it.execution is ExtensionLoginExecutionSpec.Script } }) {
+                sandboxHost.ensureScriptLoginSupportVerified()
+            }
             val snapshot = installed.map { extension ->
                 extension.copy(runtimeAvailable = runtimes.containsKey(extension.manifest.id))
             }
             cachedInstalledSnapshot = snapshot
-            cachedLoginPlatforms = ExtensionLoginMethodCatalog.aggregatePlatforms(snapshot)
+            cachedLoginPlatforms = aggregateLoginPlatforms(snapshot)
             loginExecutionCoordinator.onInstalledExtensionsChanged(snapshot)
             runtimeLifecycle.completeReload(generation)
             _runtimeState.value = buildCompletedExtensionRuntimeState(

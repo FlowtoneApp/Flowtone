@@ -27,6 +27,7 @@ import ink.tenqui.flowtone.data.online.credential.LoginMethodOutputField
 import ink.tenqui.flowtone.data.online.credential.ManualCookieFieldMapping
 import ink.tenqui.flowtone.data.online.credential.ManualLoginInputDefinition
 import ink.tenqui.flowtone.data.online.credential.ManualLoginInputMapping
+import ink.tenqui.flowtone.data.online.credential.BrowserCookieFieldMapping
 import ink.tenqui.flowtone.data.online.credential.NamedSecretField
 import ink.tenqui.flowtone.data.online.credential.NamedSecretType
 import ink.tenqui.flowtone.data.online.credential.NamedCredentialRequestField
@@ -326,6 +327,17 @@ internal object ExtensionManifestV2Parser {
         "tokenTypePath",
         "acceptedTokenTypes"
     )
+    private val BrowserExecutionAllowedKeys = setOf(
+        "kind",
+        "entryUrl",
+        "allowedNavigationOrigins",
+        "captureUrl",
+        "cookieMappings"
+    )
+    private val ScriptExecutionAllowedKeys = setOf(
+        "kind",
+        "entry"
+    )
 
     private fun parseLoginMethods(json: JSONObject): List<ExtensionLoginMethodDeclaration> {
         if (!json.has("loginMethods")) return emptyList()
@@ -492,8 +504,80 @@ internal object ExtensionManifestV2Parser {
         return when (kind) {
             ExtensionLoginExecutionSpec.Manual.Kind -> parseManualLoginExecution(executionJson, methodIndex)
             ExtensionLoginExecutionSpec.OAuthPkce.Kind -> parseOAuthPkceLoginExecution(executionJson, methodIndex)
+            ExtensionLoginExecutionSpec.Browser.Kind -> parseBrowserLoginExecution(executionJson, methodIndex)
+            ExtensionLoginExecutionSpec.Script.Kind -> parseScriptLoginExecution(executionJson, methodIndex)
             else -> throw IllegalArgumentException("不支持的登录执行类型：$kind")
         }
+    }
+
+    private fun parseScriptLoginExecution(
+        executionJson: JSONObject,
+        methodIndex: Int
+    ): ExtensionLoginExecutionSpec.Script {
+        val path = "loginMethods[$methodIndex].execution"
+        val keys = executionJson.keys().asSequence().toSet()
+        require(keys == ScriptExecutionAllowedKeys) {
+            "$path 字段集合非法（仅允许声明 kind 与包内 entry）"
+        }
+        val entry = executionJson.opt("entry") as? String
+            ?: throw IllegalArgumentException("$path.entry 必须是字符串")
+        return ExtensionLoginExecutionSpec.Script(entry = entry)
+    }
+
+    private fun parseBrowserLoginExecution(
+        executionJson: JSONObject,
+        methodIndex: Int
+    ): ExtensionLoginExecutionSpec.Browser {
+        val path = "loginMethods[$methodIndex].execution"
+        val keys = executionJson.keys().asSequence().toSet()
+        require(keys == BrowserExecutionAllowedKeys) {
+            "$path 字段集合非法（不允许声明自定义脚本、Profile 名称或未知字段）"
+        }
+        val entryUrl = executionJson.opt("entryUrl") as? String
+            ?: throw IllegalArgumentException("$path.entryUrl 必须是字符串")
+        val captureUrl = executionJson.opt("captureUrl") as? String
+            ?: throw IllegalArgumentException("$path.captureUrl 必须是字符串")
+
+        val rawOrigins = executionJson.opt("allowedNavigationOrigins") as? org.json.JSONArray
+            ?: throw IllegalArgumentException("$path.allowedNavigationOrigins 必须是字符串数组")
+        require(rawOrigins.length() in 1..ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodLimits.MaxBrowserNavigationOrigins) {
+            "$path.allowedNavigationOrigins 数量超出允许范围"
+        }
+        val parsedOrigins = linkedSetOf<NetworkOriginPermission>()
+        for (originIdx in 0 until rawOrigins.length()) {
+            val rawOrigin = rawOrigins.opt(originIdx) as? String
+                ?: throw IllegalArgumentException("$path.allowedNavigationOrigins[$originIdx] 必须是字符串")
+            val parsed = NetworkOriginPermissionParser.parse(rawOrigin)
+            require(parsedOrigins.add(parsed)) {
+                "$path.allowedNavigationOrigins[$originIdx] 重复声明了同一导航域名"
+            }
+        }
+
+        val rawMappings = executionJson.opt("cookieMappings") as? org.json.JSONArray
+            ?: throw IllegalArgumentException("$path.cookieMappings 必须是数组")
+        val mappings = List(rawMappings.length()) { mappingIdx ->
+            val itemPath = "$path.cookieMappings[$mappingIdx]"
+            val item = rawMappings.opt(mappingIdx) as? JSONObject
+                ?: throw IllegalArgumentException("$itemPath 必须是对象")
+            require(
+                item.keys().asSequence().toSet() == CookieMappingItemAllowedKeys &&
+                    item.opt("cookieName") is String &&
+                    item.opt("outputFieldId") is String
+            ) {
+                "$itemPath 字段集合或类型非法"
+            }
+            BrowserCookieFieldMapping(
+                cookieName = item.getString("cookieName"),
+                outputFieldId = item.getString("outputFieldId")
+            )
+        }
+
+        return ExtensionLoginExecutionSpec.Browser(
+            entryUrl = entryUrl,
+            allowedNavigationOrigins = parsedOrigins,
+            captureUrl = captureUrl,
+            cookieMappings = mappings
+        )
     }
 
     private fun parseOAuthPkceLoginExecution(

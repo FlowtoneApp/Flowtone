@@ -10,7 +10,8 @@ data class ExtensionHttpRequest(
     val url: String,
     val headers: Map<String, String> = emptyMap(),
     val body: ByteArray? = null,
-    val credentialRequestId: String? = null
+    val credentialRequestId: String? = null,
+    val allowRedirects: Boolean = true
 ) {
     override fun toString(): String = "ExtensionHttpRequest(method=$method, [redacted])"
 }

@@ -53,9 +53,12 @@ import ink.tenqui.flowtone.data.online.credential.CredentialGrantRepository
 import ink.tenqui.flowtone.data.online.credential.CredentialSourceRepository
 import ink.tenqui.flowtone.data.online.credential.ExtensionLoginMethodIdentity
 import ink.tenqui.flowtone.data.online.credential.ManualLoginInputMapping
+import ink.tenqui.flowtone.data.online.login.BoundBrowserLoginContract
 import ink.tenqui.flowtone.data.online.login.BoundLoginContract
 import ink.tenqui.flowtone.data.online.login.BoundManualLoginContract
 import ink.tenqui.flowtone.data.online.login.BoundOAuthLoginContract
+import ink.tenqui.flowtone.data.online.login.BoundScriptLoginContract
+import ink.tenqui.flowtone.data.online.login.BrowserSessionFailureKind
 import ink.tenqui.flowtone.data.online.login.LoginCancelReason
 import ink.tenqui.flowtone.data.online.login.LoginExecutionState
 import ink.tenqui.flowtone.data.online.oauth.AndroidOAuthBrowserLauncher
@@ -127,6 +130,7 @@ internal fun CredentialManualLoginScreen(
 
     var currentTaskId by remember(methodIdentity) { mutableLongStateOf(0L) }
     var submittingInputs by remember(methodIdentity) { mutableStateOf(false) }
+    var dispatchingScriptAction by remember(methodIdentity) { mutableStateOf(false) }
     var savingAccount by remember(methodIdentity) { mutableStateOf(false) }
     var exitingByUserCancel by remember(methodIdentity) { mutableStateOf(false) }
     var retainedHeader by remember(methodIdentity) { mutableStateOf<ManualLoginHeaderPresentation?>(null) }
@@ -158,10 +162,28 @@ internal fun CredentialManualLoginScreen(
 
     LaunchedEffect(methodIdentity) {
         exitingByUserCancel = false
-        currentTaskId = coordinator.startLogin(methodIdentity)
+        currentTaskId = coordinator.attachOrStartLogin(methodIdentity)
     }
 
     val stateForCurrentTask = executionState.takeIf { extractStateTaskId(it) == currentTaskId }
+    val activeScriptInteracting = stateForCurrentTask as? LoginExecutionState.ScriptInteracting
+    val scriptFormDraft = remember(
+        activeScriptInteracting?.taskId ?: 0L,
+        activeScriptInteracting?.document?.revision ?: 0
+    ) {
+        activeScriptInteracting?.let { interacting ->
+            ScriptLoginFormDraftState(
+                taskId = interacting.taskId,
+                document = interacting.document
+            )
+        }
+    }
+    DisposableEffect(scriptFormDraft) {
+        onDispose {
+            // 文档 revision 更新、任务切换或离开脚本交互状态时立即擦除上一版本密码与验证码缓冲。
+            scriptFormDraft?.scrubAllInputs()
+        }
+    }
 
     val activeContract = when (val state = stateForCurrentTask) {
         is LoginExecutionState.Interacting -> state.contract
@@ -169,6 +191,13 @@ internal fun CredentialManualLoginScreen(
         is LoginExecutionState.AwaitingBrowserCallback -> state.contract
         is LoginExecutionState.ExchangingToken -> state.contract
         is LoginExecutionState.OAuthExchangeFailed -> state.contract
+        is LoginExecutionState.BrowserReady -> state.contract
+        is LoginExecutionState.BrowserInteracting -> state.contract
+        is LoginExecutionState.CapturingCredentials -> state.contract
+        is LoginExecutionState.BrowserSessionFailed -> state.contract
+        is LoginExecutionState.ScriptStarting -> state.contract
+        is LoginExecutionState.ScriptInteracting -> state.contract
+        is LoginExecutionState.ScriptSessionFailed -> state.contract
         is LoginExecutionState.VerifyingIdentity -> state.contract
         is LoginExecutionState.IdentityVerificationFailed -> state.contract
         is LoginExecutionState.AwaitingSaveConfirmation -> state.contract
@@ -214,20 +243,24 @@ internal fun CredentialManualLoginScreen(
     }
 
     val latestTaskId by rememberUpdatedState(currentTaskId)
+    val latestScriptDraft by rememberUpdatedState(scriptFormDraft)
     DisposableEffect(lifecycleOwner, hostActivity?.window, windowFlag, methodIdentity) {
         hostActivity?.window?.let(windowFlag::show)
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 windowFlag.retainUntilForeground(lifecycleOwner.lifecycle)
                 secretVisibility.clear()
+                latestScriptDraft?.hideAllRevealedSecrets()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            val changingConfigurations = hostActivity?.isChangingConfigurations == true
             scrubDraftInputs()
+            latestScriptDraft?.scrubAllInputs()
             val taskId = latestTaskId
-            if (taskId != 0L) {
+            if (taskId != 0L && !changingConfigurations) {
                 coordinator.cancel(taskId)
                 coordinator.resetToIdleIfTerminal(taskId)
             }
@@ -238,6 +271,7 @@ internal fun CredentialManualLoginScreen(
     fun cancelNowAndNavigateBack() {
         exitingByUserCancel = true
         scrubDraftInputs()
+        scriptFormDraft?.scrubAllInputs()
         if (currentTaskId != 0L) {
             coordinator.cancel(currentTaskId)
         }
@@ -245,7 +279,9 @@ internal fun CredentialManualLoginScreen(
         onBack()
     }
 
-    val hasAnyTypedInput = inputStates.values.any { it.text.isNotEmpty() } || accountNameDraft.isNotBlank()
+    val hasAnyTypedInput = inputStates.values.any { it.text.isNotEmpty() } ||
+        accountNameDraft.isNotBlank() ||
+        scriptFormDraft?.hasAnyUserModifiedInput() == true
 
     fun requestBack() {
         if (savingAccount || submittingInputs || stateForCurrentTask is LoginExecutionState.Saving) {
@@ -259,8 +295,46 @@ internal fun CredentialManualLoginScreen(
             is LoginExecutionState.OAuthReadyToAuthorize,
             is LoginExecutionState.OAuthExchangeFailed,
             is LoginExecutionState.ExchangingToken,
+            is LoginExecutionState.BrowserReady,
+            is LoginExecutionState.BrowserSessionFailed,
+            is LoginExecutionState.ScriptStarting,
+            is LoginExecutionState.ScriptSessionFailed,
             is LoginExecutionState.VerifyingIdentity -> {
                 cancelNowAndNavigateBack()
+            }
+            is LoginExecutionState.ScriptInteracting -> {
+                val activeScript = stateForCurrentTask
+                val requiresConfirm = hasAnyTypedInput ||
+                    activeScript.isSubmittingEvent ||
+                    dispatchingScriptAction ||
+                    activeScript.document.revision > 1
+                if (!requiresConfirm) {
+                    cancelNowAndNavigateBack()
+                } else {
+                    onDiscardChangesConfirmationChange(
+                        ExtensionDiscardChangesConfirmation(
+                            title = "取消脚本登录？",
+                            message = "退出后将立即销毁当前一次性登录沙盒并清除已填写的输入，不会创建或修改任何账户。",
+                            keepLabel = "继续登录",
+                            discardLabel = "取消登录",
+                            onKeepEditing = { onDiscardChangesConfirmationChange(null) },
+                            onDiscard = ::cancelNowAndNavigateBack
+                        )
+                    )
+                }
+            }
+            is LoginExecutionState.BrowserInteracting,
+            is LoginExecutionState.CapturingCredentials -> {
+                onDiscardChangesConfirmationChange(
+                    ExtensionDiscardChangesConfirmation(
+                        title = "取消网页登录？",
+                        message = "退出后将立即销毁当前独立临时网页会话并清理浏览数据，不会保存任何账户凭据。",
+                        keepLabel = "继续登录",
+                        discardLabel = "取消登录",
+                        onKeepEditing = { onDiscardChangesConfirmationChange(null) },
+                        onDiscard = ::cancelNowAndNavigateBack
+                    )
+                )
             }
             is LoginExecutionState.AwaitingBrowserCallback -> {
                 onDiscardChangesConfirmationChange(
@@ -354,6 +428,54 @@ internal fun CredentialManualLoginScreen(
         initializedConfirmationForTask = false
         coordinator.beginOAuthBrowserAuthorization(currentTaskId) { authorizationUrl ->
             AndroidOAuthBrowserLauncher.launchAuthorizationUrl(hostActivity ?: context, authorizationUrl)
+        }
+    }
+
+    fun openBrowserLoginSession() {
+        if (currentTaskId == 0L) return
+        initializedConfirmationForTask = false
+        coordinator.beginBrowserInteraction(currentTaskId)
+    }
+
+    fun restartScriptLoginSession() {
+        if (currentTaskId == 0L) return
+        initializedConfirmationForTask = false
+        scriptFormDraft?.scrubAllInputs()
+        coordinator.returnToInputEditing(currentTaskId)
+    }
+
+    fun submitScriptAction(actionId: String) {
+        val activeInteracting = stateForCurrentTask as? LoginExecutionState.ScriptInteracting ?: return
+        val draft = scriptFormDraft ?: return
+        if (dispatchingScriptAction || activeInteracting.isSubmittingEvent || currentTaskId == 0L) return
+        when (
+            val prep = draft.prepareActionSubmission(
+                expectedTaskId = activeInteracting.taskId,
+                expectedRevision = activeInteracting.document.revision,
+                actionId = actionId
+            )
+        ) {
+            ScriptFormActionPreparation.RejectedStaleContext,
+            is ScriptFormActionPreparation.BlockedByLocalValidation -> return
+            is ScriptFormActionPreparation.ReadyToSubmit -> {
+                val taskId = activeInteracting.taskId
+                dispatchingScriptAction = true
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            coordinator.submitScriptUserEvent(
+                                taskId = taskId,
+                                documentRevision = prep.documentRevision,
+                                actionId = prep.actionId,
+                                rawValues = prep.rawValues
+                            )
+                        }
+                    } finally {
+                        prep.rawValues.values.forEach { it.fill('\u0000') }
+                        dispatchingScriptAction = false
+                    }
+                }
+            }
         }
     }
 
@@ -493,6 +615,86 @@ internal fun CredentialManualLoginScreen(
                     }
                 }
 
+                is LoginExecutionState.BrowserReady -> {
+                    val header = buildManualLoginHeaderPresentation(current.contract)
+                    val preLogin = buildBrowserPreLoginPresentation(current.contract)
+                    item(key = "header") {
+                        CredentialLoginHeaderCard(
+                            header = header,
+                            modifier = pageScope.elementModifier(0, 2)
+                        )
+                    }
+                    item(key = "browser-pre-login") {
+                        CredentialBrowserPreLoginCard(
+                            presentation = preLogin,
+                            modifier = pageScope.elementModifier(1, 2)
+                        )
+                    }
+                }
+
+                is LoginExecutionState.BrowserInteracting,
+                is LoginExecutionState.CapturingCredentials -> {
+                    val contract = (current as? LoginExecutionState.BrowserInteracting)?.contract
+                        ?: (current as LoginExecutionState.CapturingCredentials).contract
+                    val header = buildManualLoginHeaderPresentation(contract)
+                    item(key = "header") {
+                        CredentialLoginHeaderCard(
+                            header = header,
+                            modifier = pageScope.elementModifier(0, 2)
+                        )
+                    }
+                    item(key = "browser-active-hint") {
+                        OptionGroup(
+                            title = "正在进行网页登录",
+                            modifier = pageScope.elementModifier(1, 2)
+                        ) {
+                            Text(
+                                text = "独立临时网页登录会话运行中，请在网页窗口内完成平台登录并点击“完成登录”。",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                is LoginExecutionState.BrowserSessionFailed -> {
+                    val header = buildManualLoginHeaderPresentation(current.contract)
+                    item(key = "header") {
+                        CredentialLoginHeaderCard(
+                            header = header,
+                            modifier = pageScope.elementModifier(0, 2)
+                        )
+                    }
+                    item(key = "browser-session-failed") {
+                        CredentialBrowserSessionFailedCard(
+                            failureKind = current.failureKind,
+                            userMessage = current.userMessage,
+                            onReopenSession = ::openBrowserLoginSession,
+                            modifier = pageScope.elementModifier(1, 2)
+                        )
+                    }
+                }
+
+                is LoginExecutionState.ScriptStarting,
+                is LoginExecutionState.ScriptInteracting,
+                is LoginExecutionState.ScriptSessionFailed -> {
+                    val contract = when (current) {
+                        is LoginExecutionState.ScriptStarting -> current.contract
+                        is LoginExecutionState.ScriptInteracting -> current.contract
+                        else -> (current as LoginExecutionState.ScriptSessionFailed).contract
+                    }
+                    val header = buildManualLoginHeaderPresentation(contract)
+                    credentialScriptLoginItems(
+                        pageScope = pageScope,
+                        state = current,
+                        header = header,
+                        draftState = scriptFormDraft,
+                        isDispatchingAction = dispatchingScriptAction,
+                        onTriggerAction = ::submitScriptAction,
+                        onRetrySession = ::restartScriptLoginSession
+                    )
+                }
+
                 is LoginExecutionState.VerifyingIdentity -> {
                     val header = buildManualLoginHeaderPresentation(current.contract)
                     item(key = "header") {
@@ -512,6 +714,8 @@ internal fun CredentialManualLoginScreen(
                 is LoginExecutionState.IdentityVerificationFailed -> {
                     val header = buildManualLoginHeaderPresentation(current.contract)
                     val isOAuthContract = current.contract is BoundOAuthLoginContract
+                    val isBrowserContract = current.contract is BoundBrowserLoginContract
+                    val isScriptContract = current.contract is BoundScriptLoginContract
                     item(key = "header") {
                         CredentialLoginHeaderCard(
                             header = header,
@@ -522,7 +726,12 @@ internal fun CredentialManualLoginScreen(
                         CredentialIdentityVerificationFailedCard(
                             failureKind = current.failureKind,
                             userMessage = current.userMessage,
-                            returnActionLabel = if (isOAuthContract) "重新打开浏览器" else "重新录入凭据",
+                            returnActionLabel = when {
+                                isOAuthContract -> "重新打开浏览器"
+                                isBrowserContract -> "重新开启网页登录"
+                                isScriptContract -> "重新启动登录"
+                                else -> "重新录入凭据"
+                            },
                             onRetryVerification = {
                                 if (currentTaskId != 0L) {
                                     coordinator.retryIdentityVerification(currentTaskId)
@@ -531,10 +740,11 @@ internal fun CredentialManualLoginScreen(
                             onReturnToEditing = {
                                 if (currentTaskId != 0L) {
                                     initializedConfirmationForTask = false
-                                    if (isOAuthContract) {
-                                        launchOAuthBrowser()
-                                    } else {
-                                        coordinator.returnToInputEditing(currentTaskId)
+                                    when {
+                                        isOAuthContract -> launchOAuthBrowser()
+                                        isBrowserContract -> openBrowserLoginSession()
+                                        isScriptContract -> restartScriptLoginSession()
+                                        else -> coordinator.returnToInputEditing(currentTaskId)
                                     }
                                 }
                             },
@@ -550,6 +760,8 @@ internal fun CredentialManualLoginScreen(
                     val contract = (current as? LoginExecutionState.AwaitingSaveConfirmation)?.contract
                         ?: (current as LoginExecutionState.Saving).contract
                     val isOAuthContract = contract is BoundOAuthLoginContract
+                    val isBrowserContract = contract is BoundBrowserLoginContract
+                    val isScriptContract = contract is BoundScriptLoginContract
                     val isBusy = savingAccount || current is LoginExecutionState.Saving
                     val header = buildManualLoginHeaderPresentation(contract)
                     val candidates = buildMatchedAccountCandidatePresentations(
@@ -567,7 +779,12 @@ internal fun CredentialManualLoginScreen(
                         onAccountNameChange = { accountNameDraft = it },
                         validationError = (current as? LoginExecutionState.AwaitingSaveConfirmation)?.validationError,
                         isBusy = isBusy,
-                        returnActionLabel = if (isOAuthContract) "重新发起授权" else "重新录入凭据",
+                        returnActionLabel = when {
+                            isOAuthContract -> "重新发起授权"
+                            isBrowserContract -> "重新网页登录"
+                            isScriptContract -> "重新启动登录"
+                            else -> "重新录入凭据"
+                        },
                         onReturnToInputEditing = {
                             if (currentTaskId != 0L) {
                                 initializedConfirmationForTask = false
@@ -694,9 +911,37 @@ internal fun CredentialManualLoginScreen(
                 }
             }
 
+            is LoginExecutionState.BrowserReady -> {
+                CredentialLoginBottomBar {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = ::cancelNowAndNavigateBack,
+                            enabled = !current.isOpeningSession,
+                            modifier = Modifier.weight(1f).heightIn(min = 50.dp)
+                        ) {
+                            Text("取消")
+                        }
+                        Button(
+                            onClick = ::openBrowserLoginSession,
+                            enabled = !current.isOpeningSession,
+                            modifier = Modifier.weight(1.4f).heightIn(min = 50.dp)
+                        ) {
+                            Text(if (current.isOpeningSession) "正在创建会话…" else "进入网页登录")
+                        }
+                    }
+                }
+            }
+
             is LoginExecutionState.AwaitingBrowserCallback,
             is LoginExecutionState.OAuthExchangeFailed,
             is LoginExecutionState.ExchangingToken,
+            is LoginExecutionState.BrowserSessionFailed,
+            is LoginExecutionState.ScriptStarting,
+            is LoginExecutionState.ScriptInteracting,
+            is LoginExecutionState.ScriptSessionFailed,
             is LoginExecutionState.VerifyingIdentity,
             is LoginExecutionState.IdentityVerificationFailed -> {
                 CredentialLoginBottomBar {
@@ -780,10 +1025,63 @@ internal fun CredentialManualLoginScreen(
 
             null,
             LoginExecutionState.Idle,
-            is LoginExecutionState.Preparing -> Unit
+            is LoginExecutionState.Preparing,
+            is LoginExecutionState.BrowserInteracting,
+            is LoginExecutionState.CapturingCredentials -> Unit
         }
     }
+
+    val browserOverlayParams: QuintupleBrowserOverlay? = when (val active = stateForCurrentTask) {
+        is LoginExecutionState.BrowserInteracting -> QuintupleBrowserOverlay(
+            taskId = active.taskId,
+            profileName = active.profileName,
+            contract = active.contract,
+            feedback = active.captureFeedbackMessage,
+            isCapturing = false
+        )
+        is LoginExecutionState.CapturingCredentials -> QuintupleBrowserOverlay(
+            taskId = active.taskId,
+            profileName = active.profileName,
+            contract = active.contract,
+            feedback = null,
+            isCapturing = true
+        )
+        else -> null
+    }
+    if (browserOverlayParams != null) {
+        val activeSession = remember(browserOverlayParams.taskId, browserOverlayParams.profileName, executionState) {
+            coordinator.activeBrowserSessionForTask(browserOverlayParams.taskId)
+        }
+        CredentialBrowserFullScreenOverlay(
+            taskId = browserOverlayParams.taskId,
+            profileName = browserOverlayParams.profileName,
+            contract = browserOverlayParams.contract,
+            profileSession = activeSession,
+            hostActivity = hostActivity,
+            isCapturingCredentials = browserOverlayParams.isCapturing,
+            captureFeedbackMessage = browserOverlayParams.feedback,
+            onClearCaptureFeedback = { coordinator.clearBrowserCaptureFeedback(browserOverlayParams.taskId) },
+            onCompleteCapture = { coordinator.completeBrowserCredentialCapture(browserOverlayParams.taskId) },
+            onConfirmCancel = ::cancelNowAndNavigateBack,
+            onRenderProcessGone = { coordinator.onBrowserRenderProcessGone(browserOverlayParams.taskId) },
+            onUnrecoverableSessionError = { reason ->
+                coordinator.onBrowserFatalSessionError(
+                    taskId = browserOverlayParams.taskId,
+                    failureKind = BrowserSessionFailureKind.UnrecoverableLoadError,
+                    userMessage = reason
+                )
+            }
+        )
+    }
 }
+
+private data class QuintupleBrowserOverlay(
+    val taskId: Long,
+    val profileName: String,
+    val contract: BoundBrowserLoginContract,
+    val feedback: String?,
+    val isCapturing: Boolean
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -910,6 +1208,13 @@ private fun extractStateTaskId(state: LoginExecutionState): Long? = when (state)
     is LoginExecutionState.AwaitingBrowserCallback -> state.taskId
     is LoginExecutionState.ExchangingToken -> state.taskId
     is LoginExecutionState.OAuthExchangeFailed -> state.taskId
+    is LoginExecutionState.BrowserReady -> state.taskId
+    is LoginExecutionState.BrowserInteracting -> state.taskId
+    is LoginExecutionState.CapturingCredentials -> state.taskId
+    is LoginExecutionState.BrowserSessionFailed -> state.taskId
+    is LoginExecutionState.ScriptStarting -> state.taskId
+    is LoginExecutionState.ScriptInteracting -> state.taskId
+    is LoginExecutionState.ScriptSessionFailed -> state.taskId
     is LoginExecutionState.VerifyingIdentity -> state.taskId
     is LoginExecutionState.IdentityVerificationFailed -> state.taskId
     is LoginExecutionState.AwaitingSaveConfirmation -> state.taskId

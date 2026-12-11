@@ -43,8 +43,10 @@ import ink.tenqui.flowtone.data.online.credential.CredentialSource
 import ink.tenqui.flowtone.data.online.credential.CredentialSourceRepository
 import ink.tenqui.flowtone.data.online.credential.VerifiedRemoteAccountIdentity
 import ink.tenqui.flowtone.data.online.login.AffectedAccountAuthorizationPreview
+import ink.tenqui.flowtone.data.online.login.BoundBrowserLoginContract
 import ink.tenqui.flowtone.data.online.login.BoundLoginContract
 import ink.tenqui.flowtone.data.online.login.BoundOAuthLoginContract
+import ink.tenqui.flowtone.data.online.login.BoundScriptLoginContract
 import ink.tenqui.flowtone.data.online.login.IdentityVerificationFailureKind
 import ink.tenqui.flowtone.data.online.login.LoginCommitOutcomeKind
 import ink.tenqui.flowtone.data.online.login.MatchedExistingAccountCandidate
@@ -102,6 +104,10 @@ internal fun buildManualLoginHeaderPresentation(
     localHandlingNotice = when {
         contract is BoundOAuthLoginContract ->
             "将通过系统浏览器或 Custom Tabs 执行标准 OAuth 2.0（PKCE）授权，并在应用安全网关内换取令牌，不会使用 WebView、不会暴露给常驻脚本或自动向任何扩展授权。"
+        contract is BoundBrowserLoginContract ->
+            "将在独立临时 WebView 会话中打开平台登录网页；仅在你点击“完成登录”后按声明读取目标地址会话 Cookie，随后立即销毁临时会话，不会向网页注入扩展脚本或自动向任何扩展授权。"
+        contract is BoundScriptLoginContract ->
+            "将在独立一次性登录沙盒中执行此扩展的登录流程：仅在你主动点击操作按钮时向该沙盒提交对应输入，并允许脚本发往此扩展已获准的 HTTPS 域名；密码与验证码不落盘，完成后立即销毁临时沙盒，不会暴露给常驻脚本或自动授予扩展访问权限。"
         contract.identityVerification == null ->
             "输入内容仅在本地解析并加密保存，不会启动扩展脚本、发起网络请求或自动向任何扩展授权。"
         else ->
@@ -139,6 +145,22 @@ internal fun buildManualLoginCompletionPresentation(
             platformName = contract.platformName,
             verifiedDisplayName = null,
             summaryText = "已完成标准 OAuth 授权并创建新账户“${savedAccount.label}”（所属平台：${contract.platformName}）。" +
+                "此登录方法未声明远程账户资料接口（尚未核验远程账户标识），也未自动向任何扩展授予访问权限。"
+        )
+        contract is BoundBrowserLoginContract -> ManualLoginCompletionPresentation(
+            title = "网页登录凭据已保存",
+            accountLabel = savedAccount.label,
+            platformName = contract.platformName,
+            verifiedDisplayName = null,
+            summaryText = "已从独立临时网页会话提取声明凭据并创建新账户“${savedAccount.label}”（所属平台：${contract.platformName}），临时网页 Profile 已清理销毁。" +
+                "此登录方法未声明远程账户资料接口（尚未核验远程账户标识），也未自动向任何扩展授予访问权限。"
+        )
+        contract is BoundScriptLoginContract -> ManualLoginCompletionPresentation(
+            title = "登录凭据已保存",
+            accountLabel = savedAccount.label,
+            platformName = contract.platformName,
+            verifiedDisplayName = null,
+            summaryText = "已完成一次性登录沙盒校验并创建新账户“${savedAccount.label}”（所属平台：${contract.platformName}），一次性登录沙盒已销毁。" +
                 "此登录方法未声明远程账户资料接口（尚未核验远程账户标识），也未自动向任何扩展授予访问权限。"
         )
         else -> ManualLoginCompletionPresentation(
